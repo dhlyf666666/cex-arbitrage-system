@@ -259,6 +259,7 @@ impl ArbitrageStrategy for TriangularArbitrageStrategy {
         &self,
         store: &MarketStore,
         sys_cfg: &SystemConfig,
+        _portfolio: Option<&crate::execution::portfolio::AccountPortfolio>,
         now_ms: i64,
     ) -> Vec<ArbitrageOpportunity> {
         let cfg = self

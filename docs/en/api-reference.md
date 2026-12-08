@@ -57,4 +57,11 @@ Check auth status:
 | `POST` | `/api/admin/portfolio/reset` | Resets all paper wallets and clears open perp hedges |
 | `DELETE` | `/api/admin/telemetry` | Resets execution counters and PnL curve history |
 | `GET` | `/api/admin/export/executions.csv` | Downloads CSV execution and PnL ledger |
-| `GET` | `/api/admin/audit-logs` | Returns chronological list of `AuditEntry` records |
+| `GET` | `/api/admin/executions` | SQLite filtered execution blotter (`?strategy=...&status=...&limit=100`) |
+| `POST` | `/api/admin/positions/:id/close` | Atomically unwinds an open Spot-Perp hedged position (`Sell Spot + Buy Perp`) |
+| `POST` | `/api/admin/positions/settle-funding` | Settles an 8h funding interval across open Spot-Perp hedges |
+| `POST` | `/api/admin/portfolio/rebalance` | Executes cross-venue inventory rebalance transfer (`from_exchange`, `to_exchange`, `asset`, `amount`) |
+| `PUT` | `/api/admin/config/alerts` | Updates Feishu/Slack/Telegram webhook channels and alert triggers |
+| `POST` | `/api/admin/alerts/ack` | Marks all system alerts as acknowledged in SQLite |
+| `POST` | `/api/admin/alerts/test` | Dispatches a connectivity test alert to configured webhooks |
+| `GET` | `/api/admin/audit-logs` | Returns chronological list of SQLite-persisted `AuditEntry` records |

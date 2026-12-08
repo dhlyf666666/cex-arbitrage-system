@@ -1,7 +1,6 @@
 use std::collections::VecDeque;
 use std::env;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -9,12 +8,15 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use parking_lot::{Mutex, RwLock};
+use rusqlite::{params, Connection};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 use uuid::Uuid;
 
+use crate::alerts::SystemAlert;
 use crate::config::SystemConfig;
+use crate::positions::HedgedPosition;
 use crate::types::ExecutionReport;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,6 +28,262 @@ pub struct AuditEntry {
     pub action: String,
     pub summary: String,
     pub config_version: u64,
+}
+
+/// Embedded relational SQLite storage engine (`data/arbitrage.db` in WAL mode, or `:memory:` in tests).
+#[derive(Clone)]
+pub struct SqliteStore {
+    conn: Arc<Mutex<Connection>>,
+    db_path_label: String,
+}
+
+impl Default for SqliteStore {
+    fn default() -> Self {
+        Self::new_in_memory().expect("in-memory SQLite initialization must succeed")
+    }
+}
+
+impl SqliteStore {
+    pub fn new_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        let store = Self {
+            conn: Arc::new(Mutex::new(conn)),
+            db_path_label: ":memory:".to_string(),
+        };
+        store.init_schema()?;
+        Ok(store)
+    }
+
+    pub fn open(data_dir: Option<&Path>) -> Result<Self> {
+        let Some(dir) = data_dir else {
+            return Self::new_in_memory();
+        };
+        fs::create_dir_all(dir)?;
+        let db_file = dir.join("arbitrage.db");
+        let conn = Connection::open(&db_file)
+            .with_context(|| format!("failed to open SQLite database {}", db_file.display()))?;
+        let _ = conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+
+        let store = Self {
+            conn: Arc::new(Mutex::new(conn)),
+            db_path_label: db_file.to_string_lossy().to_string(),
+        };
+        store.init_schema()?;
+        Ok(store)
+    }
+
+    pub fn db_path(&self) -> &str {
+        &self.db_path_label
+    }
+
+    fn init_schema(&self) -> Result<()> {
+        let guard = self.conn.lock();
+        guard.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS executions (
+                execution_id TEXT PRIMARY KEY,
+                timestamp_ms INTEGER NOT NULL,
+                strategy TEXT NOT NULL,
+                status TEXT NOT NULL,
+                notional_usd TEXT NOT NULL,
+                realized_pnl_usd TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_exec_ts ON executions(timestamp_ms DESC);
+
+            CREATE TABLE IF NOT EXISTS hedged_positions (
+                position_id TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                opened_at_ms INTEGER NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_pos_status ON hedged_positions(status, opened_at_ms DESC);
+
+            CREATE TABLE IF NOT EXISTS system_alerts (
+                alert_id TEXT PRIMARY KEY,
+                timestamp_ms INTEGER NOT NULL,
+                severity TEXT NOT NULL,
+                acknowledged INTEGER NOT NULL DEFAULT 0,
+                payload_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_alerts_ts ON system_alerts(timestamp_ms DESC);
+
+            CREATE TABLE IF NOT EXISTS audit_logs (
+                id TEXT PRIMARY KEY,
+                timestamp_ms INTEGER NOT NULL,
+                category TEXT NOT NULL,
+                config_version INTEGER NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_logs(timestamp_ms DESC);
+            ",
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_execution(&self, report: &ExecutionReport) -> Result<()> {
+        let json_str = serde_json::to_string(report)?;
+        let guard = self.conn.lock();
+        guard.execute(
+            "INSERT OR REPLACE INTO executions (execution_id, timestamp_ms, strategy, status, notional_usd, realized_pnl_usd, payload_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                report.execution_id.to_string(),
+                report.timestamp_ms,
+                format!("{:?}", report.strategy).to_lowercase(),
+                format!("{:?}", report.status).to_lowercase(),
+                report.notional_usd.to_string(),
+                report.realized_pnl_usd.to_string(),
+                json_str,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn query_executions(
+        &self,
+        strategy_filter: Option<&str>,
+        status_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ExecutionReport>> {
+        let guard = self.conn.lock();
+        let mut stmt = guard.prepare(
+            "SELECT payload_json FROM executions
+             WHERE (?1 IS NULL OR strategy = ?1)
+               AND (?2 IS NULL OR status = ?2)
+             ORDER BY timestamp_ms DESC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![strategy_filter, status_filter, limit as i64],
+            |row| row.get::<_, String>(0),
+        )?;
+
+        let mut out = Vec::new();
+        for r in rows.flatten() {
+            if let Ok(parsed) = serde_json::from_str::<ExecutionReport>(&r) {
+                out.push(parsed);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_position(&self, pos: &HedgedPosition) -> Result<()> {
+        let json_str = serde_json::to_string(pos)?;
+        let status_str = match pos.status {
+            crate::positions::PositionStatus::Open => "open",
+            crate::positions::PositionStatus::Closed => "closed",
+        };
+        let guard = self.conn.lock();
+        guard.execute(
+            "INSERT OR REPLACE INTO hedged_positions (position_id, status, opened_at_ms, payload_json)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![pos.id.to_string(), status_str, pos.opened_at_ms, json_str],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_positions(&self, limit: usize) -> Result<Vec<HedgedPosition>> {
+        let guard = self.conn.lock();
+        let mut stmt = guard.prepare(
+            "SELECT payload_json FROM hedged_positions ORDER BY opened_at_ms DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows.flatten() {
+            if let Ok(pos) = serde_json::from_str::<HedgedPosition>(&r) {
+                out.push(pos);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn insert_alert(&self, alert: &SystemAlert) -> Result<()> {
+        let json_str = serde_json::to_string(alert)?;
+        let guard = self.conn.lock();
+        guard.execute(
+            "INSERT OR REPLACE INTO system_alerts (alert_id, timestamp_ms, severity, acknowledged, payload_json)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                alert.id.to_string(),
+                alert.timestamp_ms,
+                alert.severity.as_str(),
+                if alert.acknowledged { 1 } else { 0 },
+                json_str
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn acknowledge_all_alerts(&self) -> Result<()> {
+        let guard = self.conn.lock();
+        let mut stmt = guard
+            .prepare("SELECT alert_id, payload_json FROM system_alerts WHERE acknowledged = 0")?;
+        let pending: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .flatten()
+            .collect();
+        drop(stmt);
+
+        for (id, raw) in pending {
+            if let Ok(mut parsed) = serde_json::from_str::<SystemAlert>(&raw) {
+                parsed.acknowledged = true;
+                if let Ok(updated_json) = serde_json::to_string(&parsed) {
+                    let _ = guard.execute(
+                        "UPDATE system_alerts SET acknowledged = 1, payload_json = ?1 WHERE alert_id = ?2",
+                        params![updated_json, id],
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn load_recent_alerts(&self, limit: usize) -> Result<Vec<SystemAlert>> {
+        let guard = self.conn.lock();
+        let mut stmt = guard.prepare(
+            "SELECT payload_json FROM system_alerts ORDER BY timestamp_ms DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows.flatten() {
+            if let Ok(a) = serde_json::from_str::<SystemAlert>(&r) {
+                out.push(a);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn insert_audit(&self, entry: &AuditEntry) -> Result<()> {
+        let json_str = serde_json::to_string(entry)?;
+        let guard = self.conn.lock();
+        guard.execute(
+            "INSERT OR REPLACE INTO audit_logs (id, timestamp_ms, category, config_version, payload_json)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                entry.id.to_string(),
+                entry.timestamp_ms,
+                entry.category,
+                entry.config_version as i64,
+                json_str
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_recent_audits(&self, limit: usize) -> Result<Vec<AuditEntry>> {
+        let guard = self.conn.lock();
+        let mut stmt = guard
+            .prepare("SELECT payload_json FROM audit_logs ORDER BY timestamp_ms DESC LIMIT ?1")?;
+        let rows = stmt.query_map(params![limit as i64], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows.flatten() {
+            if let Ok(entry) = serde_json::from_str::<AuditEntry>(&r) {
+                out.push(entry);
+            }
+        }
+        Ok(out)
+    }
 }
 
 #[derive(Clone)]
@@ -90,6 +348,9 @@ impl ConfigManager {
         }
         if cfg.risk.max_total_exposure_usd < cfg.risk.max_order_notional_usd {
             anyhow::bail!("risk.max_total_exposure_usd must be >= risk.max_order_notional_usd");
+        }
+        if cfg.risk.max_daily_drawdown_usd <= Decimal::ZERO {
+            anyhow::bail!("risk.max_daily_drawdown_usd must be > 0");
         }
         if cfg.risk.max_book_staleness_ms < 200 {
             anyhow::bail!("risk.max_book_staleness_ms must be >= 200 ms");
@@ -163,11 +424,6 @@ impl ConfigManager {
         Ok((next_ver, parsed))
     }
 
-    pub fn persist_current(&self) -> Result<()> {
-        let snap = self.get();
-        self.persist_to_disk(&snap)
-    }
-
     fn persist_to_disk(&self, cfg: &SystemConfig) -> Result<()> {
         let Some(ref path) = self.runtime_file else {
             return Ok(());
@@ -184,36 +440,25 @@ impl ConfigManager {
 #[derive(Clone)]
 pub struct AuditStore {
     entries: Arc<Mutex<VecDeque<AuditEntry>>>,
-    audit_file: Option<PathBuf>,
-    executions_file: Option<PathBuf>,
+    db: SqliteStore,
 }
 
 impl Default for AuditStore {
     fn default() -> Self {
-        Self::new(None)
+        Self::new_with_db(SqliteStore::default())
     }
 }
 
 impl AuditStore {
-    pub fn new(data_dir: Option<&Path>) -> Self {
-        let audit_file = data_dir.map(|d| d.join("audit_log.jsonl"));
-        let executions_file = data_dir.map(|d| d.join("executions.jsonl"));
+    pub fn new_with_db(db: SqliteStore) -> Self {
+        let initial = db.load_recent_audits(200).unwrap_or_default();
         let mut loaded = VecDeque::with_capacity(200);
-
-        if let Some(ref path) = audit_file {
-            if let Ok(raw) = fs::read_to_string(path) {
-                for line in raw.lines().rev().take(200) {
-                    if let Ok(entry) = serde_json::from_str::<AuditEntry>(line) {
-                        loaded.push_back(entry);
-                    }
-                }
-            }
+        for item in initial {
+            loaded.push_back(item);
         }
-
         Self {
             entries: Arc::new(Mutex::new(loaded)),
-            audit_file,
-            executions_file,
+            db,
         }
     }
 
@@ -243,39 +488,20 @@ impl AuditStore {
             guard.push_front(entry.clone());
         }
 
-        if let Some(ref path) = self.audit_file {
-            if let Ok(line) = serde_json::to_string(&entry) {
-                if let Err(err) = Self::append_line(path, &line) {
-                    warn!(
-                        "Failed to append audit entry to {}: {}",
-                        path.display(),
-                        err
-                    );
-                }
-            }
+        if let Err(err) = self.db.insert_audit(&entry) {
+            warn!("Failed to persist audit log to SQLite: {}", err);
         }
 
         entry
     }
 
     pub fn persist_execution(&self, report: &ExecutionReport) {
-        if let Some(ref path) = self.executions_file {
-            if let Ok(line) = serde_json::to_string(report) {
-                let _ = Self::append_line(path, &line);
-            }
+        if let Err(err) = self.db.insert_execution(report) {
+            warn!("Failed to persist execution to SQLite: {}", err);
         }
     }
 
     pub fn recent_entries(&self) -> Vec<AuditEntry> {
         self.entries.lock().iter().cloned().collect()
-    }
-
-    fn append_line(path: &Path, line: &str) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-        writeln!(file, "{}", line)?;
-        Ok(())
     }
 }

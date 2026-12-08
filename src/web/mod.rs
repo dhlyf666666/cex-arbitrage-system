@@ -76,6 +76,7 @@ pub fn build_router(engine: ArbitrageEngine) -> Router {
             put(admin::update_exchanges_config),
         )
         .route("/api/admin/config/risk", put(admin::update_risk_config))
+        .route("/api/admin/config/alerts", put(admin::update_alerts_config))
         .route(
             "/api/admin/config/import-toml",
             post(admin::import_toml_config),
@@ -86,13 +87,28 @@ pub fn build_router(engine: ArbitrageEngine) -> Router {
             get(admin::get_credentials_status).put(admin::update_credentials),
         )
         .route(
+            "/api/admin/positions/:id/close",
+            post(admin::close_position_handler),
+        )
+        .route(
+            "/api/admin/positions/settle-funding",
+            post(admin::settle_funding_handler),
+        )
+        .route(
             "/api/admin/portfolio/balance",
             post(admin::set_wallet_balance),
+        )
+        .route(
+            "/api/admin/portfolio/rebalance",
+            post(admin::execute_rebalance_handler),
         )
         .route(
             "/api/admin/portfolio/reset",
             post(admin::reset_paper_portfolio),
         )
+        .route("/api/admin/executions", get(admin::query_sqlite_executions))
+        .route("/api/admin/alerts/ack", post(admin::ack_all_alerts))
+        .route("/api/admin/alerts/test", post(admin::send_test_alert))
         .route("/api/admin/telemetry", delete(admin::clear_telemetry))
         .route(
             "/api/admin/export/executions.csv",

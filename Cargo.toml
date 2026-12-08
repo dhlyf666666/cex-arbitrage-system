@@ -1,10 +1,10 @@
 [package]
 name = "cex-arbitrage-system"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 authors = ["dhlyf666666"]
 license = "MIT"
-description = "High-performance low-latency CEX arbitrage engine supporting Spatial, Funding Rate, and Triangular strategies with Risk Management, Leg-Failure Rollback, Paper Trading, and Real-Time Web Dashboard."
+description = "Enterprise low-latency CEX arbitrage trading workstation & dynamic admin platform in Rust (Spatial, Spot-Perp Funding Lifecycle, Triangular, Inventory Rebalancer, SQLite Persistence & Risk Guard)."
 repository = "https://github.com/dhlyf666666/cex-arbitrage-system"
 
 [dependencies]
@@ -22,6 +22,7 @@ hmac = "0.12"
 parking_lot = "0.12"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 rust_decimal = { version = "1.36", features = ["serde-with-str"] }
 rust_decimal_macros = "1.36"
 serde = { version = "1.0", features = ["derive"] }

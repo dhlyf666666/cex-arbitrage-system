@@ -5,6 +5,7 @@ use chrono::Utc;
 use dashmap::DashMap;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
+use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 use crate::types::{
@@ -12,10 +13,22 @@ use crate::types::{
     OrderBookSnapshot,
 };
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VenueHealthSnapshot {
+    pub exchange: ExchangeId,
+    pub enabled: bool,
+    pub status: String,
+    pub live_pairs_count: usize,
+    pub simulated_pairs_count: usize,
+    pub total_messages: u64,
+    pub last_message_age_ms: Option<i64>,
+}
+
 #[derive(Clone)]
 pub struct MarketStore {
     books: Arc<DashMap<MarketKey, Arc<OrderBookSnapshot>>>,
     funding: Arc<DashMap<(ExchangeId, String), Arc<FundingRateTick>>>,
+    venue_counters: Arc<DashMap<ExchangeId, u64>>,
     event_tx: broadcast::Sender<MarketEvent>,
     total_updates: Arc<AtomicU64>,
 }
@@ -32,6 +45,7 @@ impl MarketStore {
         Self {
             books: Arc::new(DashMap::new()),
             funding: Arc::new(DashMap::new()),
+            venue_counters: Arc::new(DashMap::new()),
             event_tx,
             total_updates: Arc::new(AtomicU64::new(0)),
         }
@@ -42,15 +56,19 @@ impl MarketStore {
     }
 
     pub fn update_book(&self, snapshot: OrderBookSnapshot) {
+        let ex = snapshot.exchange;
         let key = snapshot.key();
         self.books.insert(key.clone(), Arc::new(snapshot));
+        *self.venue_counters.entry(ex).or_insert(0) += 1;
         self.total_updates.fetch_add(1, Ordering::Relaxed);
         let _ = self.event_tx.send(MarketEvent::OrderBookUpdated(key));
     }
 
     pub fn update_funding(&self, tick: FundingRateTick) {
-        let key = (tick.exchange, tick.symbol.clone());
+        let ex = tick.exchange;
+        let key = (ex, tick.symbol.clone());
         self.funding.insert(key.clone(), Arc::new(tick));
+        *self.venue_counters.entry(ex).or_insert(0) += 1;
         self.total_updates.fetch_add(1, Ordering::Relaxed);
         let _ = self
             .event_tx
@@ -102,7 +120,6 @@ impl MarketStore {
         }
     }
 
-    /// Returns a best-effort USD price for any asset (`USDT` = 1.0, `BTC` from `BTC/USDT`, etc.)
     pub fn estimate_usd_price(&self, asset: &str) -> Option<Decimal> {
         if asset.eq_ignore_ascii_case("USDT") || asset.eq_ignore_ascii_case("USDC") {
             return Some(dec!(1));
@@ -118,7 +135,6 @@ impl MarketStore {
         None
     }
 
-    /// Returns best-effort live reference mid-price for a symbol from any live WS book.
     pub fn live_reference_mid(&self, symbol: &str) -> Option<Decimal> {
         let now = Utc::now().timestamp_millis();
         for ex in ExchangeId::ALL {
@@ -133,11 +149,60 @@ impl MarketStore {
         None
     }
 
-    /// Converts quote notional value into USD using current market prices.
     pub fn quote_to_usd(&self, symbol: &str, quote_amount: Decimal) -> Decimal {
         let (_, quote) = split_symbol(symbol).unwrap_or(("", "USDT"));
         let quote_usd = self.estimate_usd_price(quote).unwrap_or(dec!(1));
         quote_amount * quote_usd
+    }
+
+    pub fn venue_health(&self, enabled_exchanges: &[ExchangeId]) -> Vec<VenueHealthSnapshot> {
+        let now = Utc::now().timestamp_millis();
+        ExchangeId::ALL
+            .into_iter()
+            .map(|ex| {
+                let enabled = enabled_exchanges.contains(&ex);
+                let mut live_count = 0usize;
+                let mut sim_count = 0usize;
+                let mut min_age: Option<i64> = None;
+
+                for entry in self.books.iter() {
+                    if entry.key().exchange == ex {
+                        let age = (now - entry.value().timestamp_ms).max(0);
+                        min_age = Some(min_age.map_or(age, |prev| prev.min(age)));
+                        match entry.value().source {
+                            FeedSource::LiveWs => live_count += 1,
+                            FeedSource::Simulated => sim_count += 1,
+                        }
+                    }
+                }
+
+                let total_messages = self
+                    .venue_counters
+                    .get(&ex)
+                    .map(|v| *v.value())
+                    .unwrap_or(0);
+
+                let status = if !enabled {
+                    "DISABLED".to_string()
+                } else if live_count > 0 && min_age.unwrap_or(99_999) < 12_000 {
+                    "LIVE_WS".to_string()
+                } else if sim_count > 0 && min_age.unwrap_or(99_999) < 12_000 {
+                    "FALLBACK_SIM".to_string()
+                } else {
+                    "CONNECTING".to_string()
+                };
+
+                VenueHealthSnapshot {
+                    exchange: ex,
+                    enabled,
+                    status,
+                    live_pairs_count: live_count,
+                    simulated_pairs_count: sim_count,
+                    total_messages,
+                    last_message_age_ms: min_age,
+                }
+            })
+            .collect()
     }
 
     pub fn all_books(&self) -> Vec<OrderBookSnapshot> {

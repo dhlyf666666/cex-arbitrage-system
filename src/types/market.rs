@@ -148,6 +148,20 @@ impl OrderBookSnapshot {
         Some(((ask - bid) / mid) * dec!(10000))
     }
 
+    pub fn total_ask_quote_depth(&self) -> Decimal {
+        self.asks
+            .iter()
+            .map(|lvl| lvl.price * lvl.quantity)
+            .fold(Decimal::ZERO, |acc, v| acc + v)
+    }
+
+    pub fn total_bid_base_depth(&self) -> Decimal {
+        self.bids
+            .iter()
+            .map(|lvl| lvl.quantity)
+            .fold(Decimal::ZERO, |acc, v| acc + v)
+    }
+
     /// Walks ask levels to buy `target_base_qty` of base asset.
     /// Returns `None` if orderbook depth cannot satisfy the full quantity.
     pub fn vwap_buy_base(&self, target_base_qty: Decimal) -> Option<VwapFill> {

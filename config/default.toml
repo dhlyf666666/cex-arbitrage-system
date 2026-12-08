@@ -1,4 +1,4 @@
-# CEX Arbitrage System Default Configuration
+# Enterprise CEX Arbitrage Workstation Default Configuration
 
 execution_mode = "paper"        # "paper" or "live"
 feed_mode = "hybrid_auto"       # "hybrid_auto", "simulated", or "live"
@@ -52,14 +52,18 @@ enabled = true
 min_net_spread_bps = "4.5"
 target_notional_usd = "1500"
 slippage_buffer_bps = "1.0"
+min_depth_coverage_ratio = "1.5"
+inventory_skew_bias_bps = "1.8"
 symbols = ["BTC/USDT", "ETH/USDT", "SOL/USDT"]
 
 [strategies.funding]
 enabled = true
 min_funding_rate_bps = "2.5"
 min_annualized_yield_pct = "25.0"
+auto_exit_annualized_yield_pct = "5.0"
 max_adverse_basis_bps = "12.0"
 target_notional_usd = "2000"
+max_open_positions = 6
 symbols = ["BTC/USDT", "ETH/USDT", "SOL/USDT"]
 
 [strategies.triangular]
@@ -97,10 +101,22 @@ leg3_symbol = "SOL/USDT"
 [risk]
 max_order_notional_usd = "5000"
 max_total_exposure_usd = "50000"
+max_daily_drawdown_usd = "500"
+max_inventory_skew_pct = "78.0"
 max_book_staleness_ms = 12000
 max_consecutive_failures = 3
 cooldown_ms_per_route = 1500
 simulated_leg_failure_rate = 0.0
+
+[alerts]
+enabled = true
+feishu_webhook_url = ""
+slack_webhook_url = ""
+telegram_bot_token = ""
+telegram_chat_id = ""
+notify_on_rollback = true
+notify_on_circuit_breaker = true
+notify_on_skew = true
 
 [paper]
 initial_usdt = "50000"

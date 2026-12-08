@@ -1,8 +1,10 @@
-# CEX Arbitrage Trading & Admin Platform (Rust)
+# ArbitrageOS v0.2 — Enterprise CEX Quantitative Workstation (Rust)
 
 **English** | **[简体中文](./README.zh-CN.md)**
 
-An enterprise-grade, low-latency **Centralized Exchange (CEX) Arbitrage Trading & Dynamic Configuration Platform** written in **Rust** (`Tokio` + native WebSockets + `rust_decimal` + `Axum`), featuring a complete **Frontend Monitoring Terminal + Backend Admin Management Console** (`中文 / EN` bilingual UI) where all strategy parameters, exchange fee schedules, data feed modes, API credentials, risk guardrails, and virtual portfolios can be hot-updated and persisted at runtime without restarting the engine.
+An institutional-grade, low-latency **Centralized Exchange (CEX) Arbitrage Trading Workstation & Control Plane** written in **Rust** (`Tokio` + native WebSockets + `rust_decimal` + `rusqlite` SQLite WAL + `Axum`).
+
+Designed for professional quantitative arbitrage operations across **Binance**, **OKX**, and **Bybit**, combining a **6-Domain Prop-Desk Workstation UI (`中文 / EN`)** with **Inventory-Aware Dynamic Spread Bias**, **Full-Lifecycle Spot-Perp Hedged Position Management**, **Embedded SQLite WAL Persistence**, **Daily Drawdown Kill-Switch**, **Single-Leg Emergency Rollback**, and **Multi-Channel Webhook Alerting** (Feishu/Lark, Slack, Telegram).
 
 ---
 
@@ -11,132 +13,94 @@ An enterprise-grade, low-latency **Centralized Exchange (CEX) Arbitrage Trading 
 | Document | English | 简体中文 |
 |----------|---------|---------|
 | **README Overview** | [README.md](./README.md) | [README.zh-CN.md](./README.zh-CN.md) |
-| **System & Front/Backend Architecture** | [docs/en/architecture.md](./docs/en/architecture.md) | [docs/zh-CN/architecture.md](./docs/zh-CN/architecture.md) |
-| **Admin Console & Operations Guide** | [docs/en/admin-guide.md](./docs/en/admin-guide.md) | [docs/zh-CN/admin-guide.md](./docs/zh-CN/admin-guide.md) |
+| **System & Quantitative Architecture** | [docs/en/architecture.md](./docs/en/architecture.md) | [docs/zh-CN/architecture.md](./docs/zh-CN/architecture.md) |
+| **Workstation & Admin Operations Guide** | [docs/en/admin-guide.md](./docs/en/admin-guide.md) | [docs/zh-CN/admin-guide.md](./docs/zh-CN/admin-guide.md) |
 | **REST, Admin & WebSocket API Reference** | [docs/en/api-reference.md](./docs/en/api-reference.md) | [docs/zh-CN/api-reference.md](./docs/zh-CN/api-reference.md) |
 
 ---
 
-## Product Architecture Highlights
+## Enterprise Capabilities (v0.2)
 
-### 1. Frontend Trading Terminal + Backend Admin Console (`5-Module Web Platform`)
-Built-in bilingual (`中文 / EN`) multi-view web application served directly by the Rust `Axum` backend:
-1. **Live Trading Terminal**: Real-time KPIs, Cross-CEX L2 orderbook matrix (`LIVE` vs `SIM` badges), Spot-Perp funding & basis monitor, SVG cumulative PnL equity curve, multi-exchange wallets, execution/rollback audit stream, and interactive Simulation Lab.
-2. **Strategy Configuration Admin**: Hot-edit minimum spread thresholds, target order notional, slippage buffers, monitored trading pairs, and add/remove custom 3-leg Triangular Arbitrage cycles.
-3. **Exchanges, Feeds & API Keys Vault**: Toggle exchanges (`Binance`, `OKX`, `Bybit`), edit Spot/Perp Maker & Taker fee schedules, hot-switch between `live` (0% mock), `hybrid_auto`, and `simulated` feed modes, hot-switch `paper` / `live` execution modes (protected by credential safety checks), and manage exchange API keys in an in-memory masked vault.
-4. **Risk Rules & Portfolio Admin**: Hot-tune order notional limits, aggregate derivative exposure caps, orderbook staleness thresholds, automatic Circuit Breaker thresholds, adjust/reset per-exchange balances, and export CSV execution ledgers.
-5. **Config Persistence & Audit Trail**: Inspect/import persisted `data/runtime_config.toml` snapshots, restore factory defaults (`config/default.toml`), configure `X-Admin-Token` authentication, and audit every configuration mutation (`data/audit_log.jsonl`).
-
-### 2. Zero-Restart Dynamic Hot-Reload Engine (`ConfigManager`)
-- Shared lock-protected versioned configuration (`ConfigManager` + `config_version`) read dynamically on every tick across `StrategyEngine`, `RiskEngine`, `PaperExecutor`, `LiveRestExecutor`, and `MarketSimulator`.
-- Every mutation made in the Admin Console is validated, applied in memory within microseconds, persisted to `data/runtime_config.toml` so changes survive restarts, and recorded in an append-only JSONL audit log.
-
-### 3. Multi-Strategy Quantitative Core (`rust_decimal` Precision)
-- **Cross-Exchange Spatial Arbitrage**: Depth-aware L2 VWAP buy on Exchange A + concurrent L2 VWAP sell on Exchange B after deducting venue taker fees and slippage buffer.
-- **Spot-Perp Cash-and-Carry Funding Arbitrage**: Delta-neutral Spot Buy + Perpetual Swap Short capturing positive 8h funding yield and favorable entry basis.
-- **Intra-Exchange Triangular Arbitrage**: Forward (`USDT -> A -> B -> USDT`) and Reverse (`USDT -> B -> A -> USDT`) 3-leg cycles with sequential L2 VWAP depth and post-fee quantity propagation.
-
-### 4. Institutional Risk Guard & Single-Leg Failure Automatic Rollback
-- Pre-trade checks: Circuit breaker state, route cooldown, max single-order notional, max aggregate perp exposure, L2 snapshot freshness (`max_book_staleness_ms`), and multi-venue wallet/margin sufficiency.
-- **Emergency Delta-Neutral Unwind**: When dispatching concurrent multi-leg orders (`tokio::join!`), if one leg fills and the counterparty leg rejects or times out, `ExecutionCoordinator` immediately dispatches an opposite market unwind order on the filled venue to eliminate naked directional delta.
+### 1. Six-Domain Institutional Prop-Desk Workstation (`中文 / EN`)
+1. **Execution Desk**: Real-time Net PnL, Win Rate %, Profit Factor, Max Drawdown vs Daily Stop-Loss, Edge Capture Efficiency %, Microsecond Dispatch Latency, Live Scanner Queue, and SQL-Filterable Multi-Leg Blotter with CSV export.
+2. **L2 Depth & Spread Matrix**: Multi-venue 5-level L2 Orderbook Depth Ladders with horizontal liquidity volume bars, interactive VWAP Slippage Impact Calculator (`$1k`–`$25k`), and a live **$3 \times 3$ Post-Fee Net Executable Spread Heatmap**.
+3. **Spot-Perp Hedged Positions & Inventory Rebalancer**:
+   - **Full-Lifecycle Cash-and-Carry Position Desk (`PositionManager`)**: Tracks open `Long Spot + Short Perp` hedges, marks basis PnL & live APR to market continuously, settles 8-hour funding payouts, auto-unwinds positions when APR drops below `auto_exit_annualized_yield_pct`, and supports **1-Click Atomic Dual-Leg Unwind (`Close Position`)**.
+   - **Cross-Exchange Inventory Skew & Rebalancer (`InventoryRebalancer`)**: Monitors per-asset (`USDT`, `BTC`, `ETH`, `SOL`) venue share `%`, generates cross-venue transfer plans, and feeds **Inventory-Aware Dynamic Spread Bias (`inventory_skew_bias_bps`)** into the Spatial engine so naturally rebalancing routes get execution priority without chain withdrawal fees.
+4. **Strategy Engine Config**: Zero-restart hot-reloading for Spatial (spread, notional, slippage, L2 depth coverage ratio, skew bias), Funding (entry/exit APR, adverse basis, max open positions), and Triangular (custom 3-leg cycle builder).
+5. **Risk Guardrails & Webhook Alert Gateway**: Pre-trade notional/exposure/staleness checks, **Daily Max Drawdown Kill-Switch**, automatic consecutive-failure Circuit Breaker, in-app Severity Alert Center, and async HTTP push notifications to **Feishu/Lark**, **Slack**, and **Telegram**.
+6. **Exchange Gateways, SQLite WAL & Ops**: Live per-venue WebSocket health & latency telemetry, VIP fee schedule management, encrypted in-memory Masked API Key Vault, embedded **SQLite WAL database (`data/arbitrage.db`)**, `runtime_config.toml` snapshot editor, immutable Audit Trail, and isolated QA Fault-Drill Sandbox.
 
 ---
 
-## System Architecture Diagram
+## System Architecture
 
 ```mermaid
 flowchart TB
-    subgraph WebUI["Bilingual Web Platform (Frontend + Admin Console)"]
-        V1["1. Live Trading Terminal (/ws)"]
-        V2["2. Strategy Config Admin"]
-        V3["3. Venues, Feeds & Masked Key Vault"]
-        V4["4. Risk Guardrails & Portfolio Admin"]
-        V5["5. TOML Persistence & Audit Trail"]
+    subgraph Workstation["6-Module Quantitative Workstation (中文 / EN)"]
+        M1["1. Execution Desk & Blotter"]
+        M2["2. 5-Level L2 Depth & 3x3 Spread Matrix"]
+        M3["3. Hedged Positions & Inventory Rebalancer"]
+        M4["4. Strategy Engine Hot-Config"]
+        M5["5. Risk Guard & Webhook Alerts"]
+        M6["6. Exchange Gateways, Vault & SQLite Ops"]
     end
 
-    subgraph BackendAPI["Axum HTTP / WebSocket & Admin Control Plane"]
-        PUB["Public API (/api/state, /api/health, /ws)"]
-        ADM["Protected Admin API (/api/admin/* + Token Auth)"]
+    subgraph ControlPlane["Axum Backend & Dynamic Control Plane"]
+        WS["Real-Time Telemetry Stream (/ws)"]
+        ADM["Protected Control API (/api/admin/*)"]
+        CM["ConfigManager (Hot-Reload + runtime_config.toml)"]
+        DB[("Embedded SQLite WAL (data/arbitrage.db)")]
+        AL["AlertManager (Feishu / Slack / Telegram)"]
     end
 
-    subgraph ControlState["Hot-Reload & Persistence Plane"]
-        CM["ConfigManager (Versioned RwLock + runtime_config.toml)"]
-        CV["CredentialVault (Masked In-Memory Secrets)"]
-        AS["AuditStore (audit_log.jsonl & executions.jsonl)"]
-    end
-
-    subgraph QuantCore["Low-Latency Rust Tokio Core"]
+    subgraph TradingCore["Rust Tokio Low-Latency Core (rust_decimal)"]
         MS["Lock-Free MarketStore (Binance / OKX / Bybit Native WS)"]
-        SE["StrategyEngine (Spatial / Funding / Triangular)"]
-        RE["RiskEngine & Auto Circuit Breaker"]
-        EC["ExecutionCoordinator (Concurrent & Emergency Rollback)"]
-        DE["DynamicModeExecutor (Paper L2 VWAP <-> Live HMAC-SHA256)"]
+        SE["StrategyEngine (Skew-Biased Spatial / Funding / Triangular)"]
+        PM["PositionManager (MTM, Funding Accrual & Auto-Exit)"]
+        RE["RiskEngine (Pre-Trade + Daily Drawdown Kill-Switch)"]
+        EC["ExecutionCoordinator (Concurrent Join & Emergency Rollback)"]
     end
 
-    V1 <--> PUB
-    V2 & V3 & V4 & V5 <--> ADM
-    ADM --> CM & CV & AS
-    CM --> SE & RE & DE
-    CV --> DE
-    MS --> SE --> RE --> EC --> DE
-    EC --> AS
-    MS & RE & EC --> PUB
+    Workstation <--> WS & ADM
+    ADM --> CM & DB & AL & PM
+    MS --> SE & PM
+    SE --> RE --> EC
+    EC --> PM & DB & AL
 ```
 
 ---
 
 ## Quickstart
 
-### Prerequisites
-- **Rust 1.85+** (`cargo`, `rustc`) — or **Docker** (`docker compose`)
-
-### 1. Run Locally
-
 ```bash
 git clone https://github.com/dhlyf666666/cex-arbitrage-system.git
 cd cex-arbitrage-system
 
-# Default: Paper execution + Hybrid live WebSocket feed on port 8080
+# Run workstation locally on http://localhost:8080 (Paper execution + Hybrid live WS feeds)
 cargo run --release
-```
 
-Pure live exchange WebSocket mode (0% simulated fallback):
-
-```bash
+# Strict 100% live exchange WebSocket feeds (0% synthetic fallback)
 cargo run --release -- --feed live --mode paper
+
+# Run with Admin Bearer Token protection
+ARB_ADMIN_TOKEN="your-strong-secret" cargo run --release
 ```
 
-Enable Admin Console Bearer Token authentication:
-
-```bash
-ARB_ADMIN_TOKEN="your-strong-admin-token" cargo run --release
-```
-
-### 2. Run with Docker Compose
+### Docker Compose Deployment
 
 ```bash
 cp .env.example .env
 docker compose up --build -d
 ```
 
-Note: Update `docker-compose.yml` or mount `./data:/app/data` to persist runtime configuration changes and audit logs across container recreations.
-
-### 3. Run Automated Test Suite
+### Verification & Automated Tests
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 ```
-
----
-
-## Live Trading Safety Checklist
-
-1. Keep `execution_mode = "paper"` until your strategy parameters and risk limits are verified against `--feed live`.
-2. Use **Trade-Only** API keys (never enable withdrawal permissions) and bind IP whitelists on Binance, OKX, and Bybit.
-3. Configure `ARB_ADMIN_TOKEN` whenever exposing the Admin Console outside `127.0.0.1`.
-4. Pre-fund inventory on each active exchange and start with conservative caps (`max_order_notional_usd = "100"`, `max_consecutive_failures = 2`).
 
 ---
 

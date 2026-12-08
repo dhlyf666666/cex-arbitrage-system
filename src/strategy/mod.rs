@@ -5,6 +5,7 @@ pub mod triangular;
 use std::sync::Arc;
 
 use crate::config::SystemConfig;
+use crate::execution::portfolio::AccountPortfolio;
 use crate::market::store::MarketStore;
 use crate::persistence::ConfigManager;
 use crate::strategy::funding::FundingRateStrategy;
@@ -18,6 +19,7 @@ pub trait ArbitrageStrategy: Send + Sync {
         &self,
         store: &MarketStore,
         sys_cfg: &SystemConfig,
+        portfolio: Option<&AccountPortfolio>,
         now_ms: i64,
     ) -> Vec<ArbitrageOpportunity>;
 }
@@ -78,6 +80,15 @@ impl StrategyEngine {
     }
 
     pub fn scan_all(&self, store: &MarketStore, now_ms: i64) -> Vec<ArbitrageOpportunity> {
+        self.scan_all_with_portfolio(store, None, now_ms)
+    }
+
+    pub fn scan_all_with_portfolio(
+        &self,
+        store: &MarketStore,
+        portfolio: Option<&AccountPortfolio>,
+        now_ms: i64,
+    ) -> Vec<ArbitrageOpportunity> {
         let sys_cfg = self.config_mgr.get();
         let mut all = Vec::new();
         for strat in self.strategies.iter() {
@@ -87,7 +98,7 @@ impl StrategyEngine {
                 StrategyKind::Triangular => sys_cfg.strategies.triangular.enabled,
             };
             if active {
-                all.extend(strat.evaluate_dynamic(store, &sys_cfg, now_ms));
+                all.extend(strat.evaluate_dynamic(store, &sys_cfg, portfolio, now_ms));
             }
         }
         all.sort_by_key(|a| std::cmp::Reverse(a.net_edge_bps));

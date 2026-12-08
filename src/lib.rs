@@ -1,8 +1,10 @@
+pub mod alerts;
 pub mod config;
 pub mod engine;
 pub mod execution;
 pub mod market;
 pub mod persistence;
+pub mod positions;
 pub mod risk;
 pub mod strategy;
 pub mod types;

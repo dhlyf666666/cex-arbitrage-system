@@ -552,3 +552,139 @@ async fn test_admin_live_mode_safety_guard_and_masked_credentials_vault() {
     assert_eq!(res_allowed.status(), StatusCode::OK);
     assert_eq!(engine.config_mgr.get().execution_mode, ExecutionMode::Live);
 }
+
+#[tokio::test]
+async fn test_hedged_position_lifecycle_funding_settlement_and_dual_leg_unwind() {
+    let cfg = SystemConfig::default();
+    let engine = ArbitrageEngine::new(cfg);
+    let now = Utc::now().timestamp_millis();
+
+    engine.store.update_book(make_book(
+        ExchangeId::Okx,
+        "ETH/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(3399), dec!(20))],
+        vec![(dec!(3400), dec!(20))],
+        now,
+    ));
+    engine.store.update_book(make_book(
+        ExchangeId::Okx,
+        "ETH/USDT",
+        InstrumentType::Perp,
+        vec![(dec!(3405), dec!(20))],
+        vec![(dec!(3406), dec!(20))],
+        now,
+    ));
+    engine.store.update_funding(FundingRateTick {
+        exchange: ExchangeId::Okx,
+        symbol: "ETH/USDT".to_string(),
+        funding_rate: dec!(0.0007), // 7 bps per 8h => 76.65% APR
+        mark_price: dec!(3405.5),
+        index_price: dec!(3400.0),
+        next_funding_time_ms: now + 3_600_000,
+        timestamp_ms: now,
+        source: FeedSource::Simulated,
+    });
+
+    // 1. Evaluate step opens a tracked Spot-Perp HedgedPosition
+    engine.evaluate_step().await;
+    assert_eq!(engine.position_mgr.open_count(), 1);
+    let open_pos = engine.position_mgr.all_positions().remove(0);
+    assert!(engine.portfolio.perp_position(ExchangeId::Okx, "ETH/USDT") < Decimal::ZERO);
+
+    // 2. Settle an 8-hour funding cycle -> accrues positive funding yield
+    let collected = engine.settle_open_funding();
+    assert!(collected > Decimal::ZERO);
+
+    // 3. Unwind hedged position via Admin API (`POST /api/admin/positions/:id/close`)
+    let app = build_router(engine.clone());
+    let close_res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/admin/positions/{}/close", open_pos.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(close_res.status(), StatusCode::OK);
+    assert_eq!(engine.position_mgr.open_count(), 0);
+
+    // Perp hedge position returned to flat (delta 0)
+    assert_eq!(
+        engine.portfolio.perp_position(ExchangeId::Okx, "ETH/USDT"),
+        Decimal::ZERO
+    );
+}
+
+#[tokio::test]
+async fn test_inventory_rebalancer_skew_bias_and_sqlite_blotter() {
+    use cex_arbitrage_system::positions::InventoryRebalancer;
+
+    let cfg = SystemConfig::default();
+    let engine = ArbitrageEngine::new(cfg);
+
+    // Create heavy inventory skew: OKX holds 90k USDT / 0.05 BTC; Binance holds 5k USDT / 1.20 BTC
+    engine
+        .portfolio
+        .set_spot_balance(ExchangeId::Okx, "USDT", dec!(90000));
+    engine
+        .portfolio
+        .set_spot_balance(ExchangeId::Okx, "BTC", dec!(0.05));
+    engine
+        .portfolio
+        .set_spot_balance(ExchangeId::Binance, "USDT", dec!(5000));
+    engine
+        .portfolio
+        .set_spot_balance(ExchangeId::Binance, "BTC", dec!(1.20));
+    engine
+        .portfolio
+        .set_spot_balance(ExchangeId::Bybit, "USDT", dec!(5000));
+    engine
+        .portfolio
+        .set_spot_balance(ExchangeId::Bybit, "BTC", dec!(0.05));
+
+    // Rebalancing route (Buy BTC on OKX using surplus USDT -> Sell BTC on Binance using surplus BTC)
+    // must receive a NEGATIVE threshold discount (easier to trigger)!
+    let discount_bps = InventoryRebalancer::route_skew_threshold_adjustment_bps(
+        &engine.portfolio,
+        ExchangeId::Okx,
+        ExchangeId::Binance,
+        "BTC/USDT",
+        dec!(2.0),
+    );
+    assert!(discount_bps < dec!(-1.0));
+
+    // Skew-worsening route (Buy Binance -> Sell OKX) must receive a POSITIVE penalty!
+    let penalty_bps = InventoryRebalancer::route_skew_threshold_adjustment_bps(
+        &engine.portfolio,
+        ExchangeId::Binance,
+        ExchangeId::Okx,
+        "BTC/USDT",
+        dec!(2.0),
+    );
+    assert!(penalty_bps > dec!(1.0));
+
+    let skew_report = InventoryRebalancer::analyze(
+        &engine.portfolio,
+        &engine.store,
+        &[ExchangeId::Binance, ExchangeId::Okx, ExchangeId::Bybit],
+        dec!(75.0),
+    );
+    assert!(skew_report.has_high_skew);
+    assert!(!skew_report.recommendations.is_empty());
+
+    // Verify SQLite execution query endpoint responds cleanly
+    let app = build_router(engine);
+    let sq_res = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/admin/executions?strategy=all&status=all&limit=20")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sq_res.status(), StatusCode::OK);
+}

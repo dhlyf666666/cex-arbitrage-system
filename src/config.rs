@@ -34,6 +34,8 @@ pub struct SystemConfig {
     pub exchanges: ExchangesConfig,
     pub strategies: StrategiesConfig,
     pub risk: RiskConfig,
+    #[serde(default)]
+    pub alerts: AlertsConfig,
     pub paper: PaperConfig,
 }
 
@@ -103,12 +105,35 @@ pub struct StrategiesConfig {
     pub triangular: TriangularStrategyConfig,
 }
 
+fn default_depth_ratio() -> Decimal {
+    dec!(1.5)
+}
+fn default_skew_bias() -> Decimal {
+    dec!(1.8)
+}
+fn default_auto_exit_apr() -> Decimal {
+    dec!(5.0)
+}
+fn default_max_open_pos() -> usize {
+    6
+}
+fn default_daily_dd() -> Decimal {
+    dec!(500)
+}
+fn default_max_skew_pct() -> Decimal {
+    dec!(78.0)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpatialStrategyConfig {
     pub enabled: bool,
     pub min_net_spread_bps: Decimal,
     pub target_notional_usd: Decimal,
     pub slippage_buffer_bps: Decimal,
+    #[serde(default = "default_depth_ratio")]
+    pub min_depth_coverage_ratio: Decimal,
+    #[serde(default = "default_skew_bias")]
+    pub inventory_skew_bias_bps: Decimal,
     pub symbols: Vec<String>,
 }
 
@@ -117,8 +142,12 @@ pub struct FundingStrategyConfig {
     pub enabled: bool,
     pub min_funding_rate_bps: Decimal,
     pub min_annualized_yield_pct: Decimal,
+    #[serde(default = "default_auto_exit_apr")]
+    pub auto_exit_annualized_yield_pct: Decimal,
     pub max_adverse_basis_bps: Decimal,
     pub target_notional_usd: Decimal,
+    #[serde(default = "default_max_open_pos")]
+    pub max_open_positions: usize,
     pub symbols: Vec<String>,
 }
 
@@ -145,10 +174,41 @@ pub struct TriangularCycleConfig {
 pub struct RiskConfig {
     pub max_order_notional_usd: Decimal,
     pub max_total_exposure_usd: Decimal,
+    #[serde(default = "default_daily_dd")]
+    pub max_daily_drawdown_usd: Decimal,
+    #[serde(default = "default_max_skew_pct")]
+    pub max_inventory_skew_pct: Decimal,
     pub max_book_staleness_ms: i64,
     pub max_consecutive_failures: u32,
     pub cooldown_ms_per_route: i64,
     pub simulated_leg_failure_rate: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlertsConfig {
+    pub enabled: bool,
+    pub feishu_webhook_url: String,
+    pub slack_webhook_url: String,
+    pub telegram_bot_token: String,
+    pub telegram_chat_id: String,
+    pub notify_on_rollback: bool,
+    pub notify_on_circuit_breaker: bool,
+    pub notify_on_skew: bool,
+}
+
+impl Default for AlertsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            feishu_webhook_url: String::new(),
+            slack_webhook_url: String::new(),
+            telegram_bot_token: String::new(),
+            telegram_chat_id: String::new(),
+            notify_on_rollback: true,
+            notify_on_circuit_breaker: true,
+            notify_on_skew: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

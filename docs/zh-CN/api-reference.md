@@ -57,4 +57,11 @@
 | `POST` | `/api/admin/portfolio/reset` | 一键重置所有交易所模拟盘初始资金并清空永续对冲持仓 |
 | `DELETE` | `/api/admin/telemetry` | 清空运行时成交计数与累计 PnL 收益曲线 |
 | `GET` | `/api/admin/export/executions.csv` | 导出并下载 CSV 格式历史成交与盈亏审计台账 |
-| `GET` | `/api/admin/audit-logs` | 查询按时间倒序排列的后台参数变更与运维审计日志列表 |
+| `GET` | `/api/admin/executions` | SQLite 条件筛选历史成交台账 (`?strategy=...&status=...&limit=100`) |
+| `POST` | `/api/admin/positions/:id/close` | 一键原子平仓指定期现套利对冲头寸（并发卖出现货 + 买平永续空单） |
+| `POST` | `/api/admin/positions/settle-funding` | 对所有活跃期现对冲头寸执行一次 8h 资金费收益入账结算 |
+| `POST` | `/api/admin/portfolio/rebalance` | 执行跨交易所头寸再平衡资金划转 (`from_exchange`, `to_exchange`, `asset`, `amount`) |
+| `PUT` | `/api/admin/config/alerts` | 热更新飞书 / Slack / Telegram 告警 Webhook 通道配置 |
+| `POST` | `/api/admin/alerts/ack` | 将所有未读风控与异常回滚告警标记为已读 |
+| `POST` | `/api/admin/alerts/test` | 发送 Webhook 连通性测试告警 |
+| `GET` | `/api/admin/audit-logs` | 查询 SQLite 持久化的后台参数变更与运维审计日志列表 |

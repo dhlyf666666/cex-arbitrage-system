@@ -1,19 +1,22 @@
 use std::env;
 
-use axum::extract::State;
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use uuid::Uuid;
 
+use crate::alerts::AlertSeverity;
 use crate::config::{
-    ExchangesConfig, ExecutionMode, FeedMode, PaperConfig, RiskConfig, StrategiesConfig,
-    SystemConfig,
+    AlertsConfig, ExchangesConfig, ExecutionMode, FeedMode, PaperConfig, RiskConfig,
+    StrategiesConfig, SystemConfig,
 };
 use crate::engine::ArbitrageEngine;
 use crate::execution::live::UpdateCredentialsPayload;
+use crate::positions::InventoryRebalancer;
 use crate::types::ExchangeId;
 
 fn expected_admin_token() -> Option<String> {
@@ -50,7 +53,7 @@ pub fn verify_admin(headers: &HeaderMap) -> Result<String, (StatusCode, Json<ser
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "admin-console".to_string());
+        .unwrap_or_else(|| "operator".to_string());
 
     let Some(expected) = expected_admin_token() else {
         return Ok(actor);
@@ -82,6 +85,7 @@ pub struct AdminConfigResponse {
     pub ok: bool,
     pub version: u64,
     pub runtime_file: Option<String>,
+    pub sqlite_db: String,
     pub config: SystemConfig,
     pub toml_raw: String,
 }
@@ -99,6 +103,7 @@ pub async fn get_admin_config(
         ok: true,
         version: engine.config_mgr.version(),
         runtime_file: engine.config_mgr.runtime_file_path(),
+        sqlite_db: engine.db.db_path().to_string(),
         config: cfg,
         toml_raw,
     })
@@ -116,13 +121,12 @@ pub async fn update_strategies_config(
     };
 
     let summary = format!(
-        "Updated strategies: spatial(enabled={}, min={}bps, ${}), funding(enabled={}, min_apr={}%), triangular(enabled={}, min={}bps, cycles={})",
-        payload.spatial.enabled,
+        "Updated strategies: spatial(min={}bps, skew_bias={}bps, ${}), funding(min_apr={}%, exit_apr={}%), triangular(min={}bps, cycles={})",
         payload.spatial.min_net_spread_bps,
+        payload.spatial.inventory_skew_bias_bps,
         payload.spatial.target_notional_usd,
-        payload.funding.enabled,
         payload.funding.min_annualized_yield_pct,
-        payload.triangular.enabled,
+        payload.funding.auto_exit_annualized_yield_pct,
         payload.triangular.min_net_profit_bps,
         payload.triangular.cycles.len()
     );
@@ -142,7 +146,7 @@ pub async fn update_strategies_config(
                     "ok": true,
                     "version": ver,
                     "config": updated,
-                    "message": "Strategy parameters hot-applied and persisted"
+                    "message": "Strategy engine parameters hot-applied and persisted"
                 })),
             )
                 .into_response()
@@ -204,7 +208,7 @@ pub async fn update_exchanges_config(
     }
 
     let summary = format!(
-        "Updated venues & modes: exec={:?}, feed={:?}, symbols={}, binance={}, okx={}, bybit={}",
+        "Updated gateways & modes: exec={:?}, feed={:?}, symbols={}, binance={}, okx={}, bybit={}",
         payload.execution_mode,
         payload.feed_mode,
         cleaned_symbols.len(),
@@ -230,7 +234,7 @@ pub async fn update_exchanges_config(
                     "ok": true,
                     "version": ver,
                     "config": updated,
-                    "message": "Exchange endpoints, fees, and mode settings hot-applied"
+                    "message": "Exchange gateways, fee schedules, and feed mode hot-applied"
                 })),
             )
                 .into_response()
@@ -254,13 +258,12 @@ pub async fn update_risk_config(
     };
 
     let summary = format!(
-        "Updated risk limits: max_order=${}, max_exposure=${}, max_staleness={}ms, max_fails={}, cooldown={}ms, sim_fail_rate={}",
+        "Updated risk guardrails: max_order=${}, max_exp=${}, max_daily_dd=${}, max_skew={}%, max_fails={}",
         payload.max_order_notional_usd,
         payload.max_total_exposure_usd,
-        payload.max_book_staleness_ms,
+        payload.max_daily_drawdown_usd,
+        payload.max_inventory_skew_pct,
         payload.max_consecutive_failures,
-        payload.cooldown_ms_per_route,
-        payload.simulated_leg_failure_rate
     );
 
     match engine.config_mgr.update_with(true, |cfg| {
@@ -277,7 +280,7 @@ pub async fn update_risk_config(
                     "ok": true,
                     "version": ver,
                     "config": updated,
-                    "message": "Risk thresholds hot-applied and persisted"
+                    "message": "Risk & drawdown thresholds hot-applied and persisted"
                 })),
             )
                 .into_response()
@@ -288,6 +291,239 @@ pub async fn update_risk_config(
         )
             .into_response(),
     }
+}
+
+pub async fn update_alerts_config(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(payload): Json<AlertsConfig>,
+) -> impl IntoResponse {
+    let actor = match verify_admin(&headers) {
+        Ok(a) => a,
+        Err(err) => return err.into_response(),
+    };
+
+    match engine.config_mgr.update_with(true, |cfg| {
+        cfg.alerts = payload;
+        Ok(())
+    }) {
+        Ok((ver, updated)) => {
+            engine.audit_store.record(
+                actor,
+                "alerts",
+                "update_webhooks",
+                "Updated notification webhook channels & alert triggers",
+                ver,
+            );
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "version": ver,
+                    "config": updated,
+                    "message": "Alert & Webhook settings saved"
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn ack_all_alerts(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    if let Err(err) = verify_admin(&headers) {
+        return err.into_response();
+    }
+    engine.alert_mgr.acknowledge_all();
+    Json(json!({ "ok": true, "message": "All alerts marked as acknowledged" })).into_response()
+}
+
+pub async fn send_test_alert(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    if let Err(err) = verify_admin(&headers) {
+        return err.into_response();
+    }
+    engine.alert_mgr.emit(
+        AlertSeverity::Info,
+        "test",
+        "Webhook & Alert CenterConnectivity Test",
+        "Operator triggered manual alert verification from Admin Console.",
+    );
+    Json(json!({ "ok": true, "message": "Test alert emitted & dispatched to configured webhooks" }))
+        .into_response()
+}
+
+pub async fn close_position_handler(
+    headers: HeaderMap,
+    Path(pos_id): Path<Uuid>,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    let actor = match verify_admin(&headers) {
+        Ok(a) => a,
+        Err(err) => return err.into_response(),
+    };
+
+    match engine
+        .close_hedged_position(pos_id, "Manual operator unwind via Positions Desk")
+        .await
+    {
+        Ok(closed) => {
+            engine.audit_store.record(
+                actor,
+                "positions",
+                "close_position",
+                format!(
+                    "Closed {} {} hedged position (Net PnL: ${:.4})",
+                    closed.exchange, closed.symbol, closed.net_pnl_usd
+                ),
+                engine.config_mgr.version(),
+            );
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "position": closed,
+                    "message": format!("Dual-leg unwind completed (Net PnL: ${:.4})", closed.net_pnl_usd)
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn settle_funding_handler(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    let actor = match verify_admin(&headers) {
+        Ok(a) => a,
+        Err(err) => return err.into_response(),
+    };
+    let collected = engine.settle_open_funding();
+    engine.audit_store.record(
+        actor,
+        "positions",
+        "settle_funding",
+        format!(
+            "Settled 8h funding interval across open positions (+${:.4})",
+            collected
+        ),
+        engine.config_mgr.version(),
+    );
+    Json(json!({
+        "ok": true,
+        "collected_usd": collected,
+        "message": format!("8h funding cycle settled across open hedges (+${:.4} USDT)", collected)
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RebalanceTransferRequest {
+    pub from_exchange: ExchangeId,
+    pub to_exchange: ExchangeId,
+    pub asset: String,
+    pub amount: Decimal,
+}
+
+pub async fn execute_rebalance_handler(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<RebalanceTransferRequest>,
+) -> impl IntoResponse {
+    let actor = match verify_admin(&headers) {
+        Ok(a) => a,
+        Err(err) => return err.into_response(),
+    };
+
+    if engine.config_mgr.get().execution_mode == ExecutionMode::Live {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "On-chain withdrawals are disabled by trade-only API key security policy; execute transfer on exchange sub-account portal"
+            })),
+        )
+            .into_response();
+    }
+
+    let asset = req.asset.trim().to_uppercase();
+    match InventoryRebalancer::execute_paper_rebalance(
+        &engine.portfolio,
+        req.from_exchange,
+        req.to_exchange,
+        &asset,
+        req.amount,
+    ) {
+        Ok(()) => {
+            engine.audit_store.record(
+                actor,
+                "rebalance",
+                "transfer_rebalance",
+                format!(
+                    "Rebalanced {} {} from {} -> {}",
+                    req.amount, asset, req.from_exchange, req.to_exchange
+                ),
+                engine.config_mgr.version(),
+            );
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "message": format!("Transferred {} {} from {} to {}", req.amount, asset, req.from_exchange, req.to_exchange)
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ExecutionsQuery {
+    pub strategy: Option<String>,
+    pub status: Option<String>,
+    pub limit: Option<usize>,
+}
+
+pub async fn query_sqlite_executions(
+    headers: HeaderMap,
+    Query(q): Query<ExecutionsQuery>,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    if let Err(err) = verify_admin(&headers) {
+        return err.into_response();
+    }
+    let strat = q
+        .strategy
+        .as_deref()
+        .filter(|s| !s.is_empty() && *s != "all");
+    let st = q.status.as_deref().filter(|s| !s.is_empty() && *s != "all");
+    let lim = q.limit.unwrap_or(100).min(500);
+
+    let rows = engine
+        .db
+        .query_executions(strat, st, lim)
+        .unwrap_or_default();
+    Json(json!({ "ok": true, "executions": rows })).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -506,6 +742,7 @@ pub async fn reset_paper_portfolio(
     engine
         .portfolio
         .reset_to_paper_config(&cfg.paper, &ExchangeId::ALL);
+    engine.position_mgr.clear_all();
 
     engine.audit_store.record(
         actor,
