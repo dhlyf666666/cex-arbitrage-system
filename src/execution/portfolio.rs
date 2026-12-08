@@ -30,18 +30,30 @@ struct PortfolioInner {
 
 impl AccountPortfolio {
     pub fn new_paper(paper_cfg: &PaperConfig, enabled_exchanges: &[ExchangeId]) -> Self {
-        let mut spot_balances = HashMap::new();
-        let initial = paper_cfg.initial_balances();
-        for &ex in enabled_exchanges {
-            for (asset, qty) in &initial {
-                spot_balances.insert((ex, asset.clone()), *qty);
-            }
-        }
-        Self {
+        let portfolio = Self {
             inner: Arc::new(RwLock::new(PortfolioInner {
-                spot_balances,
+                spot_balances: HashMap::new(),
                 perp_positions: HashMap::new(),
             })),
+        };
+        portfolio.reset_to_paper_config(paper_cfg, enabled_exchanges);
+        portfolio
+    }
+
+    pub fn reset_to_paper_config(&self, paper_cfg: &PaperConfig, exchanges: &[ExchangeId]) {
+        let mut guard = self.inner.write();
+        guard.spot_balances.clear();
+        guard.perp_positions.clear();
+        let initial = paper_cfg.initial_balances();
+        let targets = if exchanges.is_empty() {
+            &ExchangeId::ALL[..]
+        } else {
+            exchanges
+        };
+        for &ex in targets {
+            for (asset, qty) in &initial {
+                guard.spot_balances.insert((ex, asset.clone()), *qty);
+            }
         }
     }
 
@@ -58,7 +70,7 @@ impl AccountPortfolio {
         self.inner
             .write()
             .spot_balances
-            .insert((exchange, asset.to_uppercase()), amount);
+            .insert((exchange, asset.to_uppercase()), amount.max(Decimal::ZERO));
     }
 
     pub fn perp_position(&self, exchange: ExchangeId, symbol: &str) -> Decimal {
@@ -68,6 +80,10 @@ impl AccountPortfolio {
             .get(&(exchange, symbol.to_string()))
             .copied()
             .unwrap_or(Decimal::ZERO)
+    }
+
+    pub fn clear_perp_positions(&self) {
+        self.inner.write().perp_positions.clear();
     }
 
     pub fn total_perp_exposure_usd(&self, store: &MarketStore) -> Decimal {
@@ -138,7 +154,6 @@ impl AccountPortfolio {
                         *q_bal += quote_qty;
                     }
                 }
-                // Deduct fee in USDT from exchange wallet
                 let usdt_bal = guard
                     .spot_balances
                     .entry((exchange, "USDT".to_string()))

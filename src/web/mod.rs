@@ -1,10 +1,12 @@
+pub mod admin;
+
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
@@ -14,6 +16,7 @@ use tower_http::cors::CorsLayer;
 use crate::engine::ArbitrageEngine;
 use crate::market::simulator::InjectedScenario;
 use crate::types::{ExchangeId, StrategyKind};
+use crate::web::admin::verify_admin;
 
 const INDEX_HTML: &str = include_str!("../../web/index.html");
 const STYLES_CSS: &str = include_str!("../../web/styles.css");
@@ -53,12 +56,49 @@ pub fn build_router(engine: ArbitrageEngine) -> Router {
         .route("/styles.css", get(serve_css))
         .route("/app.js", get(serve_js))
         .route("/ws", get(ws_handler))
+        // Public monitoring & status endpoints
         .route("/api/health", get(api_health))
         .route("/api/state", get(api_state))
+        .route("/api/auth/status", get(admin::api_auth_status))
+        // Quick operator runtime controls
         .route("/api/control/pause", post(api_pause))
         .route("/api/control/strategy", post(api_toggle_strategy))
         .route("/api/control/circuit-breaker", post(api_circuit_breaker))
         .route("/api/sim/inject", post(api_sim_inject))
+        // Admin Configuration & Management Backend API
+        .route("/api/admin/config", get(admin::get_admin_config))
+        .route(
+            "/api/admin/config/strategies",
+            put(admin::update_strategies_config),
+        )
+        .route(
+            "/api/admin/config/exchanges",
+            put(admin::update_exchanges_config),
+        )
+        .route("/api/admin/config/risk", put(admin::update_risk_config))
+        .route(
+            "/api/admin/config/import-toml",
+            post(admin::import_toml_config),
+        )
+        .route("/api/admin/config/reset", post(admin::reset_factory_config))
+        .route(
+            "/api/admin/credentials",
+            get(admin::get_credentials_status).put(admin::update_credentials),
+        )
+        .route(
+            "/api/admin/portfolio/balance",
+            post(admin::set_wallet_balance),
+        )
+        .route(
+            "/api/admin/portfolio/reset",
+            post(admin::reset_paper_portfolio),
+        )
+        .route("/api/admin/telemetry", delete(admin::clear_telemetry))
+        .route(
+            "/api/admin/export/executions.csv",
+            get(admin::export_executions_csv),
+        )
+        .route("/api/admin/audit-logs", get(admin::get_audit_logs))
         .layer(CorsLayer::permissive())
         .with_state(engine)
 }
@@ -85,11 +125,13 @@ async fn serve_js() -> impl IntoResponse {
 }
 
 async fn api_health(State(engine): State<ArbitrageEngine>) -> impl IntoResponse {
+    let cfg = engine.config_mgr.get();
     Json(json!({
         "status": "ok",
         "service": "cex-arbitrage-system",
-        "execution_mode": engine.config.execution_mode,
-        "feed_mode": engine.config.feed_mode,
+        "config_version": engine.config_mgr.version(),
+        "execution_mode": cfg.execution_mode,
+        "feed_mode": cfg.feed_mode,
         "circuit_breaker_active": engine.risk_engine.is_circuit_breaker_active(),
     }))
 }
@@ -99,10 +141,26 @@ async fn api_state(State(engine): State<ArbitrageEngine>) -> impl IntoResponse {
 }
 
 async fn api_pause(
+    headers: HeaderMap,
     State(engine): State<ArbitrageEngine>,
     Json(req): Json<PauseRequest>,
 ) -> impl IntoResponse {
+    let actor = match verify_admin(&headers) {
+        Ok(a) => a,
+        Err(err) => return err.into_response(),
+    };
     engine.set_paused(req.paused);
+    engine.audit_store.record(
+        actor,
+        "operations",
+        if req.paused { "pause" } else { "resume" },
+        if req.paused {
+            "Paused order dispatch engine"
+        } else {
+            "Resumed order dispatch engine"
+        },
+        engine.config_mgr.version(),
+    );
     Json(ControlAck {
         ok: true,
         message: if req.paused {
@@ -111,30 +169,56 @@ async fn api_pause(
             "Engine resumed".to_string()
         },
     })
+    .into_response()
 }
 
 async fn api_toggle_strategy(
+    headers: HeaderMap,
     State(engine): State<ArbitrageEngine>,
     Json(req): Json<StrategyToggleRequest>,
 ) -> impl IntoResponse {
+    let actor = match verify_admin(&headers) {
+        Ok(a) => a,
+        Err(err) => return err.into_response(),
+    };
     engine
         .strategy_engine
         .set_enabled(req.strategy, req.enabled);
+    engine.audit_store.record(
+        actor,
+        "strategies",
+        "toggle_strategy",
+        format!("Set strategy {:?} enabled={}", req.strategy, req.enabled),
+        engine.config_mgr.version(),
+    );
     Json(ControlAck {
         ok: true,
         message: format!("Strategy {:?} set to {}", req.strategy, req.enabled),
     })
+    .into_response()
 }
 
 async fn api_circuit_breaker(
+    headers: HeaderMap,
     State(engine): State<ArbitrageEngine>,
     Json(req): Json<CircuitBreakerRequest>,
 ) -> impl IntoResponse {
+    let actor = match verify_admin(&headers) {
+        Ok(a) => a,
+        Err(err) => return err.into_response(),
+    };
     match req.action.as_str() {
         "trip" => {
-            engine.risk_engine.trip_circuit_breaker(
-                req.reason
-                    .unwrap_or_else(|| "Manual operator kill-switch".to_string()),
+            let reason = req
+                .reason
+                .unwrap_or_else(|| "Manual operator kill-switch".to_string());
+            engine.risk_engine.trip_circuit_breaker(reason.clone());
+            engine.audit_store.record(
+                actor,
+                "risk",
+                "trip_circuit_breaker",
+                format!("Tripped circuit breaker: {}", reason),
+                engine.config_mgr.version(),
             );
             (
                 StatusCode::OK,
@@ -143,9 +227,17 @@ async fn api_circuit_breaker(
                     message: "Circuit breaker tripped".to_string(),
                 }),
             )
+                .into_response()
         }
         "reset" => {
             engine.risk_engine.reset_circuit_breaker();
+            engine.audit_store.record(
+                actor,
+                "risk",
+                "reset_circuit_breaker",
+                "Reset risk circuit breaker",
+                engine.config_mgr.version(),
+            );
             (
                 StatusCode::OK,
                 Json(ControlAck {
@@ -153,6 +245,7 @@ async fn api_circuit_breaker(
                     message: "Circuit breaker reset".to_string(),
                 }),
             )
+                .into_response()
         }
         _ => (
             StatusCode::BAD_REQUEST,
@@ -160,14 +253,19 @@ async fn api_circuit_breaker(
                 ok: false,
                 message: "Unknown action; expected 'trip' or 'reset'".to_string(),
             }),
-        ),
+        )
+            .into_response(),
     }
 }
 
 async fn api_sim_inject(
+    headers: HeaderMap,
     State(engine): State<ArbitrageEngine>,
     Json(req): Json<InjectScenarioRequest>,
 ) -> impl IntoResponse {
+    if let Err(err) = verify_admin(&headers) {
+        return err.into_response();
+    }
     engine.risk_engine.clear_cooldown();
     match req.scenario.as_str() {
         "spatial" => {
@@ -187,6 +285,7 @@ async fn api_sim_inject(
                     message: "Injected 38 bps ETH/USDT cross-CEX spatial spread".to_string(),
                 }),
             )
+                .into_response()
         }
         "funding" => {
             engine.sim_controller.inject(
@@ -205,6 +304,7 @@ async fn api_sim_inject(
                         .to_string(),
                 }),
             )
+                .into_response()
         }
         "triangular" => {
             engine.sim_controller.inject(
@@ -223,6 +323,7 @@ async fn api_sim_inject(
                         .to_string(),
                 }),
             )
+                .into_response()
         }
         "rollback" => {
             engine.trigger_rollback_demo();
@@ -235,6 +336,7 @@ async fn api_sim_inject(
                             .to_string(),
                 }),
             )
+                .into_response()
         }
         _ => (
             StatusCode::BAD_REQUEST,
@@ -242,7 +344,8 @@ async fn api_sim_inject(
                 ok: false,
                 message: "Unknown scenario".to_string(),
             }),
-        ),
+        )
+            .into_response(),
     }
 }
 
@@ -254,7 +357,7 @@ async fn ws_handler(
 }
 
 async fn stream_dashboard_ws(mut socket: WebSocket, engine: ArbitrageEngine) {
-    let interval_ms = engine.config.server.ws_push_interval_ms.max(100);
+    let interval_ms = engine.config_mgr.get().server.ws_push_interval_ms.max(100);
     let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
 
     loop {

@@ -1,5 +1,6 @@
 use std::env;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -8,15 +9,17 @@ use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
 use chrono::{SecondsFormat, Utc};
 use hmac::{Hmac, Mac};
+use parking_lot::RwLock;
 use reqwest::Client;
 use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::Sha256;
 
-use crate::config::ExchangesConfig;
 use crate::execution::portfolio::AccountPortfolio;
 use crate::execution::ExchangeExecutor;
 use crate::market::store::MarketStore;
+use crate::persistence::ConfigManager;
 use crate::types::{
     to_exchange_symbol, ExchangeId, InstrumentType, LegExecutionResult, OrderRequest, Side,
 };
@@ -67,6 +70,20 @@ pub fn sign_bybit_v5_request(
     hex::encode(mac.finalize().into_bytes())
 }
 
+fn mask_secret(opt: &Option<String>) -> String {
+    let Some(s) = opt else {
+        return String::new();
+    };
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= 6 {
+        "******".to_string()
+    } else {
+        let prefix: String = chars[..3].iter().collect();
+        let suffix: String = chars[chars.len() - 3..].iter().collect();
+        format!("{}****{}", prefix, suffix)
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct ExchangeCredentials {
     pub binance_key: Option<String>,
@@ -98,19 +115,126 @@ impl ExchangeCredentials {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CredentialsStatusSnapshot {
+    pub binance_configured: bool,
+    pub binance_key_masked: String,
+    pub okx_configured: bool,
+    pub okx_key_masked: String,
+    pub bybit_configured: bool,
+    pub bybit_key_masked: String,
+    pub any_live_ready: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UpdateCredentialsPayload {
+    pub binance_key: Option<String>,
+    pub binance_secret: Option<String>,
+    pub okx_key: Option<String>,
+    pub okx_secret: Option<String>,
+    pub okx_passphrase: Option<String>,
+    pub bybit_key: Option<String>,
+    pub bybit_secret: Option<String>,
+    #[serde(default)]
+    pub clear_exchange: Option<ExchangeId>,
+}
+
+#[derive(Clone)]
+pub struct CredentialVault {
+    inner: Arc<RwLock<ExchangeCredentials>>,
+}
+
+impl Default for CredentialVault {
+    fn default() -> Self {
+        Self::from_env()
+    }
+}
+
+impl CredentialVault {
+    pub fn from_env() -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(ExchangeCredentials::from_env())),
+        }
+    }
+
+    pub fn get(&self) -> ExchangeCredentials {
+        self.inner.read().clone()
+    }
+
+    pub fn masked_status(&self) -> CredentialsStatusSnapshot {
+        let g = self.inner.read();
+        let bin_ok = g.binance_key.is_some() && g.binance_secret.is_some();
+        let okx_ok = g.okx_key.is_some() && g.okx_secret.is_some() && g.okx_passphrase.is_some();
+        let byb_ok = g.bybit_key.is_some() && g.bybit_secret.is_some();
+        CredentialsStatusSnapshot {
+            binance_configured: bin_ok,
+            binance_key_masked: mask_secret(&g.binance_key),
+            okx_configured: okx_ok,
+            okx_key_masked: mask_secret(&g.okx_key),
+            bybit_configured: byb_ok,
+            bybit_key_masked: mask_secret(&g.bybit_key),
+            any_live_ready: bin_ok || okx_ok || byb_ok,
+        }
+    }
+
+    pub fn update(&self, payload: UpdateCredentialsPayload) {
+        let mut g = self.inner.write();
+        if let Some(ex) = payload.clear_exchange {
+            match ex {
+                ExchangeId::Binance => {
+                    g.binance_key = None;
+                    g.binance_secret = None;
+                }
+                ExchangeId::Okx => {
+                    g.okx_key = None;
+                    g.okx_secret = None;
+                    g.okx_passphrase = None;
+                }
+                ExchangeId::Bybit => {
+                    g.bybit_key = None;
+                    g.bybit_secret = None;
+                }
+            }
+        }
+        let clean =
+            |opt: Option<String>| opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        if let Some(v) = clean(payload.binance_key) {
+            g.binance_key = Some(v);
+        }
+        if let Some(v) = clean(payload.binance_secret) {
+            g.binance_secret = Some(v);
+        }
+        if let Some(v) = clean(payload.okx_key) {
+            g.okx_key = Some(v);
+        }
+        if let Some(v) = clean(payload.okx_secret) {
+            g.okx_secret = Some(v);
+        }
+        if let Some(v) = clean(payload.okx_passphrase) {
+            g.okx_passphrase = Some(v);
+        }
+        if let Some(v) = clean(payload.bybit_key) {
+            g.bybit_key = Some(v);
+        }
+        if let Some(v) = clean(payload.bybit_secret) {
+            g.bybit_secret = Some(v);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct LiveRestExecutor {
     client: Client,
-    exchanges: ExchangesConfig,
-    creds: ExchangeCredentials,
+    config_mgr: ConfigManager,
+    vault: CredentialVault,
     store: MarketStore,
     portfolio: AccountPortfolio,
 }
 
 impl LiveRestExecutor {
     pub fn new(
-        exchanges: ExchangesConfig,
-        creds: ExchangeCredentials,
+        config_mgr: ConfigManager,
+        vault: CredentialVault,
         store: MarketStore,
         portfolio: AccountPortfolio,
     ) -> Self {
@@ -121,26 +245,26 @@ impl LiveRestExecutor {
             .expect("failed to build reqwest client");
         Self {
             client,
-            exchanges,
-            creds,
+            config_mgr,
+            vault,
             store,
             portfolio,
         }
     }
 
     async fn place_binance(&self, req: &OrderRequest) -> Result<(String, Decimal, Decimal)> {
-        let api_key = self
-            .creds
+        let creds = self.vault.get();
+        let api_key = creds
             .binance_key
             .as_deref()
             .context("missing BINANCE_API_KEY")?;
-        let secret = self
-            .creds
+        let secret = creds
             .binance_secret
             .as_deref()
             .context("missing BINANCE_API_SECRET")?;
 
-        let cfg = &self.exchanges.binance;
+        let sys_cfg = self.config_mgr.get();
+        let cfg = &sys_cfg.exchanges.binance;
         let (base_url, path) = match req.instrument {
             InstrumentType::Spot => (&cfg.spot_rest_url, "/api/v3/order"),
             InstrumentType::Perp => (&cfg.perp_rest_url, "/fapi/v1/order"),
@@ -191,22 +315,18 @@ impl LiveRestExecutor {
     }
 
     async fn place_okx(&self, req: &OrderRequest) -> Result<(String, Decimal, Decimal)> {
-        let api_key = self
-            .creds
-            .okx_key
-            .as_deref()
-            .context("missing OKX_API_KEY")?;
-        let secret = self
-            .creds
+        let creds = self.vault.get();
+        let api_key = creds.okx_key.as_deref().context("missing OKX_API_KEY")?;
+        let secret = creds
             .okx_secret
             .as_deref()
             .context("missing OKX_API_SECRET")?;
-        let passphrase = self
-            .creds
+        let passphrase = creds
             .okx_passphrase
             .as_deref()
             .context("missing OKX_PASSPHRASE")?;
 
+        let sys_cfg = self.config_mgr.get();
         let inst_id = to_exchange_symbol(ExchangeId::Okx, &req.symbol, req.instrument);
         let td_mode = match req.instrument {
             InstrumentType::Spot => "cash",
@@ -230,7 +350,7 @@ impl LiveRestExecutor {
         let path = "/api/v5/trade/order";
         let iso_ts = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
         let sig = sign_okx_request(secret, &iso_ts, "POST", path, &body_str);
-        let url = format!("{}{}", self.exchanges.okx.spot_rest_url, path);
+        let url = format!("{}{}", sys_cfg.exchanges.okx.spot_rest_url, path);
 
         let resp: Value = self
             .client
@@ -259,17 +379,17 @@ impl LiveRestExecutor {
     }
 
     async fn place_bybit(&self, req: &OrderRequest) -> Result<(String, Decimal, Decimal)> {
-        let api_key = self
-            .creds
+        let creds = self.vault.get();
+        let api_key = creds
             .bybit_key
             .as_deref()
             .context("missing BYBIT_API_KEY")?;
-        let secret = self
-            .creds
+        let secret = creds
             .bybit_secret
             .as_deref()
             .context("missing BYBIT_API_SECRET")?;
 
+        let sys_cfg = self.config_mgr.get();
         let category = match req.instrument {
             InstrumentType::Spot => "spot",
             InstrumentType::Perp => "linear",
@@ -296,7 +416,7 @@ impl LiveRestExecutor {
         let ts = Utc::now().timestamp_millis();
         let recv_window = 5000u64;
         let sig = sign_bybit_v5_request(secret, ts, api_key, recv_window, &body_str);
-        let url = format!("{}/v5/order/create", self.exchanges.bybit.spot_rest_url);
+        let url = format!("{}/v5/order/create", sys_cfg.exchanges.bybit.spot_rest_url);
 
         let resp: Value = self
             .client
@@ -335,6 +455,7 @@ impl ExchangeExecutor for LiveRestExecutor {
             ExchangeId::Bybit => self.place_bybit(&req).await,
         };
 
+        let sys_cfg = self.config_mgr.get();
         match result {
             Ok((order_id, filled_qty, avg_px)) => {
                 let effective_px = if avg_px > Decimal::ZERO {
@@ -345,7 +466,9 @@ impl ExchangeExecutor for LiveRestExecutor {
                         .and_then(|b| b.mid_price())
                         .unwrap_or(Decimal::ZERO)
                 };
-                let fee_rate = self.exchanges.taker_fee_rate(req.exchange, req.instrument);
+                let fee_rate = sys_cfg
+                    .exchanges
+                    .taker_fee_rate(req.exchange, req.instrument);
                 let notional_usd = self
                     .store
                     .quote_to_usd(&req.symbol, filled_qty * effective_px);

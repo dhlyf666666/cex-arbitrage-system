@@ -12,8 +12,9 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use tokio::sync::watch;
 
-use crate::config::{FeedMode, SystemConfig};
+use crate::config::FeedMode;
 use crate::market::store::MarketStore;
+use crate::persistence::ConfigManager;
 use crate::types::{
     ExchangeId, FeedSource, FundingRateTick, InstrumentType, OrderBookSnapshot, PriceLevel,
 };
@@ -75,7 +76,7 @@ impl SimulationController {
 }
 
 pub async fn run_market_simulator(
-    config: SystemConfig,
+    config_mgr: ConfigManager,
     store: MarketStore,
     controller: SimulationController,
     mut shutdown: watch::Receiver<bool>,
@@ -87,18 +88,16 @@ pub async fn run_market_simulator(
         ("SOL/USDT".to_string(), 192.5),
     ]);
 
-    // Venue-specific mean-reverting basis noise in bps
     let mut venue_offsets_bps: HashMap<(ExchangeId, String), f64> = HashMap::new();
     let mut funding_bps_state: HashMap<(ExchangeId, String), f64> = HashMap::new();
 
-    for ex in config.exchanges.enabled_exchanges() {
+    for ex in ExchangeId::ALL {
         for sym in ["BTC/USDT", "ETH/USDT", "SOL/USDT"] {
             funding_bps_state.insert((ex, sym.to_string()), rng.gen_range(1.2..3.6));
         }
     }
 
-    if config.feed_mode == FeedMode::HybridAuto {
-        // Allow native exchange WebSockets to establish and populate live reference prices first
+    if config_mgr.get().feed_mode == FeedMode::HybridAuto {
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_millis(2_500)) => {}
             _ = shutdown.changed() => return,
@@ -113,10 +112,15 @@ pub async fn run_market_simulator(
             _ = shutdown.changed() => break,
             _ = tick_interval.tick() => {
                 tick_count += 1;
+                let config = config_mgr.get();
                 let now_ms = Utc::now().timestamp_millis();
                 let active = controller.active_scenarios(now_ms);
 
-                // 1. Evolve or anchor major USD pairs
+                // In pure Live mode, only act if operator explicitly injected a simulation drill
+                if config.feed_mode == FeedMode::Live && active.is_empty() {
+                    continue;
+                }
+
                 for sym in ["BTC/USDT", "ETH/USDT", "SOL/USDT"] {
                     if let Some(live_mid) = store.live_reference_mid(sym).and_then(|d| d.to_f64()) {
                         fair_prices.insert(sym.to_string(), live_mid);
@@ -133,7 +137,6 @@ pub async fn run_market_simulator(
                 fair_prices.insert("SOL/BTC".to_string(), sol / btc);
                 fair_prices.insert("SOL/ETH".to_string(), sol / eth);
 
-                // Periodic natural microstructure dislocation every ~25 ticks (5 seconds)
                 let natural_pulse = tick_count.is_multiple_of(25);
                 let enabled_exchanges = config.exchanges.enabled_exchanges();
 
@@ -143,11 +146,9 @@ pub async fn run_market_simulator(
                             continue;
                         };
 
-                        // Mean-reverting Ornstein-Uhlenbeck venue offset (bps)
                         let offset = venue_offsets_bps.entry((ex, sym.clone())).or_insert(0.0);
                         *offset = *offset * 0.72 + rng.gen_range(-2.2..2.2);
 
-                        // Occasional realistic cross-venue or cross-rate dislocation pulse
                         if natural_pulse && ex == ExchangeId::Bybit && sym == "BTC/USDT" {
                             *offset += if rng.gen_bool(0.5) { 26.0 } else { -26.0 };
                         }
@@ -155,7 +156,6 @@ pub async fn run_market_simulator(
                             *offset -= 32.0;
                         }
 
-                        // Apply user-injected scenarios
                         let mut forced_override = false;
                         let mut applied_offset_bps = *offset;
                         for scen in &active {
@@ -206,7 +206,6 @@ pub async fn run_market_simulator(
                         }
                     }
 
-                    // Perpetual books & funding rates for major USDT pairs
                     for sym in ["BTC/USDT", "ETH/USDT", "SOL/USDT"] {
                         let spot_mid = store
                             .get_book(ex, sym, InstrumentType::Spot)
@@ -266,8 +265,7 @@ pub async fn run_market_simulator(
                                 Decimal::from_f64(perp_mid).unwrap_or(dec!(1)).round_dp(4);
                             let idx_dec =
                                 Decimal::from_f64(spot_mid).unwrap_or(dec!(1)).round_dp(4);
-                            let next_funding_ms =
-                                ((now_ms / 28_800_000) + 1) * 28_800_000;
+                            let next_funding_ms = ((now_ms / 28_800_000) + 1) * 28_800_000;
 
                             store.update_funding(FundingRateTick {
                                 exchange: ex,
@@ -303,9 +301,7 @@ fn build_synthetic_book(
         6
     };
 
-    // Realistic tight institutional top-of-book half-spread (~0.8 bps)
     let half_spread_bps = 0.8;
-    // Per-level liquidity ~ $8,000 USD equivalent
     let usd_ref = if symbol.ends_with("/USDT") {
         mid
     } else if symbol.starts_with("ETH/") {

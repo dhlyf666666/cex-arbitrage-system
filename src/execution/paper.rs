@@ -7,37 +7,49 @@ use rand::Rng;
 use rust_decimal::Decimal;
 use uuid::Uuid;
 
-use crate::config::ExchangesConfig;
+use crate::config::{ExchangesConfig, SystemConfig};
 use crate::execution::portfolio::AccountPortfolio;
 use crate::execution::ExchangeExecutor;
 use crate::market::store::MarketStore;
+use crate::persistence::ConfigManager;
 use crate::types::{LegExecutionResult, OrderRequest, Side};
 
 #[derive(Clone)]
 pub struct PaperExecutor {
     store: MarketStore,
-    exchanges: ExchangesConfig,
+    config_mgr: ConfigManager,
     portfolio: AccountPortfolio,
-    random_failure_rate: f64,
     armed_fault: Arc<AtomicBool>,
     armed_fault_leg: Arc<AtomicUsize>,
 }
 
 impl PaperExecutor {
+    pub fn new_with_manager(
+        store: MarketStore,
+        config_mgr: ConfigManager,
+        portfolio: AccountPortfolio,
+    ) -> Self {
+        Self {
+            store,
+            config_mgr,
+            portfolio,
+            armed_fault: Arc::new(AtomicBool::new(false)),
+            armed_fault_leg: Arc::new(AtomicUsize::new(1)),
+        }
+    }
+
     pub fn new(
         store: MarketStore,
         exchanges: ExchangesConfig,
         portfolio: AccountPortfolio,
         random_failure_rate: f64,
     ) -> Self {
-        Self {
-            store,
+        let mut sys = SystemConfig {
             exchanges,
-            portfolio,
-            random_failure_rate: random_failure_rate.clamp(0.0, 1.0),
-            armed_fault: Arc::new(AtomicBool::new(false)),
-            armed_fault_leg: Arc::new(AtomicUsize::new(1)),
-        }
+            ..Default::default()
+        };
+        sys.risk.simulated_leg_failure_rate = random_failure_rate.clamp(0.0, 1.0);
+        Self::new_with_manager(store, ConfigManager::new(sys, None), portfolio)
     }
 
     /// Arms a deterministic one-shot leg failure on `leg_index` (never affects rollback orders).
@@ -46,7 +58,7 @@ impl PaperExecutor {
         self.armed_fault.store(true, Ordering::SeqCst);
     }
 
-    fn should_inject_failure(&self, leg_index: usize, is_rollback: bool) -> bool {
+    fn should_inject_failure(&self, leg_index: usize, is_rollback: bool, random_rate: f64) -> bool {
         if is_rollback {
             return false;
         }
@@ -59,9 +71,10 @@ impl PaperExecutor {
         {
             return true;
         }
-        if self.random_failure_rate > 0.0 {
+        let clamped = random_rate.clamp(0.0, 1.0);
+        if clamped > 0.0 {
             let mut rng = rand::thread_rng();
-            return rng.gen_bool(self.random_failure_rate);
+            return rng.gen_bool(clamped);
         }
         false
     }
@@ -71,8 +84,13 @@ impl PaperExecutor {
 impl ExchangeExecutor for PaperExecutor {
     async fn execute_order(&self, leg_index: usize, req: OrderRequest) -> LegExecutionResult {
         let start = Instant::now();
+        let sys_cfg = self.config_mgr.get();
 
-        if self.should_inject_failure(leg_index, req.is_rollback) {
+        if self.should_inject_failure(
+            leg_index,
+            req.is_rollback,
+            sys_cfg.risk.simulated_leg_failure_rate,
+        ) {
             return LegExecutionResult {
                 leg_index,
                 exchange: req.exchange,
@@ -139,7 +157,9 @@ impl ExchangeExecutor for PaperExecutor {
             };
         };
 
-        let fee_rate = self.exchanges.taker_fee_rate(req.exchange, req.instrument);
+        let fee_rate = sys_cfg
+            .exchanges
+            .taker_fee_rate(req.exchange, req.instrument);
         let quote_notional_usd = self.store.quote_to_usd(&req.symbol, fill.quote_qty);
         let fee_usd = (quote_notional_usd * fee_rate).round_dp(6);
 

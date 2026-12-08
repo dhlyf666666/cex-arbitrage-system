@@ -2,40 +2,41 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use uuid::Uuid;
 
-use crate::config::{ExchangesConfig, FundingStrategyConfig};
+use crate::config::{ExchangesConfig, FundingStrategyConfig, SystemConfig};
 use crate::market::store::MarketStore;
 use crate::strategy::ArbitrageStrategy;
 use crate::types::{ArbitrageOpportunity, InstrumentType, PlannedLeg, Side, StrategyKind};
 
+#[derive(Default)]
 pub struct FundingRateStrategy {
-    config: FundingStrategyConfig,
+    override_cfg: Option<FundingStrategyConfig>,
 }
 
 impl FundingRateStrategy {
     pub fn new(config: FundingStrategyConfig) -> Self {
-        Self { config }
-    }
-}
-
-impl ArbitrageStrategy for FundingRateStrategy {
-    fn kind(&self) -> StrategyKind {
-        StrategyKind::FundingRate
+        Self {
+            override_cfg: Some(config),
+        }
     }
 
-    fn evaluate(
-        &self,
+    pub fn dynamic() -> Self {
+        Self { override_cfg: None }
+    }
+
+    pub fn evaluate_with_config(
+        cfg: &FundingStrategyConfig,
         store: &MarketStore,
         exchanges: &ExchangesConfig,
         now_ms: i64,
     ) -> Vec<ArbitrageOpportunity> {
         let mut opportunities = Vec::new();
-        let target_quote = self.config.target_notional_usd;
+        let target_quote = cfg.target_notional_usd;
         if target_quote <= Decimal::ZERO {
             return opportunities;
         }
 
         for ex in exchanges.enabled_exchanges() {
-            for symbol in &self.config.symbols {
+            for symbol in &cfg.symbols {
                 let Some(funding) = store.get_funding(ex, symbol) else {
                     continue;
                 };
@@ -43,9 +44,7 @@ impl ArbitrageStrategy for FundingRateStrategy {
                 let funding_bps = funding.funding_rate_bps();
                 let apr_pct = funding.annualized_yield_pct();
 
-                // Cash-and-carry: positive funding rate where Perp longs pay Perp shorts
-                if funding_bps < self.config.min_funding_rate_bps
-                    || apr_pct < self.config.min_annualized_yield_pct
+                if funding_bps < cfg.min_funding_rate_bps || apr_pct < cfg.min_annualized_yield_pct
                 {
                     continue;
                 }
@@ -72,12 +71,10 @@ impl ArbitrageStrategy for FundingRateStrategy {
                     continue;
                 }
 
-                // Entry basis = (perp_short_price - spot_buy_price) / spot_buy_price
                 let basis_bps = ((perp_short.avg_price - spot_buy.avg_price) / spot_buy.avg_price)
                     * dec!(10000);
 
-                // Reject if perp trades at too steep a discount below spot
-                if basis_bps < -self.config.max_adverse_basis_bps {
+                if basis_bps < -cfg.max_adverse_basis_bps {
                     continue;
                 }
 
@@ -85,7 +82,6 @@ impl ArbitrageStrategy for FundingRateStrategy {
                 let perp_fee_bps = exchanges.get(ex).perp_taker_fee_bps;
                 let entry_fees_bps = spot_fee_bps + perp_fee_bps;
 
-                // Expected 3-funding-cycle (24h) carry + locked basis vs entry fees
                 let expected_carry_24h_bps = funding_bps * dec!(3);
                 let gross_edge_bps = expected_carry_24h_bps + basis_bps;
                 let net_edge_bps = gross_edge_bps - entry_fees_bps;
@@ -146,5 +142,35 @@ impl ArbitrageStrategy for FundingRateStrategy {
 
         opportunities.sort_by_key(|a| std::cmp::Reverse(a.net_edge_bps));
         opportunities
+    }
+
+    pub fn evaluate(
+        &self,
+        store: &MarketStore,
+        exchanges: &ExchangesConfig,
+        now_ms: i64,
+    ) -> Vec<ArbitrageOpportunity> {
+        let fallback = SystemConfig::default().strategies.funding;
+        let cfg = self.override_cfg.as_ref().unwrap_or(&fallback);
+        Self::evaluate_with_config(cfg, store, exchanges, now_ms)
+    }
+}
+
+impl ArbitrageStrategy for FundingRateStrategy {
+    fn kind(&self) -> StrategyKind {
+        StrategyKind::FundingRate
+    }
+
+    fn evaluate_dynamic(
+        &self,
+        store: &MarketStore,
+        sys_cfg: &SystemConfig,
+        now_ms: i64,
+    ) -> Vec<ArbitrageOpportunity> {
+        let cfg = self
+            .override_cfg
+            .as_ref()
+            .unwrap_or(&sys_cfg.strategies.funding);
+        Self::evaluate_with_config(cfg, store, &sys_cfg.exchanges, now_ms)
     }
 }

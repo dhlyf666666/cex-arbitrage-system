@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,12 +14,13 @@ use tracing::info;
 
 use crate::config::{ExecutionMode, FeedMode, SystemConfig};
 use crate::execution::coordinator::ExecutionCoordinator;
-use crate::execution::live::{ExchangeCredentials, LiveRestExecutor};
+use crate::execution::live::{CredentialVault, LiveRestExecutor};
 use crate::execution::paper::PaperExecutor;
 use crate::execution::portfolio::{AccountPortfolio, ExchangeWalletView};
-use crate::execution::ExchangeExecutor;
+use crate::execution::DynamicModeExecutor;
 use crate::market::simulator::{InjectedScenario, SimulationController};
 use crate::market::store::MarketStore;
+use crate::persistence::{AuditStore, ConfigManager};
 use crate::risk::{RiskEngine, RiskStatusSnapshot};
 use crate::strategy::StrategyEngine;
 use crate::types::{
@@ -36,6 +38,7 @@ pub struct PnlPoint {
 pub struct EngineStatsSnapshot {
     pub execution_mode: ExecutionMode,
     pub feed_mode: FeedMode,
+    pub config_version: u64,
     pub engine_paused: bool,
     pub uptime_secs: i64,
     pub market_updates_total: u64,
@@ -47,6 +50,7 @@ pub struct EngineStatsSnapshot {
     pub last_latency_us: u64,
     pub avg_latency_us: u64,
     pub enabled_strategies: Vec<StrategyKind>,
+    pub enabled_exchanges: Vec<ExchangeId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,14 +80,16 @@ struct TelemetryInner {
 
 #[derive(Clone)]
 pub struct ArbitrageEngine {
-    pub config: SystemConfig,
+    pub config_mgr: ConfigManager,
+    pub audit_store: AuditStore,
+    pub credential_vault: CredentialVault,
     pub store: MarketStore,
     pub sim_controller: SimulationController,
     pub strategy_engine: StrategyEngine,
     pub risk_engine: RiskEngine,
     pub portfolio: AccountPortfolio,
     pub coordinator: ExecutionCoordinator,
-    paper_executor: Option<PaperExecutor>,
+    paper_executor: PaperExecutor,
     paused: Arc<AtomicBool>,
     started_at_ms: i64,
     telemetry: Arc<RwLock<TelemetryInner>>,
@@ -91,41 +97,38 @@ pub struct ArbitrageEngine {
 
 impl ArbitrageEngine {
     pub fn new(config: SystemConfig) -> Self {
+        Self::new_with_persistence(ConfigManager::new(config, None), None)
+    }
+
+    pub fn new_with_persistence(config_mgr: ConfigManager, data_dir: Option<&Path>) -> Self {
+        let initial_cfg = config_mgr.get();
+        let audit_store = AuditStore::new(data_dir);
+        let credential_vault = CredentialVault::from_env();
         let store = MarketStore::new();
         let sim_controller = SimulationController::new();
-        let strategy_engine = StrategyEngine::new(&config.strategies);
-        let risk_engine = RiskEngine::new(config.risk.clone(), config.execution_mode);
-        let portfolio =
-            AccountPortfolio::new_paper(&config.paper, &config.exchanges.enabled_exchanges());
+        let strategy_engine = StrategyEngine::new(config_mgr.clone());
+        let risk_engine = RiskEngine::new_with_manager(config_mgr.clone());
+        let portfolio = AccountPortfolio::new_paper(
+            &initial_cfg.paper,
+            &initial_cfg.exchanges.enabled_exchanges(),
+        );
 
-        let (executor, paper_opt): (Arc<dyn ExchangeExecutor>, Option<PaperExecutor>) =
-            match config.execution_mode {
-                ExecutionMode::Paper => {
-                    let paper = PaperExecutor::new(
-                        store.clone(),
-                        config.exchanges.clone(),
-                        portfolio.clone(),
-                        config.risk.simulated_leg_failure_rate,
-                    );
-                    (Arc::new(paper.clone()), Some(paper))
-                }
-                ExecutionMode::Live => {
-                    let creds = ExchangeCredentials::from_env();
-                    let live = LiveRestExecutor::new(
-                        config.exchanges.clone(),
-                        creds,
-                        store.clone(),
-                        portfolio.clone(),
-                    );
-                    (Arc::new(live), None)
-                }
-            };
+        let paper_executor =
+            PaperExecutor::new_with_manager(store.clone(), config_mgr.clone(), portfolio.clone());
+        let live_executor = LiveRestExecutor::new(
+            config_mgr.clone(),
+            credential_vault.clone(),
+            store.clone(),
+            portfolio.clone(),
+        );
+        let dynamic_exec =
+            DynamicModeExecutor::new(config_mgr.clone(), paper_executor.clone(), live_executor);
 
-        let coordinator = ExecutionCoordinator::new(
-            executor,
+        let coordinator = ExecutionCoordinator::new_with_manager(
+            Arc::new(dynamic_exec),
             risk_engine.clone(),
             store.clone(),
-            config.exchanges.clone(),
+            config_mgr.clone(),
         );
 
         let now_ms = Utc::now().timestamp_millis();
@@ -136,14 +139,16 @@ impl ArbitrageEngine {
         });
 
         Self {
-            config,
+            config_mgr,
+            audit_store,
+            credential_vault,
             store,
             sim_controller,
             strategy_engine,
             risk_engine,
             portfolio,
             coordinator,
-            paper_executor: paper_opt,
+            paper_executor,
             paused: Arc::new(AtomicBool::new(false)),
             started_at_ms: now_ms,
             telemetry: Arc::new(RwLock::new(TelemetryInner {
@@ -169,11 +174,8 @@ impl ArbitrageEngine {
         self.paused.load(Ordering::SeqCst)
     }
 
-    /// Triggers a deterministic single-leg fault + spatial opportunity to demonstrate automatic rollback.
     pub fn trigger_rollback_demo(&self) {
-        if let Some(ref paper) = self.paper_executor {
-            paper.arm_one_shot_leg_failure(1);
-        }
+        self.paper_executor.arm_one_shot_leg_failure(1);
         self.risk_engine.clear_cooldown();
         self.sim_controller.inject(
             InjectedScenario::SpatialDislocation {
@@ -184,6 +186,48 @@ impl ArbitrageEngine {
             },
             1_800,
         );
+    }
+
+    pub fn clear_telemetry_history(&self) {
+        let mut guard = self.telemetry.write();
+        guard.opportunities_detected = 0;
+        guard.trades_filled = 0;
+        guard.trades_rolled_back = 0;
+        guard.cumulative_pnl_usd = Decimal::ZERO;
+        guard.cumulative_fees_usd = Decimal::ZERO;
+        guard.last_latency_us = 0;
+        guard.total_latency_us = 0;
+        guard.recent_opportunities.clear();
+        guard.recent_executions.clear();
+        guard.pnl_curve.clear();
+        guard.pnl_curve.push_back(PnlPoint {
+            timestamp_ms: Utc::now().timestamp_millis(),
+            cumulative_pnl_usd: Decimal::ZERO,
+        });
+    }
+
+    pub fn export_executions_csv(&self) -> String {
+        let guard = self.telemetry.read();
+        let mut out = String::from(
+            "execution_id,timestamp_ms,strategy,status,notional_usd,expected_profit_usd,realized_pnl_usd,total_fees_usd,latency_us,summary\n",
+        );
+        for ex in guard.recent_executions.iter().rev() {
+            let safe_summary = ex.summary.replace('"', "'");
+            out.push_str(&format!(
+                "{},{},{:?},{:?},{},{},{},{},{},\"{}\"\n",
+                ex.execution_id,
+                ex.timestamp_ms,
+                ex.strategy,
+                ex.status,
+                ex.notional_usd,
+                ex.expected_profit_usd,
+                ex.realized_pnl_usd,
+                ex.total_fees_usd,
+                ex.total_latency_us,
+                safe_summary
+            ));
+        }
+        out
     }
 
     pub fn spawn_loop(&self, mut shutdown: watch::Receiver<bool>) -> JoinHandle<()> {
@@ -197,7 +241,6 @@ impl ArbitrageEngine {
                 tokio::select! {
                     _ = shutdown.changed() => break,
                     _ = rx.recv() => {
-                        // Drain queued market events to coalesce micro-bursts onto latest book state
                         while rx.try_recv().is_ok() {}
                         engine.evaluate_step().await;
                     }
@@ -211,9 +254,7 @@ impl ArbitrageEngine {
 
     pub async fn evaluate_step(&self) {
         let now_ms = Utc::now().timestamp_millis();
-        let opportunities =
-            self.strategy_engine
-                .scan_all(&self.store, &self.config.exchanges, now_ms);
+        let opportunities = self.strategy_engine.scan_all(&self.store, now_ms);
 
         if opportunities.is_empty() {
             return;
@@ -222,7 +263,6 @@ impl ArbitrageEngine {
         {
             let mut guard = self.telemetry.write();
             for opp in opportunities.iter().take(3) {
-                // Deduplicate identical route within 800ms in opportunity display feed
                 let recently_logged = guard.recent_opportunities.iter().take(6).any(|prev| {
                     prev.route_key == opp.route_key && (now_ms - prev.detected_at_ms) < 800
                 });
@@ -240,7 +280,6 @@ impl ArbitrageEngine {
             return;
         }
 
-        // Attempt execution on highest-edge approved opportunity in this cycle
         for opp in opportunities.into_iter().take(3) {
             if self
                 .risk_engine
@@ -255,6 +294,8 @@ impl ArbitrageEngine {
     }
 
     pub fn record_execution(&self, report: ExecutionReport) {
+        self.audit_store.persist_execution(&report);
+
         let mut guard = self.telemetry.write();
         match report.status {
             ExecutionStatus::Filled => guard.trades_filled += 1,
@@ -288,13 +329,15 @@ impl ArbitrageEngine {
 
     pub fn dashboard_snapshot(&self) -> DashboardStatePayload {
         let now_ms = Utc::now().timestamp_millis();
+        let cfg = self.config_mgr.get();
         let guard = self.telemetry.read();
         let total_execs = guard.trades_filled + guard.trades_rolled_back;
         let avg_lat = guard.total_latency_us.checked_div(total_execs).unwrap_or(0);
 
         let stats = EngineStatsSnapshot {
-            execution_mode: self.config.execution_mode,
-            feed_mode: self.config.feed_mode,
+            execution_mode: cfg.execution_mode,
+            feed_mode: cfg.feed_mode,
+            config_version: self.config_mgr.version(),
             engine_paused: self.is_paused(),
             uptime_secs: ((now_ms - self.started_at_ms) / 1000).max(0),
             market_updates_total: self.store.total_updates(),
@@ -306,6 +349,7 @@ impl ArbitrageEngine {
             last_latency_us: guard.last_latency_us,
             avg_latency_us: avg_lat,
             enabled_strategies: self.strategy_engine.enabled_strategies(),
+            enabled_exchanges: cfg.exchanges.enabled_exchanges(),
         };
 
         DashboardStatePayload {

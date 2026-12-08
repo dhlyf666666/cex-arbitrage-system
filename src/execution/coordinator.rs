@@ -7,9 +7,10 @@ use rust_decimal_macros::dec;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
-use crate::config::ExchangesConfig;
+use crate::config::{ExchangesConfig, SystemConfig};
 use crate::execution::ExchangeExecutor;
 use crate::market::store::MarketStore;
+use crate::persistence::ConfigManager;
 use crate::risk::RiskEngine;
 use crate::types::{
     ArbitrageOpportunity, ExecutionReport, ExecutionStatus, LegExecutionResult, OrderRequest,
@@ -21,22 +22,35 @@ pub struct ExecutionCoordinator {
     executor: Arc<dyn ExchangeExecutor>,
     risk: RiskEngine,
     store: MarketStore,
-    exchanges: ExchangesConfig,
+    config_mgr: ConfigManager,
 }
 
 impl ExecutionCoordinator {
+    pub fn new_with_manager(
+        executor: Arc<dyn ExchangeExecutor>,
+        risk: RiskEngine,
+        store: MarketStore,
+        config_mgr: ConfigManager,
+    ) -> Self {
+        Self {
+            executor,
+            risk,
+            store,
+            config_mgr,
+        }
+    }
+
     pub fn new(
         executor: Arc<dyn ExchangeExecutor>,
         risk: RiskEngine,
         store: MarketStore,
         exchanges: ExchangesConfig,
     ) -> Self {
-        Self {
-            executor,
-            risk,
-            store,
+        let sys = SystemConfig {
             exchanges,
-        }
+            ..Default::default()
+        };
+        Self::new_with_manager(executor, risk, store, ConfigManager::new(sys, None))
     }
 
     pub async fn execute_opportunity(&self, opp: &ArbitrageOpportunity) -> ExecutionReport {
@@ -77,7 +91,6 @@ impl ExecutionCoordinator {
         let req0 = Self::build_request(leg0, leg0.quantity, false);
         let req1 = Self::build_request(leg1, leg1.quantity, false);
 
-        // Concurrent dual-leg dispatch for minimum inter-leg latency
         let (res0, res1) = tokio::join!(
             self.executor.execute_order(0, req0),
             self.executor.execute_order(1, req1),
@@ -116,7 +129,6 @@ impl ExecutionCoordinator {
             };
         }
 
-        // Handle asymmetric single-leg failure via immediate emergency rollback unwind!
         if res0.success != res1.success {
             let (filled_leg, filled_res, failed_res) = if res0.success {
                 (leg0, &res0, &res1)
@@ -207,7 +219,6 @@ impl ExecutionCoordinator {
             }
         }
 
-        // Both legs failed cleanly with zero inventory fill
         self.risk.record_execution_failure("Both legs rejected");
         ExecutionReport {
             execution_id: exec_id,
@@ -236,13 +247,14 @@ impl ExecutionCoordinator {
         let leg1 = &opp.legs[1];
         let leg2 = &opp.legs[2];
         let fee_rate = self
+            .config_mgr
+            .get()
             .exchanges
             .taker_fee_rate(leg0.exchange, leg0.instrument);
 
         let mut leg_results = Vec::with_capacity(3);
         let mut rollback_results = Vec::new();
 
-        // Step 1: Execute Leg 0
         let res0 = self
             .executor
             .execute_order(0, Self::build_request(leg0, leg0.quantity, false))
@@ -273,10 +285,8 @@ impl ExecutionCoordinator {
         let initial_usdt_spent = res0.filled_qty * res0.avg_fill_price;
         let held_after_leg0 = res0.filled_qty * (dec!(1) - fee_rate);
 
-        // Compute dynamic Leg 1 quantity from actual Leg 0 fill
         let leg1_qty = match leg1.side {
             Side::Buy => {
-                // Spending `held_after_leg0` quote asset on `leg1.symbol`
                 let px = self
                     .store
                     .get_book(leg1.exchange, &leg1.symbol, leg1.instrument)
@@ -295,7 +305,6 @@ impl ExecutionCoordinator {
         leg_results.push(res1.clone());
 
         if !res1.success {
-            // Unwind Leg 0 back to USDT!
             warn!("Triangular Leg 1 failed; unwinding Leg 0 holding back to USDT");
             let rb0 = self
                 .executor
@@ -348,7 +357,6 @@ impl ExecutionCoordinator {
             }
         }
 
-        // Propagate Leg 1 output to Leg 2
         let leg2_qty = match leg1.side {
             Side::Buy => (res1.filled_qty * (dec!(1) - fee_rate)).round_dp(6),
             Side::Sell => {
@@ -363,7 +371,6 @@ impl ExecutionCoordinator {
         leg_results.push(res2.clone());
 
         if !res2.success {
-            // Unwind Leg 1 then Leg 0 back to USDT
             warn!("Triangular Leg 2 failed; unwinding Leg 1 and Leg 0 back to USDT");
             let rb1 = self
                 .executor
@@ -425,7 +432,6 @@ impl ExecutionCoordinator {
         self.risk.record_execution_success();
         let final_usdt = res2.filled_qty * res2.avg_fill_price;
         let total_fees = res0.fee_usd + res1.fee_usd + res2.fee_usd;
-        // Note: intermediate fees were also reflected in reduced propagated quantity; compute clean net delta
         let realized_pnl = (final_usdt - initial_usdt_spent) - res2.fee_usd - res0.fee_usd;
 
         info!(
@@ -468,11 +474,7 @@ impl ExecutionCoordinator {
         let spread_capture = (sell_res.avg_fill_price - buy_res.avg_fill_price) * qty;
 
         match strategy {
-            StrategyKind::Spatial => spread_capture - total_fees,
-            StrategyKind::FundingRate => {
-                // Locked basis capture minus entry fees (ongoing funding accrues on delta-neutral position)
-                spread_capture - total_fees
-            }
+            StrategyKind::Spatial | StrategyKind::FundingRate => spread_capture - total_fees,
             StrategyKind::Triangular => Decimal::ZERO,
         }
     }

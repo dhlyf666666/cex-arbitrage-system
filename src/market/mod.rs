@@ -8,17 +8,19 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::info;
 
-use crate::config::{FeedMode, SystemConfig};
+use crate::config::FeedMode;
 use crate::market::simulator::{run_market_simulator, SimulationController};
 use crate::market::store::MarketStore;
+use crate::persistence::ConfigManager;
 use crate::types::InstrumentType;
 
 pub fn spawn_market_feeds(
-    config: &SystemConfig,
+    config_mgr: &ConfigManager,
     store: &MarketStore,
     sim_controller: &SimulationController,
     shutdown: &watch::Receiver<bool>,
 ) -> Vec<JoinHandle<()>> {
+    let config = config_mgr.get();
     let mut handles = Vec::new();
     let perp_symbols: Vec<String> = config
         .symbols
@@ -76,18 +78,17 @@ pub fn spawn_market_feeds(
         }
     }
 
-    if matches!(config.feed_mode, FeedMode::Simulated | FeedMode::HybridAuto) {
-        info!(
-            "Starting microstructure simulator task (complement/fallback mode: {:?})",
-            config.feed_mode
-        );
-        handles.push(tokio::spawn(run_market_simulator(
-            config.clone(),
-            store.clone(),
-            sim_controller.clone(),
-            shutdown.clone(),
-        )));
-    }
+    // Always spawn simulator task; it respects `config_mgr.get().feed_mode` dynamically per tick
+    info!(
+        "Starting microstructure simulator task (dynamic feed mode: {:?})",
+        config.feed_mode
+    );
+    handles.push(tokio::spawn(run_market_simulator(
+        config_mgr.clone(),
+        store.clone(),
+        sim_controller.clone(),
+        shutdown.clone(),
+    )));
 
     handles
 }

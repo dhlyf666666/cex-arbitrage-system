@@ -8,9 +8,10 @@ use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::config::{ExecutionMode, RiskConfig};
+use crate::config::{ExecutionMode, RiskConfig, SystemConfig};
 use crate::execution::portfolio::AccountPortfolio;
 use crate::market::store::MarketStore;
+use crate::persistence::ConfigManager;
 use crate::types::{split_symbol, ArbitrageOpportunity, InstrumentType, Side, StrategyKind};
 
 #[derive(Debug, Error, Clone, Serialize, Deserialize)]
@@ -59,6 +60,9 @@ pub struct RiskStatusSnapshot {
     pub max_consecutive_failures: u32,
     pub max_order_notional_usd: Decimal,
     pub max_total_exposure_usd: Decimal,
+    pub max_book_staleness_ms: i64,
+    pub cooldown_ms_per_route: i64,
+    pub simulated_leg_failure_rate: f64,
     pub total_rejected_count: u64,
     pub recent_rejections: Vec<RiskEventLog>,
 }
@@ -74,16 +78,14 @@ struct RiskState {
 
 #[derive(Clone)]
 pub struct RiskEngine {
-    config: RiskConfig,
-    execution_mode: ExecutionMode,
+    config_mgr: ConfigManager,
     state: Arc<Mutex<RiskState>>,
 }
 
 impl RiskEngine {
-    pub fn new(config: RiskConfig, execution_mode: ExecutionMode) -> Self {
+    pub fn new_with_manager(config_mgr: ConfigManager) -> Self {
         Self {
-            config,
-            execution_mode,
+            config_mgr,
             state: Arc::new(Mutex::new(RiskState {
                 circuit_breaker_active: false,
                 circuit_breaker_reason: None,
@@ -95,6 +97,15 @@ impl RiskEngine {
         }
     }
 
+    pub fn new(config: RiskConfig, execution_mode: ExecutionMode) -> Self {
+        let sys = SystemConfig {
+            risk: config,
+            execution_mode,
+            ..Default::default()
+        };
+        Self::new_with_manager(ConfigManager::new(sys, None))
+    }
+
     pub fn validate_opportunity(
         &self,
         opp: &ArbitrageOpportunity,
@@ -102,9 +113,9 @@ impl RiskEngine {
         portfolio: &AccountPortfolio,
         now_ms: i64,
     ) -> Result<(), RiskRejectionReason> {
-        let res = self.validate_inner(opp, store, portfolio, now_ms);
+        let sys_cfg = self.config_mgr.get();
+        let res = self.validate_inner(&sys_cfg, opp, store, portfolio, now_ms);
         if let Err(ref reason) = res {
-            // Do not spam UI rejection logs for routine route cooldown skips
             if !matches!(reason, RiskRejectionReason::RouteInCooldown(_)) {
                 let mut guard = self.state.lock();
                 guard.total_rejected_count += 1;
@@ -124,11 +135,13 @@ impl RiskEngine {
 
     fn validate_inner(
         &self,
+        sys_cfg: &SystemConfig,
         opp: &ArbitrageOpportunity,
         store: &MarketStore,
         portfolio: &AccountPortfolio,
         now_ms: i64,
     ) -> Result<(), RiskRejectionReason> {
+        let risk_cfg = &sys_cfg.risk;
         {
             let guard = self.state.lock();
             if guard.circuit_breaker_active {
@@ -141,7 +154,7 @@ impl RiskEngine {
             }
 
             if let Some(&last_ms) = guard.route_last_exec_ms.get(&opp.route_key) {
-                if now_ms - last_ms < self.config.cooldown_ms_per_route {
+                if now_ms - last_ms < risk_cfg.cooldown_ms_per_route {
                     return Err(RiskRejectionReason::RouteInCooldown(opp.route_key.clone()));
                 }
             }
@@ -153,10 +166,10 @@ impl RiskEngine {
             ));
         }
 
-        if opp.notional_usd > self.config.max_order_notional_usd {
+        if opp.notional_usd > risk_cfg.max_order_notional_usd {
             return Err(RiskRejectionReason::MaxNotionalExceeded {
                 actual: opp.notional_usd,
-                limit: self.config.max_order_notional_usd,
+                limit: risk_cfg.max_order_notional_usd,
             });
         }
 
@@ -166,39 +179,36 @@ impl RiskEngine {
         } else {
             Decimal::ZERO
         };
-        if current_exposure + added_exposure > self.config.max_total_exposure_usd {
+        if current_exposure + added_exposure > risk_cfg.max_total_exposure_usd {
             return Err(RiskRejectionReason::MaxExposureExceeded {
                 projected: (current_exposure + added_exposure).round_dp(2),
-                limit: self.config.max_total_exposure_usd,
+                limit: risk_cfg.max_total_exposure_usd,
             });
         }
 
-        // Verify orderbook freshness on every leg
         for leg in &opp.legs {
             let Some(book) = store.get_book(leg.exchange, &leg.symbol, leg.instrument) else {
                 return Err(RiskRejectionReason::StaleMarketData {
                     exchange: leg.exchange.to_string(),
                     symbol: leg.symbol.clone(),
                     age_ms: i64::MAX,
-                    max_ms: self.config.max_book_staleness_ms,
+                    max_ms: risk_cfg.max_book_staleness_ms,
                 });
             };
             let age_ms = (now_ms - book.timestamp_ms).max(0);
-            if age_ms > self.config.max_book_staleness_ms {
+            if age_ms > risk_cfg.max_book_staleness_ms {
                 return Err(RiskRejectionReason::StaleMarketData {
                     exchange: leg.exchange.to_string(),
                     symbol: leg.symbol.clone(),
                     age_ms,
-                    max_ms: self.config.max_book_staleness_ms,
+                    max_ms: risk_cfg.max_book_staleness_ms,
                 });
             }
         }
 
-        // Balance sufficiency check (enforced in Paper mode where local portfolio is authoritative)
-        if self.execution_mode == ExecutionMode::Paper {
+        if sys_cfg.execution_mode == ExecutionMode::Paper {
             match opp.strategy {
                 StrategyKind::Triangular => {
-                    // Sequential intra-exchange cycle only requires initial quote asset for leg 0
                     if let Some(first_leg) = opp.legs.first() {
                         if let Some((_, quote)) = split_symbol(&first_leg.symbol) {
                             let required =
@@ -248,7 +258,6 @@ impl RiskEngine {
                                 }
                             }
                             (InstrumentType::Perp, _) => {
-                                // Require 25% initial margin in USDT on the exchange
                                 let required_margin =
                                     (leg.quantity * leg.expected_price * dec!(0.25)).round_dp(2);
                                 let avail = portfolio.spot_balance(leg.exchange, "USDT");
@@ -267,7 +276,6 @@ impl RiskEngine {
             }
         }
 
-        // Stamp route cooldown immediately upon approval
         self.state
             .lock()
             .route_last_exec_ms
@@ -282,9 +290,10 @@ impl RiskEngine {
     }
 
     pub fn record_execution_failure(&self, reason: &str) {
+        let max_fails = self.config_mgr.get().risk.max_consecutive_failures;
         let mut guard = self.state.lock();
         guard.consecutive_failures += 1;
-        if guard.consecutive_failures >= self.config.max_consecutive_failures {
+        if guard.consecutive_failures >= max_fails {
             guard.circuit_breaker_active = true;
             guard.circuit_breaker_reason = Some(format!(
                 "Auto-tripped after {} consecutive leg/rollback failures (last: {})",
@@ -311,14 +320,18 @@ impl RiskEngine {
     }
 
     pub fn status_snapshot(&self) -> RiskStatusSnapshot {
+        let risk_cfg = self.config_mgr.get().risk;
         let guard = self.state.lock();
         RiskStatusSnapshot {
             circuit_breaker_active: guard.circuit_breaker_active,
             circuit_breaker_reason: guard.circuit_breaker_reason.clone(),
             consecutive_failures: guard.consecutive_failures,
-            max_consecutive_failures: self.config.max_consecutive_failures,
-            max_order_notional_usd: self.config.max_order_notional_usd,
-            max_total_exposure_usd: self.config.max_total_exposure_usd,
+            max_consecutive_failures: risk_cfg.max_consecutive_failures,
+            max_order_notional_usd: risk_cfg.max_order_notional_usd,
+            max_total_exposure_usd: risk_cfg.max_total_exposure_usd,
+            max_book_staleness_ms: risk_cfg.max_book_staleness_ms,
+            cooldown_ms_per_route: risk_cfg.cooldown_ms_per_route,
+            simulated_leg_failure_rate: risk_cfg.simulated_leg_failure_rate,
             total_rejected_count: guard.total_rejected_count,
             recent_rejections: guard.recent_rejections.iter().cloned().collect(),
         }

@@ -2,28 +2,29 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use uuid::Uuid;
 
-use crate::config::{ExchangesConfig, SpatialStrategyConfig};
+use crate::config::{ExchangesConfig, SpatialStrategyConfig, SystemConfig};
 use crate::market::store::MarketStore;
 use crate::strategy::ArbitrageStrategy;
 use crate::types::{ArbitrageOpportunity, InstrumentType, PlannedLeg, Side, StrategyKind};
 
+#[derive(Default)]
 pub struct SpatialArbitrageStrategy {
-    config: SpatialStrategyConfig,
+    override_cfg: Option<SpatialStrategyConfig>,
 }
 
 impl SpatialArbitrageStrategy {
     pub fn new(config: SpatialStrategyConfig) -> Self {
-        Self { config }
-    }
-}
-
-impl ArbitrageStrategy for SpatialArbitrageStrategy {
-    fn kind(&self) -> StrategyKind {
-        StrategyKind::Spatial
+        Self {
+            override_cfg: Some(config),
+        }
     }
 
-    fn evaluate(
-        &self,
+    pub fn dynamic() -> Self {
+        Self { override_cfg: None }
+    }
+
+    pub fn evaluate_with_config(
+        cfg: &SpatialStrategyConfig,
         store: &MarketStore,
         exchanges: &ExchangesConfig,
         now_ms: i64,
@@ -34,12 +35,12 @@ impl ArbitrageStrategy for SpatialArbitrageStrategy {
             return opportunities;
         }
 
-        let target_quote = self.config.target_notional_usd;
+        let target_quote = cfg.target_notional_usd;
         if target_quote <= Decimal::ZERO {
             return opportunities;
         }
 
-        for symbol in &self.config.symbols {
+        for symbol in &cfg.symbols {
             for &buy_ex in &active_exchanges {
                 let Some(buy_book) = store.get_book(buy_ex, symbol, InstrumentType::Spot) else {
                     continue;
@@ -60,7 +61,6 @@ impl ArbitrageStrategy for SpatialArbitrageStrategy {
                         continue;
                     };
 
-                    // Fast top-of-book pre-check before walking L2 depth
                     if best_bid.price <= best_ask.price {
                         continue;
                     }
@@ -87,7 +87,7 @@ impl ArbitrageStrategy for SpatialArbitrageStrategy {
                     let buy_fee_usd = actual_buy_quote * buy_fee_rate;
                     let sell_fee_usd = sell_fill.quote_qty * sell_fee_rate;
                     let slippage_reserve_usd =
-                        actual_buy_quote * (self.config.slippage_buffer_bps / dec!(10000));
+                        actual_buy_quote * (cfg.slippage_buffer_bps / dec!(10000));
 
                     let gross_profit_usd = sell_fill.quote_qty - actual_buy_quote;
                     let total_fees_usd = buy_fee_usd + sell_fee_usd;
@@ -98,9 +98,7 @@ impl ArbitrageStrategy for SpatialArbitrageStrategy {
                         ((total_fees_usd + slippage_reserve_usd) / actual_buy_quote) * dec!(10000);
                     let net_edge_bps = (net_profit_usd / actual_buy_quote) * dec!(10000);
 
-                    if net_edge_bps >= self.config.min_net_spread_bps
-                        && net_profit_usd > Decimal::ZERO
-                    {
+                    if net_edge_bps >= cfg.min_net_spread_bps && net_profit_usd > Decimal::ZERO {
                         let route_key = format!(
                             "spatial:{}:{}:{}",
                             symbol,
@@ -157,5 +155,35 @@ impl ArbitrageStrategy for SpatialArbitrageStrategy {
 
         opportunities.sort_by_key(|a| std::cmp::Reverse(a.net_edge_bps));
         opportunities
+    }
+
+    pub fn evaluate(
+        &self,
+        store: &MarketStore,
+        exchanges: &ExchangesConfig,
+        now_ms: i64,
+    ) -> Vec<ArbitrageOpportunity> {
+        let fallback = SystemConfig::default().strategies.spatial;
+        let cfg = self.override_cfg.as_ref().unwrap_or(&fallback);
+        Self::evaluate_with_config(cfg, store, exchanges, now_ms)
+    }
+}
+
+impl ArbitrageStrategy for SpatialArbitrageStrategy {
+    fn kind(&self) -> StrategyKind {
+        StrategyKind::Spatial
+    }
+
+    fn evaluate_dynamic(
+        &self,
+        store: &MarketStore,
+        sys_cfg: &SystemConfig,
+        now_ms: i64,
+    ) -> Vec<ArbitrageOpportunity> {
+        let cfg = self
+            .override_cfg
+            .as_ref()
+            .unwrap_or(&sys_cfg.strategies.spatial);
+        Self::evaluate_with_config(cfg, store, &sys_cfg.exchanges, now_ms)
     }
 }
