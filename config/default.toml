@@ -97,7 +97,7 @@ leg3_symbol = "SOL/USDT"
 [risk]
 max_order_notional_usd = "5000"
 max_total_exposure_usd = "50000"
-max_book_staleness_ms = 5000
+max_book_staleness_ms = 12000
 max_consecutive_failures = 3
 cooldown_ms_per_route = 1500
 simulated_leg_failure_rate = 0.0

@@ -123,7 +123,7 @@ impl MarketStore {
         let now = Utc::now().timestamp_millis();
         for ex in ExchangeId::ALL {
             if let Some(book) = self.get_book(ex, symbol, InstrumentType::Spot) {
-                if book.source == FeedSource::LiveWs && (now - book.timestamp_ms) <= 8_000 {
+                if book.source == FeedSource::LiveWs && (now - book.timestamp_ms) <= 30_000 {
                     if let Some(mid) = book.mid_price() {
                         return Some(mid);
                     }

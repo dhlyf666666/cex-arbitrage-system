@@ -97,6 +97,14 @@ pub async fn run_market_simulator(
         }
     }
 
+    if config.feed_mode == FeedMode::HybridAuto {
+        // Allow native exchange WebSockets to establish and populate live reference prices first
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(2_500)) => {}
+            _ = shutdown.changed() => return,
+        }
+    }
+
     let mut tick_interval = tokio::time::interval(Duration::from_millis(200));
     let mut tick_count: u64 = 0;
 
@@ -182,7 +190,7 @@ pub async fn run_market_simulator(
                         let should_write_spot = forced_override
                             || config.feed_mode == FeedMode::Simulated
                             || (config.feed_mode == FeedMode::HybridAuto
-                                && !store.has_fresh_live_book(ex, sym, InstrumentType::Spot, 4_500));
+                                && !store.has_fresh_live_book(ex, sym, InstrumentType::Spot, 30_000));
 
                         if should_write_spot {
                             let mid = base_fair * (1.0 + applied_offset_bps / 10_000.0);
@@ -232,7 +240,7 @@ pub async fn run_market_simulator(
                         let should_write_perp = forced_funding.is_some()
                             || config.feed_mode == FeedMode::Simulated
                             || (config.feed_mode == FeedMode::HybridAuto
-                                && !store.has_fresh_live_book(ex, sym, InstrumentType::Perp, 5_000));
+                                && !store.has_fresh_live_book(ex, sym, InstrumentType::Perp, 30_000));
 
                         if should_write_perp {
                             let perp_book = build_synthetic_book(
@@ -249,7 +257,7 @@ pub async fn run_market_simulator(
                         let should_write_funding = forced_funding.is_some()
                             || config.feed_mode == FeedMode::Simulated
                             || (config.feed_mode == FeedMode::HybridAuto
-                                && !store.has_fresh_live_funding(ex, sym, 12_000));
+                                && !store.has_fresh_live_funding(ex, sym, 60_000));
 
                         if should_write_funding {
                             let rate_dec =
