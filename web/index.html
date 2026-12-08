@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>CEX Arbitrage Engine — Real-Time Execution &amp; Risk Terminal</title>
+    <meta name="description" content="Low-latency Rust CEX arbitrage monitoring and risk control terminal supporting Cross-Exchange Spatial, Spot-Perp Funding Rate, and Triangular strategies across Binance, OKX, and Bybit.">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+    <header class="topbar">
+        <div class="brand-group">
+            <h1 class="brand-title">CEX Arbitrage Engine</h1>
+            <div class="meta-tags">
+                <span class="tag" id="ws-status-tag">
+                    <span class="status-dot" id="ws-status-dot"></span>
+                    <span id="ws-status-text">CONNECTING</span>
+                </span>
+                <span class="tag tag-cyan" id="exec-mode-tag">PAPER MODE</span>
+                <span class="tag" id="feed-mode-tag">HYBRID FEED</span>
+                <span class="tag mono" id="uptime-tag">UP 0s</span>
+            </div>
+        </div>
+        <div class="topbar-actions">
+            <button type="button" class="btn" id="btn-pause-toggle">Pause Engine</button>
+            <button type="button" class="btn btn-danger" id="btn-kill-switch">Engage Kill-Switch</button>
+        </div>
+    </header>
+
+    <main class="workspace">
+        <div class="risk-banner" id="risk-alert-banner" role="alert">
+            <span id="risk-alert-message">Circuit breaker active — automated order dispatch halted.</span>
+            <button type="button" class="btn" id="btn-banner-reset">Reset Circuit Breaker</button>
+        </div>
+
+        <section class="kpi-strip" aria-label="Key Performance Metrics">
+            <div class="kpi-tile">
+                <span class="kpi-label">Net Realized PnL</span>
+                <span class="kpi-value" id="kpi-pnl">$0.0000</span>
+                <span class="kpi-sub" id="kpi-fees">Fees: $0.0000</span>
+            </div>
+            <div class="kpi-tile">
+                <span class="kpi-label">Filled Arbitrages</span>
+                <span class="kpi-value" id="kpi-filled">0</span>
+                <span class="kpi-sub" id="kpi-detected">0 signals scanned</span>
+            </div>
+            <div class="kpi-tile">
+                <span class="kpi-label">Rollbacks &amp; Unwinds</span>
+                <span class="kpi-value" id="kpi-rollbacks">0</span>
+                <span class="kpi-sub" id="kpi-rejections">0 risk blocks</span>
+            </div>
+            <div class="kpi-tile">
+                <span class="kpi-label">Dispatch Latency</span>
+                <span class="kpi-value" id="kpi-latency">0 us</span>
+                <span class="kpi-sub" id="kpi-avg-latency">Avg: 0 us</span>
+            </div>
+            <div class="kpi-tile">
+                <span class="kpi-label">Market Updates</span>
+                <span class="kpi-value" id="kpi-ticks">0</span>
+                <span class="kpi-sub">Binance / OKX / Bybit</span>
+            </div>
+            <div class="kpi-tile">
+                <span class="kpi-label">Risk Guard</span>
+                <span class="kpi-value text-pos" id="kpi-risk-state">ARMED</span>
+                <span class="kpi-sub" id="kpi-fail-counter">Failures: 0 / 3</span>
+            </div>
+        </section>
+
+        <section class="control-bar" aria-label="Strategy Toggles and Simulation Controls">
+            <div class="control-section">
+                <span class="section-caption">Strategies</span>
+                <button type="button" class="strategy-toggle active" id="toggle-spatial" data-strategy="spatial">
+                    <span class="toggle-indicator"></span>
+                    <span>Cross-CEX Spatial</span>
+                </button>
+                <button type="button" class="strategy-toggle active" id="toggle-funding" data-strategy="funding_rate">
+                    <span class="toggle-indicator"></span>
+                    <span>Spot-Perp Funding</span>
+                </button>
+                <button type="button" class="strategy-toggle active" id="toggle-triangular" data-strategy="triangular">
+                    <span class="toggle-indicator"></span>
+                    <span>Triangular Cycle</span>
+                </button>
+            </div>
+            <div class="control-section">
+                <span class="section-caption">Simulation Lab</span>
+                <button type="button" class="btn btn-primary" id="btn-sim-spatial">Inject Spatial Spread</button>
+                <button type="button" class="btn btn-primary" id="btn-sim-funding">Inject Funding Spike</button>
+                <button type="button" class="btn btn-primary" id="btn-sim-triangular">Inject Triangular Cycle</button>
+                <button type="button" class="btn btn-warning" id="btn-sim-rollback">Test Single-Leg Rollback</button>
+            </div>
+        </section>
+
+        <div class="grid-main">
+            <div class="col-stack">
+                <section class="panel" aria-labelledby="heading-orderbooks">
+                    <div class="panel-header">
+                        <h2 class="panel-title" id="heading-orderbooks">Cross-Exchange Spot L2 Matrix</h2>
+                        <span class="panel-subtitle" id="best-spread-caption">Scanning cross-venue spreads...</span>
+                    </div>
+                    <div class="table-wrap">
+                        <table id="table-orderbooks">
+                            <thead>
+                                <tr>
+                                    <th>Symbol</th>
+                                    <th>Binance Bid / Ask</th>
+                                    <th>OKX Bid / Ask</th>
+                                    <th>Bybit Bid / Ask</th>
+                                    <th class="num-right">Max Gross Spread</th>
+                                </tr>
+                            </thead>
+                            <tbody id="tbody-orderbooks">
+                                <tr><td colspan="5" class="empty-row">Awaiting orderbook snapshots...</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </section>
+
+                <section class="panel" aria-labelledby="heading-funding">
+                    <div class="panel-header">
+                        <h2 class="panel-title" id="heading-funding">Spot-Perp Funding Rates &amp; Basis</h2>
+                        <span class="panel-subtitle">8h Interval / Annualized APR</span>
+                    </div>
+                    <div class="table-wrap">
+                        <table id="table-funding">
+                            <thead>
+                                <tr>
+                                    <th>Exchange</th>
+                                    <th>Symbol</th>
+                                    <th class="num-right">Mark Price</th>
+                                    <th class="num-right">Index Price</th>
+                                    <th class="num-right">Basis (bps)</th>
+                                    <th class="num-right">8h Funding</th>
+                                    <th class="num-right">Annualized APR</th>
+                                </tr>
+                            </thead>
+                            <tbody id="tbody-funding">
+                                <tr><td colspan="7" class="empty-row">Awaiting perpetual funding feeds...</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </section>
+            </div>
+
+            <div class="col-stack">
+                <section class="panel" aria-labelledby="heading-pnl-chart">
+                    <div class="panel-header">
+                        <h2 class="panel-title" id="heading-pnl-chart">Cumulative Realized PnL (USD)</h2>
+                        <span class="panel-subtitle" id="pnl-points-caption">0 executions</span>
+                    </div>
+                    <div class="chart-box">
+                        <svg id="pnl-svg" viewBox="0 0 600 170" preserveAspectRatio="none" aria-label="Cumulative PnL Chart"></svg>
+                    </div>
+                </section>
+
+                <section class="panel" aria-labelledby="heading-wallets">
+                    <div class="panel-header">
+                        <h2 class="panel-title" id="heading-wallets">Multi-Exchange Inventory &amp; Perp Hedges</h2>
+                        <span class="panel-subtitle" id="total-equity-caption">Total Equity: $0.00</span>
+                    </div>
+                    <div class="table-wrap">
+                        <table id="table-wallets">
+                            <thead>
+                                <tr>
+                                    <th>Venue</th>
+                                    <th class="num-right">USDT</th>
+                                    <th class="num-right">BTC</th>
+                                    <th class="num-right">ETH</th>
+                                    <th class="num-right">SOL</th>
+                                    <th>Perp Short Hedges</th>
+                                    <th class="num-right">Est. Equity</th>
+                                </tr>
+                            </thead>
+                            <tbody id="tbody-wallets">
+                                <tr><td colspan="7" class="empty-row">Loading venue balances...</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </section>
+            </div>
+        </div>
+
+        <div class="grid-bottom">
+            <section class="panel" aria-labelledby="heading-executions">
+                <div class="panel-header">
+                    <h2 class="panel-title" id="heading-executions">Multi-Leg Execution &amp; Rollback Audit Log</h2>
+                    <span class="panel-subtitle">Atomic dual/tri-leg dispatch &amp; delta-neutral unwinds</span>
+                </div>
+                <div class="table-wrap scroll-table">
+                    <table id="table-executions">
+                        <thead>
+                            <tr>
+                                <th>Time</th>
+                                <th>Strategy</th>
+                                <th>Status</th>
+                                <th>Leg Fills &amp; Rollback Unwinds</th>
+                                <th class="num-right">Latency</th>
+                                <th class="num-right">Net PnL</th>
+                            </tr>
+                        </thead>
+                        <tbody id="tbody-executions">
+                            <tr><td colspan="6" class="empty-row">No arbitrage trades executed yet. Use Simulation Lab above to trigger an immediate dislocation.</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+
+            <section class="panel" aria-labelledby="heading-signals">
+                <div class="panel-header">
+                    <h2 class="panel-title" id="heading-signals">Detected Signals &amp; Risk Guard Events</h2>
+                    <span class="panel-subtitle">Real-time L2 VWAP opportunity scanner</span>
+                </div>
+                <div class="table-wrap scroll-table">
+                    <table id="table-signals">
+                        <thead>
+                            <tr>
+                                <th>Time</th>
+                                <th>Type</th>
+                                <th>Route / Reason</th>
+                                <th class="num-right">Net Edge</th>
+                            </tr>
+                        </thead>
+                        <tbody id="tbody-signals">
+                            <tr><td colspan="4" class="empty-row">Scanning live orderbooks for post-fee positive edge...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+        </div>
+    </main>
+
+    <script src="/app.js"></script>
+</body>
+</html>

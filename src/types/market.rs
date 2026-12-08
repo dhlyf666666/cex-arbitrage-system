@@ -1,0 +1,322 @@
+use std::fmt;
+
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExchangeId {
+    Binance,
+    Okx,
+    Bybit,
+}
+
+impl ExchangeId {
+    pub const ALL: [ExchangeId; 3] = [ExchangeId::Binance, ExchangeId::Okx, ExchangeId::Bybit];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ExchangeId::Binance => "binance",
+            ExchangeId::Okx => "okx",
+            ExchangeId::Bybit => "bybit",
+        }
+    }
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            ExchangeId::Binance => "Binance",
+            ExchangeId::Okx => "OKX",
+            ExchangeId::Bybit => "Bybit",
+        }
+    }
+}
+
+impl fmt::Display for ExchangeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.display_name())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InstrumentType {
+    Spot,
+    Perp,
+}
+
+impl fmt::Display for InstrumentType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            InstrumentType::Spot => f.write_str("SPOT"),
+            InstrumentType::Perp => f.write_str("PERP"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedSource {
+    LiveWs,
+    Simulated,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MarketKey {
+    pub exchange: ExchangeId,
+    pub symbol: String,
+    pub instrument: InstrumentType,
+}
+
+impl MarketKey {
+    pub fn new(
+        exchange: ExchangeId,
+        symbol: impl Into<String>,
+        instrument: InstrumentType,
+    ) -> Self {
+        Self {
+            exchange,
+            symbol: symbol.into(),
+            instrument,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PriceLevel {
+    pub price: Decimal,
+    pub quantity: Decimal,
+}
+
+impl PriceLevel {
+    pub fn new(price: Decimal, quantity: Decimal) -> Self {
+        Self { price, quantity }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VwapFill {
+    pub avg_price: Decimal,
+    pub base_qty: Decimal,
+    pub quote_qty: Decimal,
+    pub worst_price: Decimal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrderBookSnapshot {
+    pub exchange: ExchangeId,
+    pub symbol: String,
+    pub instrument: InstrumentType,
+    /// Sorted descending by price (best bid at index 0)
+    pub bids: Vec<PriceLevel>,
+    /// Sorted ascending by price (best ask at index 0)
+    pub asks: Vec<PriceLevel>,
+    pub timestamp_ms: i64,
+    pub sequence: u64,
+    pub source: FeedSource,
+}
+
+impl OrderBookSnapshot {
+    pub fn key(&self) -> MarketKey {
+        MarketKey::new(self.exchange, self.symbol.clone(), self.instrument)
+    }
+
+    pub fn best_bid(&self) -> Option<PriceLevel> {
+        self.bids.first().copied()
+    }
+
+    pub fn best_ask(&self) -> Option<PriceLevel> {
+        self.asks.first().copied()
+    }
+
+    pub fn mid_price(&self) -> Option<Decimal> {
+        let bid = self.best_bid()?.price;
+        let ask = self.best_ask()?.price;
+        if bid <= Decimal::ZERO || ask <= Decimal::ZERO {
+            return None;
+        }
+        Some((bid + ask) / dec!(2))
+    }
+
+    pub fn spread_bps(&self) -> Option<Decimal> {
+        let bid = self.best_bid()?.price;
+        let ask = self.best_ask()?.price;
+        let mid = self.mid_price()?;
+        if mid.is_zero() {
+            return None;
+        }
+        Some(((ask - bid) / mid) * dec!(10000))
+    }
+
+    /// Walks ask levels to buy `target_base_qty` of base asset.
+    /// Returns `None` if orderbook depth cannot satisfy the full quantity.
+    pub fn vwap_buy_base(&self, target_base_qty: Decimal) -> Option<VwapFill> {
+        if target_base_qty <= Decimal::ZERO {
+            return None;
+        }
+        let mut remaining_base = target_base_qty;
+        let mut total_quote = Decimal::ZERO;
+        let mut worst_price = Decimal::ZERO;
+
+        for level in &self.asks {
+            if level.price <= Decimal::ZERO || level.quantity <= Decimal::ZERO {
+                continue;
+            }
+            let take = remaining_base.min(level.quantity);
+            total_quote += take * level.price;
+            remaining_base -= take;
+            worst_price = level.price;
+            if remaining_base <= Decimal::ZERO {
+                break;
+            }
+        }
+
+        if remaining_base > Decimal::ZERO {
+            return None;
+        }
+
+        Some(VwapFill {
+            avg_price: total_quote / target_base_qty,
+            base_qty: target_base_qty,
+            quote_qty: total_quote,
+            worst_price,
+        })
+    }
+
+    /// Walks ask levels spending `target_quote_qty` of quote asset.
+    /// Returns `None` if orderbook depth cannot absorb the full quote spend.
+    pub fn vwap_buy_by_quote(&self, target_quote_qty: Decimal) -> Option<VwapFill> {
+        if target_quote_qty <= Decimal::ZERO {
+            return None;
+        }
+        let mut remaining_quote = target_quote_qty;
+        let mut total_base = Decimal::ZERO;
+        let mut worst_price = Decimal::ZERO;
+
+        for level in &self.asks {
+            if level.price <= Decimal::ZERO || level.quantity <= Decimal::ZERO {
+                continue;
+            }
+            let level_quote_cap = level.price * level.quantity;
+            let spend_quote = remaining_quote.min(level_quote_cap);
+            let acquired_base = spend_quote / level.price;
+            total_base += acquired_base;
+            remaining_quote -= spend_quote;
+            worst_price = level.price;
+            if remaining_quote <= dec!(0.00000001) {
+                remaining_quote = Decimal::ZERO;
+                break;
+            }
+        }
+
+        if remaining_quote > Decimal::ZERO || total_base <= Decimal::ZERO {
+            return None;
+        }
+
+        Some(VwapFill {
+            avg_price: target_quote_qty / total_base,
+            base_qty: total_base,
+            quote_qty: target_quote_qty,
+            worst_price,
+        })
+    }
+
+    /// Walks bid levels to sell `target_base_qty` of base asset.
+    /// Returns `None` if orderbook depth cannot satisfy the full quantity.
+    pub fn vwap_sell_base(&self, target_base_qty: Decimal) -> Option<VwapFill> {
+        if target_base_qty <= Decimal::ZERO {
+            return None;
+        }
+        let mut remaining_base = target_base_qty;
+        let mut total_quote = Decimal::ZERO;
+        let mut worst_price = Decimal::ZERO;
+
+        for level in &self.bids {
+            if level.price <= Decimal::ZERO || level.quantity <= Decimal::ZERO {
+                continue;
+            }
+            let sell = remaining_base.min(level.quantity);
+            total_quote += sell * level.price;
+            remaining_base -= sell;
+            worst_price = level.price;
+            if remaining_base <= Decimal::ZERO {
+                break;
+            }
+        }
+
+        if remaining_base > Decimal::ZERO {
+            return None;
+        }
+
+        Some(VwapFill {
+            avg_price: total_quote / target_base_qty,
+            base_qty: target_base_qty,
+            quote_qty: total_quote,
+            worst_price,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FundingRateTick {
+    pub exchange: ExchangeId,
+    pub symbol: String,
+    /// Per 8-hour funding rate as decimal (e.g. 0.0003 = 3 bps = 0.03%)
+    pub funding_rate: Decimal,
+    pub mark_price: Decimal,
+    pub index_price: Decimal,
+    pub next_funding_time_ms: i64,
+    pub timestamp_ms: i64,
+    pub source: FeedSource,
+}
+
+impl FundingRateTick {
+    pub fn funding_rate_bps(&self) -> Decimal {
+        self.funding_rate * dec!(10000)
+    }
+
+    /// Standard 3 funding intervals per day * 365 days, expressed as percentage (e.g. 32.85%).
+    pub fn annualized_yield_pct(&self) -> Decimal {
+        self.funding_rate * dec!(3) * dec!(365) * dec!(100)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum MarketEvent {
+    OrderBookUpdated(MarketKey),
+    FundingUpdated(ExchangeId, String),
+}
+
+/// Splits unified symbol `"BTC/USDT"` into `("BTC", "USDT")`.
+pub fn split_symbol(symbol: &str) -> Option<(&str, &str)> {
+    symbol.split_once('/')
+}
+
+/// Formats unified symbol `"BTC/USDT"` into exchange-native REST/WS instrument ID.
+pub fn to_exchange_symbol(
+    exchange: ExchangeId,
+    symbol: &str,
+    instrument: InstrumentType,
+) -> String {
+    let (base, quote) = split_symbol(symbol).unwrap_or((symbol, ""));
+    match (exchange, instrument) {
+        (ExchangeId::Binance, _) => format!("{}{}", base, quote),
+        (ExchangeId::Okx, InstrumentType::Spot) => format!("{}-{}", base, quote),
+        (ExchangeId::Okx, InstrumentType::Perp) => format!("{}-{}-SWAP", base, quote),
+        (ExchangeId::Bybit, _) => format!("{}{}", base, quote),
+    }
+}
+
+/// Converts exchange-native symbol back to unified `"BASE/QUOTE"` when matching known symbols.
+pub fn normalize_exchange_symbol(raw: &str, known_symbols: &[String]) -> Option<String> {
+    let cleaned = raw.trim().to_uppercase();
+    let stripped = cleaned.strip_suffix("-SWAP").unwrap_or(&cleaned);
+    for sym in known_symbols {
+        let compact = sym.replace('/', "");
+        let dashed = sym.replace('/', "-");
+        if stripped == compact || stripped == dashed || stripped == sym.as_str() {
+            return Some(sym.clone());
+        }
+    }
+    None
+}

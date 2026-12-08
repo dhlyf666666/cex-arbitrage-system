@@ -1,0 +1,396 @@
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use chrono::Utc;
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+use tower::ServiceExt;
+
+use cex_arbitrage_system::config::{ExecutionMode, SystemConfig};
+use cex_arbitrage_system::engine::ArbitrageEngine;
+use cex_arbitrage_system::execution::coordinator::ExecutionCoordinator;
+use cex_arbitrage_system::execution::live::{
+    sign_binance_query, sign_bybit_v5_request, sign_okx_request,
+};
+use cex_arbitrage_system::execution::paper::PaperExecutor;
+use cex_arbitrage_system::execution::portfolio::AccountPortfolio;
+use cex_arbitrage_system::market::store::MarketStore;
+use cex_arbitrage_system::risk::{RiskEngine, RiskRejectionReason};
+use cex_arbitrage_system::strategy::funding::FundingRateStrategy;
+use cex_arbitrage_system::strategy::spatial::SpatialArbitrageStrategy;
+use cex_arbitrage_system::strategy::triangular::TriangularArbitrageStrategy;
+use cex_arbitrage_system::strategy::ArbitrageStrategy;
+use cex_arbitrage_system::types::{
+    ExchangeId, ExecutionStatus, FeedSource, FundingRateTick, InstrumentType, OrderBookSnapshot,
+    PriceLevel, StrategyKind,
+};
+use cex_arbitrage_system::web::build_router;
+
+fn make_book(
+    exchange: ExchangeId,
+    symbol: &str,
+    instrument: InstrumentType,
+    bids: Vec<(Decimal, Decimal)>,
+    asks: Vec<(Decimal, Decimal)>,
+    ts_ms: i64,
+) -> OrderBookSnapshot {
+    OrderBookSnapshot {
+        exchange,
+        symbol: symbol.to_string(),
+        instrument,
+        bids: bids
+            .into_iter()
+            .map(|(p, q)| PriceLevel::new(p, q))
+            .collect(),
+        asks: asks
+            .into_iter()
+            .map(|(p, q)| PriceLevel::new(p, q))
+            .collect(),
+        timestamp_ms: ts_ms,
+        sequence: 1,
+        source: FeedSource::Simulated,
+    }
+}
+
+#[test]
+fn test_l2_orderbook_vwap_depth_sweep() {
+    let now = Utc::now().timestamp_millis();
+    let book = make_book(
+        ExchangeId::Binance,
+        "BTC/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(95000), dec!(0.5)), (dec!(94900), dec!(1.0))],
+        vec![(dec!(95010), dec!(0.2)), (dec!(95050), dec!(0.8))],
+        now,
+    );
+
+    // Buying 0.5 BTC sweeps 0.2 @ 95010 + 0.3 @ 95050 = 19002 + 28515 = 47517 USDT => avg 95034
+    let buy_fill = book.vwap_buy_base(dec!(0.5)).expect("sufficient ask depth");
+    assert_eq!(buy_fill.base_qty, dec!(0.5));
+    assert_eq!(buy_fill.quote_qty, dec!(47517));
+    assert_eq!(buy_fill.avg_price, dec!(95034));
+    assert_eq!(buy_fill.worst_price, dec!(95050));
+
+    // Requesting more than total depth (1.0 BTC) returns None
+    assert!(book.vwap_buy_base(dec!(1.5)).is_none());
+
+    // Selling 1.0 BTC sweeps 0.5 @ 95000 + 0.5 @ 94900 = 47500 + 47450 = 94950 => avg 94950
+    let sell_fill = book
+        .vwap_sell_base(dec!(1.0))
+        .expect("sufficient bid depth");
+    assert_eq!(sell_fill.avg_price, dec!(94950));
+}
+
+#[test]
+fn test_spatial_arbitrage_detection_after_fees() {
+    let cfg = SystemConfig::default();
+    let store = MarketStore::new();
+    let now = Utc::now().timestamp_millis();
+
+    // Binance Ask = 95,000 (fee 7.5 bps), OKX Bid = 95,320 (fee 10.0 bps)
+    // Gross spread = ~33.68 bps; Fees + slippage = 7.5 + 10.0 + 1.0 = 18.5 bps => Net ~ +15.1 bps
+    store.update_book(make_book(
+        ExchangeId::Binance,
+        "BTC/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(94990), dec!(1.0))],
+        vec![(dec!(95000), dec!(1.0))],
+        now,
+    ));
+    store.update_book(make_book(
+        ExchangeId::Okx,
+        "BTC/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(95320), dec!(1.0))],
+        vec![(dec!(95340), dec!(1.0))],
+        now,
+    ));
+
+    let strat = SpatialArbitrageStrategy::new(cfg.strategies.spatial.clone());
+    let opps = strat.evaluate(&store, &cfg.exchanges, now);
+
+    assert_eq!(opps.len(), 1);
+    let opp = &opps[0];
+    assert_eq!(opp.strategy, StrategyKind::Spatial);
+    assert!(opp.net_edge_bps > dec!(14.0));
+    assert!(opp.expected_profit_usd > Decimal::ZERO);
+    assert_eq!(opp.legs[0].exchange, ExchangeId::Binance);
+    assert_eq!(opp.legs[1].exchange, ExchangeId::Okx);
+}
+
+#[test]
+fn test_funding_rate_cash_and_carry_detection() {
+    let cfg = SystemConfig::default();
+    let store = MarketStore::new();
+    let now = Utc::now().timestamp_millis();
+
+    store.update_book(make_book(
+        ExchangeId::Okx,
+        "ETH/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(3399), dec!(10))],
+        vec![(dec!(3400), dec!(10))],
+        now,
+    ));
+    store.update_book(make_book(
+        ExchangeId::Okx,
+        "ETH/USDT",
+        InstrumentType::Perp,
+        vec![(dec!(3403), dec!(10))],
+        vec![(dec!(3404), dec!(10))],
+        now,
+    ));
+    // 0.06% per 8h = 6.0 bps => 65.7% annualized APR
+    store.update_funding(FundingRateTick {
+        exchange: ExchangeId::Okx,
+        symbol: "ETH/USDT".to_string(),
+        funding_rate: dec!(0.0006),
+        mark_price: dec!(3403.5),
+        index_price: dec!(3400.0),
+        next_funding_time_ms: now + 3_600_000,
+        timestamp_ms: now,
+        source: FeedSource::Simulated,
+    });
+
+    let strat = FundingRateStrategy::new(cfg.strategies.funding.clone());
+    let opps = strat.evaluate(&store, &cfg.exchanges, now);
+
+    assert_eq!(opps.len(), 1);
+    let opp = &opps[0];
+    assert_eq!(opp.strategy, StrategyKind::FundingRate);
+    assert_eq!(opp.annualized_yield_pct, Some(dec!(65.70)));
+    assert_eq!(opp.legs[0].instrument, InstrumentType::Spot);
+    assert_eq!(opp.legs[1].instrument, InstrumentType::Perp);
+}
+
+#[test]
+fn test_triangular_arbitrage_cycle_detection() {
+    let cfg = SystemConfig::default();
+    let store = MarketStore::new();
+    let now = Utc::now().timestamp_millis();
+
+    // Fair ETH/BTC would be 3500 / 100000 = 0.0350. Discounted ETH/BTC ask = 0.03475 (~71 bps cheaper)
+    // Forward cycle: USDT -> Buy BTC/USDT @ 100,000 -> Buy ETH/BTC @ 0.03475 -> Sell ETH/USDT @ 3,500
+    store.update_book(make_book(
+        ExchangeId::Binance,
+        "BTC/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(99990), dec!(5))],
+        vec![(dec!(100000), dec!(5))],
+        now,
+    ));
+    store.update_book(make_book(
+        ExchangeId::Binance,
+        "ETH/BTC",
+        InstrumentType::Spot,
+        vec![(dec!(0.03470), dec!(50))],
+        vec![(dec!(0.03475), dec!(50))],
+        now,
+    ));
+    store.update_book(make_book(
+        ExchangeId::Binance,
+        "ETH/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(3500), dec!(50))],
+        vec![(dec!(3502), dec!(50))],
+        now,
+    ));
+
+    let strat = TriangularArbitrageStrategy::new(cfg.strategies.triangular.clone());
+    let opps = strat.evaluate(&store, &cfg.exchanges, now);
+
+    assert!(!opps.is_empty());
+    let top = &opps[0];
+    assert_eq!(top.strategy, StrategyKind::Triangular);
+    assert_eq!(top.legs.len(), 3);
+    assert!(top.net_edge_bps > dec!(40.0));
+}
+
+#[tokio::test]
+async fn test_single_leg_failure_triggers_automatic_rollback_and_neutralizes_delta() {
+    let cfg = SystemConfig::default();
+    let store = MarketStore::new();
+    let now = Utc::now().timestamp_millis();
+
+    store.update_book(make_book(
+        ExchangeId::Binance,
+        "BTC/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(94990), dec!(2.0))],
+        vec![(dec!(95000), dec!(2.0))],
+        now,
+    ));
+    store.update_book(make_book(
+        ExchangeId::Okx,
+        "BTC/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(95400), dec!(2.0))],
+        vec![(dec!(95420), dec!(2.0))],
+        now,
+    ));
+
+    let portfolio =
+        AccountPortfolio::new_paper(&cfg.paper, &[ExchangeId::Binance, ExchangeId::Okx]);
+    let initial_binance_btc = portfolio.spot_balance(ExchangeId::Binance, "BTC");
+    let initial_okx_btc = portfolio.spot_balance(ExchangeId::Okx, "BTC");
+
+    let risk = RiskEngine::new(cfg.risk.clone(), ExecutionMode::Paper);
+    let paper = PaperExecutor::new(store.clone(), cfg.exchanges.clone(), portfolio.clone(), 0.0);
+
+    // Arm deterministic failure on Leg 1 (OKX Sell), while Leg 0 (Binance Buy) succeeds
+    paper.arm_one_shot_leg_failure(1);
+
+    let coordinator = ExecutionCoordinator::new(
+        Arc::new(paper),
+        risk.clone(),
+        store.clone(),
+        cfg.exchanges.clone(),
+    );
+
+    let strat = SpatialArbitrageStrategy::new(cfg.strategies.spatial.clone());
+    let opp = strat
+        .evaluate(&store, &cfg.exchanges, now)
+        .into_iter()
+        .next()
+        .expect("opportunity detected");
+
+    risk.validate_opportunity(&opp, &store, &portfolio, now)
+        .expect("passes pre-trade risk check");
+
+    let report = coordinator.execute_opportunity(&opp).await;
+
+    assert_eq!(report.status, ExecutionStatus::RolledBack);
+    assert!(report.leg_results[0].success);
+    assert!(!report.leg_results[1].success);
+    assert_eq!(report.rollback_results.len(), 1);
+    assert!(report.rollback_results[0].success);
+    assert!(report.rollback_results[0].is_rollback);
+
+    // Verify BTC inventory on both Binance and OKX returned to exact pre-trade delta-neutral balance!
+    assert_eq!(
+        portfolio.spot_balance(ExchangeId::Binance, "BTC"),
+        initial_binance_btc
+    );
+    assert_eq!(
+        portfolio.spot_balance(ExchangeId::Okx, "BTC"),
+        initial_okx_btc
+    );
+    assert_eq!(risk.status_snapshot().consecutive_failures, 1);
+}
+
+#[test]
+fn test_risk_engine_blocks_stale_books_and_circuit_breaker() {
+    let cfg = SystemConfig::default();
+    let store = MarketStore::new();
+    let now = Utc::now().timestamp_millis();
+    let stale_ts = now - 15_000; // 15s old > 5s max staleness
+
+    store.update_book(make_book(
+        ExchangeId::Binance,
+        "BTC/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(94990), dec!(2.0))],
+        vec![(dec!(95000), dec!(2.0))],
+        stale_ts,
+    ));
+    store.update_book(make_book(
+        ExchangeId::Okx,
+        "BTC/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(95400), dec!(2.0))],
+        vec![(dec!(95420), dec!(2.0))],
+        now,
+    ));
+
+    let portfolio =
+        AccountPortfolio::new_paper(&cfg.paper, &[ExchangeId::Binance, ExchangeId::Okx]);
+    let risk = RiskEngine::new(cfg.risk.clone(), ExecutionMode::Paper);
+    let strat = SpatialArbitrageStrategy::new(cfg.strategies.spatial.clone());
+    let opp = strat.evaluate(&store, &cfg.exchanges, now).remove(0);
+
+    let err = risk
+        .validate_opportunity(&opp, &store, &portfolio, now)
+        .unwrap_err();
+    assert!(matches!(err, RiskRejectionReason::StaleMarketData { .. }));
+
+    risk.trip_circuit_breaker("Manual emergency test");
+    let err_cb = risk
+        .validate_opportunity(&opp, &store, &portfolio, now)
+        .unwrap_err();
+    assert!(matches!(
+        err_cb,
+        RiskRejectionReason::CircuitBreakerTripped(_)
+    ));
+}
+
+#[test]
+fn test_exchange_hmac_signatures() {
+    // Official Binance API HMAC-SHA256 documentation vector
+    let binance_sig = sign_binance_query(
+        "NhqPtmdSJYdKjVHjA7PZj4Mge3R5YNiP1e3UZjInClVN65XAbvqqM6A7H5fATj0j",
+        "symbol=LTCBTC&side=BUY&type=LIMIT&timeInForce=GTC&quantity=1&price=0.1&recvWindow=5000&timestamp=1499827319559",
+    );
+    assert_eq!(
+        binance_sig,
+        "c8db56825ae71d6d79447849e617115f4a920fa2acdcab2b053c4b2838bd6b71"
+    );
+
+    let okx_sig = sign_okx_request(
+        "test_secret",
+        "2026-12-08T00:00:00.000Z",
+        "POST",
+        "/api/v5/trade/order",
+        "{\"instId\":\"BTC-USDT\"}",
+    );
+    assert!(!okx_sig.is_empty());
+
+    let bybit_sig = sign_bybit_v5_request(
+        "test_secret",
+        1730000000000,
+        "api_key_123",
+        5000,
+        "{\"category\":\"spot\"}",
+    );
+    assert_eq!(bybit_sig.len(), 64);
+}
+
+#[tokio::test]
+async fn test_web_dashboard_and_control_endpoints() {
+    let cfg = SystemConfig::default();
+    let engine = ArbitrageEngine::new(cfg);
+    let app = build_router(engine.clone());
+
+    let health_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health_res.status(), StatusCode::OK);
+
+    let index_res = app
+        .clone()
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(index_res.status(), StatusCode::OK);
+
+    let cb_res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/control/circuit-breaker")
+                .header("content-type", "application/json")
+                .body(Body::from("{\"action\":\"trip\",\"reason\":\"test\"}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cb_res.status(), StatusCode::OK);
+    assert!(engine.risk_engine.is_circuit_breaker_active());
+}

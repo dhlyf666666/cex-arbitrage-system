@@ -1,0 +1,24 @@
+services:
+  cex-arbitrage-engine:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: cex-arbitrage-engine
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      ARB_EXECUTION_MODE: ${ARB_EXECUTION_MODE:-paper}
+      ARB_FEED_MODE: ${ARB_FEED_MODE:-hybrid_auto}
+      ARB_SERVER_HOST: 0.0.0.0
+      ARB_SERVER_PORT: 8080
+      RUST_LOG: ${RUST_LOG:-info,cex_arbitrage_system=info}
+      BINANCE_API_KEY: ${BINANCE_API_KEY:-}
+      BINANCE_API_SECRET: ${BINANCE_API_SECRET:-}
+      OKX_API_KEY: ${OKX_API_KEY:-}
+      OKX_API_SECRET: ${OKX_API_SECRET:-}
+      OKX_PASSPHRASE: ${OKX_PASSPHRASE:-}
+      BYBIT_API_KEY: ${BYBIT_API_KEY:-}
+      BYBIT_API_SECRET: ${BYBIT_API_SECRET:-}
+    volumes:
+      - ./config:/app/config:ro
