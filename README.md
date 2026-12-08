@@ -111,13 +111,29 @@ cp .env.example .env
 docker compose up --build -d
 ```
 
-### Automated Quality & Integration Suite (17 End-to-End Tests)
+### Automated Quality & Integration Suite (19 End-to-End Tests)
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 ```
+
+---
+
+## Sponsor & Support
+
+If **ArbitrageOS** helps your quantitative research or trading infrastructure, consider sponsoring ongoing open-source development:
+
+- **Network**: `TRON (TRC20)` *(Only send TRON network assets such as USDT-TRC20 / TRX)*
+- **TRON Address**:
+  ```text
+  TAyjKbXhFkoiX3LfXjXXyiYJvs6tsq9uzu
+  ```
+
+<p align="left">
+  <img src="./docs/assets/tron-sponsor-qr.png" alt="TRON (TRC20) Sponsor QR — TAyjKbXhFkoiX3LfXjXXyiYJvs6tsq9uzu" width="260" />
+</p>
 
 ---
 

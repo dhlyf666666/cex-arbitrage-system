@@ -68,13 +68,29 @@ cp .env.example .env
 docker compose up --build -d
 ```
 
-### 运行代码规范检查与 17 项全链路集成测试
+### 运行代码规范检查与 19 项全链路集成测试
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 ```
+
+---
+
+## 赞助与支持 (Sponsor)
+
+如果 **ArbitrageOS** 对您的量化研究或套利基础设施有所帮助，欢迎通过 **TRON (TRC20)** 网络赞助支持本开源项目的持续演进：
+
+- **支持网络**：`TRON (TRC20)`（仅支持 TRON 波场网络资产收款，如 `USDT-TRC20` / `TRX`）
+- **收款地址**：
+  ```text
+  TAyjKbXhFkoiX3LfXjXXyiYJvs6tsq9uzu
+  ```
+
+<p align="left">
+  <img src="./docs/assets/tron-sponsor-qr.png" alt="TRON (TRC20) 赞助收款码 — TAyjKbXhFkoiX3LfXjXXyiYJvs6tsq9uzu" width="260" />
+</p>
 
 ---
 
