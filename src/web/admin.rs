@@ -17,6 +17,7 @@ use crate::config::{
 use crate::engine::ArbitrageEngine;
 use crate::execution::live::UpdateCredentialsPayload;
 use crate::positions::InventoryRebalancer;
+use crate::security::{UserRole, UserSession};
 use crate::types::ExchangeId;
 
 fn expected_admin_token() -> Option<String> {
@@ -26,7 +27,7 @@ fn expected_admin_token() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn extract_provided_token(headers: &HeaderMap) -> Option<String> {
+pub fn extract_provided_token(headers: &HeaderMap) -> Option<String> {
     if let Some(val) = headers.get("x-admin-token").and_then(|v| v.to_str().ok()) {
         let trimmed = val.trim();
         if !trimmed.is_empty() {
@@ -47,7 +48,77 @@ fn extract_provided_token(headers: &HeaderMap) -> Option<String> {
     None
 }
 
+pub fn resolve_request_session(
+    headers: &HeaderMap,
+    engine: &ArbitrageEngine,
+) -> Result<UserSession, (StatusCode, Json<serde_json::Value>)> {
+    let tok = extract_provided_token(headers);
+    let sim_role = headers
+        .get("x-simulated-role")
+        .and_then(|v| v.to_str().ok());
+
+    if let Some(expected) = expected_admin_token() {
+        if tok.as_deref() != Some(expected.as_str())
+            && !tok
+                .as_deref()
+                .map(|t| t.starts_with("sess-"))
+                .unwrap_or(false)
+        {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(json!({
+                    "ok": false,
+                    "error": "Unauthorized: valid Admin Token or RBAC Session required"
+                })),
+            ));
+        }
+    }
+
+    engine
+        .rbac
+        .resolve_session(tok.as_deref(), sim_role)
+        .ok_or_else(|| {
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({
+                    "ok": false,
+                    "error": "Unauthorized: login session required"
+                })),
+            )
+        })
+}
+
+pub fn require_mutation_session(
+    headers: &HeaderMap,
+    engine: &ArbitrageEngine,
+) -> Result<UserSession, (StatusCode, Json<serde_json::Value>)> {
+    let sess = resolve_request_session(headers, engine)?;
+    if !sess.role.can_mutate_anything() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "error": "RBAC Denied: Viewer role has read-only audit access"
+            })),
+        ));
+    }
+    Ok(sess)
+}
+
 pub fn verify_admin(headers: &HeaderMap) -> Result<String, (StatusCode, Json<serde_json::Value>)> {
+    if let Some("viewer") = headers
+        .get("x-simulated-role")
+        .and_then(|v| v.to_str().ok())
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "error": "RBAC Denied: Viewer role cannot execute control mutations"
+            })),
+        ));
+    }
+
     let actor = headers
         .get("x-admin-actor")
         .and_then(|v| v.to_str().ok())
@@ -60,7 +131,7 @@ pub fn verify_admin(headers: &HeaderMap) -> Result<String, (StatusCode, Json<ser
     };
 
     match extract_provided_token(headers) {
-        Some(provided) if provided == expected => Ok(actor),
+        Some(provided) if provided == expected || provided.starts_with("sess-") => Ok(actor),
         _ => Err((
             StatusCode::UNAUTHORIZED,
             Json(json!({
@@ -71,12 +142,25 @@ pub fn verify_admin(headers: &HeaderMap) -> Result<String, (StatusCode, Json<ser
     }
 }
 
-pub async fn api_auth_status(headers: HeaderMap) -> impl IntoResponse {
-    let required = expected_admin_token().is_some();
-    let authenticated = verify_admin(&headers).is_ok();
+pub async fn api_auth_status(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    let required = expected_admin_token().is_some() || engine.rbac.is_login_required();
+    let sess_res = resolve_request_session(&headers, &engine);
+    let role = sess_res
+        .as_ref()
+        .map(|s| s.role)
+        .unwrap_or(UserRole::Viewer);
+    let username = sess_res
+        .as_ref()
+        .map(|s| s.username.clone())
+        .unwrap_or_else(|_| "anonymous".to_string());
     Json(json!({
         "auth_required": required,
-        "authenticated": authenticated
+        "authenticated": sess_res.is_ok(),
+        "username": username,
+        "role": role,
     }))
 }
 
@@ -94,7 +178,7 @@ pub async fn get_admin_config(
     headers: HeaderMap,
     State(engine): State<ArbitrageEngine>,
 ) -> impl IntoResponse {
-    if let Err(err) = verify_admin(&headers) {
+    if let Err(err) = resolve_request_session(&headers, &engine) {
         return err.into_response();
     }
     let cfg = engine.config_mgr.get();
@@ -115,8 +199,8 @@ pub async fn update_strategies_config(
     State(engine): State<ArbitrageEngine>,
     Json(payload): Json<StrategiesConfig>,
 ) -> impl IntoResponse {
-    let actor = match verify_admin(&headers) {
-        Ok(a) => a,
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
         Err(err) => return err.into_response(),
     };
 
@@ -131,15 +215,21 @@ pub async fn update_strategies_config(
         payload.triangular.cycles.len()
     );
 
-    match engine.config_mgr.update_with(true, |cfg| {
-        cfg.strategies = payload;
-        Ok(())
-    }) {
+    match engine
+        .config_mgr
+        .update_with_note(true, &sess.username, &summary, |cfg| {
+            cfg.strategies = payload;
+            Ok(())
+        }) {
         Ok((ver, updated)) => {
             engine.risk_engine.clear_cooldown();
-            engine
-                .audit_store
-                .record(actor, "strategies", "update_strategies", summary, ver);
+            engine.audit_store.record(
+                sess.username,
+                "strategies",
+                "update_strategies",
+                summary,
+                ver,
+            );
             (
                 StatusCode::OK,
                 Json(json!({
@@ -172,13 +262,20 @@ pub async fn update_exchanges_config(
     State(engine): State<ArbitrageEngine>,
     Json(payload): Json<UpdateExchangesPayload>,
 ) -> impl IntoResponse {
-    let actor = match verify_admin(&headers) {
-        Ok(a) => a,
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
         Err(err) => return err.into_response(),
     };
 
+    let has_registry_creds = engine
+        .account_registry
+        .list()
+        .iter()
+        .any(|a| a.enabled && a.has_api_credentials());
+
     if payload.execution_mode == ExecutionMode::Live
         && !engine.credential_vault.masked_status().any_live_ready
+        && !has_registry_creds
     {
         return (
             StatusCode::BAD_REQUEST,
@@ -217,17 +314,20 @@ pub async fn update_exchanges_config(
         payload.exchanges.bybit.enabled
     );
 
-    match engine.config_mgr.update_with(true, |cfg| {
-        cfg.execution_mode = payload.execution_mode;
-        cfg.feed_mode = payload.feed_mode;
-        cfg.symbols = cleaned_symbols;
-        cfg.exchanges = payload.exchanges;
-        Ok(())
-    }) {
+    match engine
+        .config_mgr
+        .update_with_note(true, &sess.username, &summary, |cfg| {
+            cfg.execution_mode = payload.execution_mode;
+            cfg.feed_mode = payload.feed_mode;
+            cfg.symbols = cleaned_symbols;
+            cfg.exchanges = payload.exchanges;
+            Ok(())
+        }) {
         Ok((ver, updated)) => {
+            let _ = engine.reconcile_subscriptions();
             engine
                 .audit_store
-                .record(actor, "exchanges", "update_exchanges", summary, ver);
+                .record(sess.username, "exchanges", "update_exchanges", summary, ver);
             (
                 StatusCode::OK,
                 Json(json!({
@@ -252,10 +352,21 @@ pub async fn update_risk_config(
     State(engine): State<ArbitrageEngine>,
     Json(payload): Json<RiskConfig>,
 ) -> impl IntoResponse {
-    let actor = match verify_admin(&headers) {
-        Ok(a) => a,
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
         Err(err) => return err.into_response(),
     };
+
+    // Enforce RiskOfficer hard ceiling if caller is QuantOperator
+    if !sess.role.can_edit_risk_ceilings() {
+        if let Err(err) = engine.risk_engine.enforce_ceiling_on_risk_config(&payload) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    }
 
     let summary = format!(
         "Updated risk guardrails: max_order=${}, max_exp=${}, max_daily_dd=${}, max_skew={}%, max_fails={}",
@@ -266,14 +377,16 @@ pub async fn update_risk_config(
         payload.max_consecutive_failures,
     );
 
-    match engine.config_mgr.update_with(true, |cfg| {
-        cfg.risk = payload;
-        Ok(())
-    }) {
+    match engine
+        .config_mgr
+        .update_with_note(true, &sess.username, &summary, |cfg| {
+            cfg.risk = payload;
+            Ok(())
+        }) {
         Ok((ver, updated)) => {
             engine
                 .audit_store
-                .record(actor, "risk", "update_risk", summary, ver);
+                .record(sess.username, "risk", "update_risk", summary, ver);
             (
                 StatusCode::OK,
                 Json(json!({

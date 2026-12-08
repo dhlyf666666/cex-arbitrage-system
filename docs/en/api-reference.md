@@ -1,67 +1,54 @@
-# REST, Admin & WebSocket API Reference
+# ArbitrageOS v1.0 — REST, RBAC Admin, WebSocket & Prometheus API Reference
 
 **English** | **[简体中文](../zh-CN/api-reference.md)**
 
----
+## 1. Portals, Real-Time Streams & Observability
 
-## 1. Authentication
+| Method & Path | Description |
+|---------------|-------------|
+| `GET /` or `GET /desk` | Portal A: Real-Time Quantitative Trading Desk UI (6 views). |
+| `GET /admin` | Portal B: Dedicated System Configuration & Risk Admin Console UI (9 views). |
+| `GET /ws` | Real-time WebSocket push stream delivering full `DashboardStatePayload`. |
+| `GET /metrics` | Prometheus OpenMetrics exporter (`arbitrage_net_pnl_usd`, `arbitrage_protected_nav_usd`, `arbitrage_active_ws_topics`, etc.). |
+| `GET /api/health` | Liveness, config version, execution/feed mode, and circuit breaker status. |
+| `GET /api/state` | Full snapshot including stats, risk shields, accounts, rules, instances, WS shards, waterfall, dust, treasury, and alpha decay. |
 
-When the environment variable `ARB_ADMIN_TOKEN` is set to a non-empty string, all `/api/admin/*` and `/api/control/*` endpoints require authentication via either header:
+## 2. RBAC Authentication & User Roles
 
-- `X-Admin-Token: <your-token>`
-- `Authorization: Bearer <your-token>`
+Headers supported on all `/api/admin/*` and `/api/control/*` endpoints:
+- `Authorization: Bearer <session_token>` (obtained from `POST /api/auth/login`)
+- `X-Simulated-Role: super_admin | risk_officer | quant_operator | viewer` (in local workstation mode when `ARB_REQUIRE_LOGIN=false`)
 
-Optional audit attribution header:
-- `X-Admin-Actor: <operator-name>` (defaults to `"admin-console"` in audit logs).
+| Endpoint | Minimum Role | Description |
+|----------|--------------|-------------|
+| `POST /api/auth/login` | Public | Authenticate `{ "username", "password" }` -> returns `UserSession` token. |
+| `GET /api/auth/status` | Public | Current authentication requirement and active `UserRole`. |
+| `GET /api/admin/users` | `Viewer` | List RBAC operator accounts. |
+| `POST /api/admin/users` | `SuperAdmin` | Create or update RBAC user and role. |
 
-Check auth status:
-- `GET /api/auth/status` -> `{"auth_required": true, "authenticated": false}`
+## 3. Enterprise v1.0 Domain Management Endpoints
 
----
-
-## 2. Public Monitoring & Streaming Endpoints
-
-| Method | Path | Description |
-|--------|------|-------------|
-| `GET` | `/` | Serves the bilingual Web Trading Terminal & Admin Console |
-| `GET` | `/ws` | Real-time WebSocket stream pushing `DashboardStatePayload` JSON frames |
-| `GET` | `/api/health` | Health probe returning `status`, `config_version`, `execution_mode`, `feed_mode`, `circuit_breaker_active` |
-| `GET` | `/api/state` | Full current `DashboardStatePayload` snapshot (`stats`, `risk`, `books`, `funding`, `wallets`, `recent_opportunities`, `recent_executions`, `pnl_curve`) |
-
----
-
-## 3. Quick Runtime Control Endpoints
-
-| Method | Path | Request JSON Body | Description |
-|--------|------|-------------------|-------------|
-| `POST` | `/api/control/pause` | `{"paused": true}` | Pause or resume automated order dispatch |
-| `POST` | `/api/control/strategy` | `{"strategy": "spatial" \| "funding_rate" \| "triangular", "enabled": true}` | Hot-toggle an individual strategy |
-| `POST` | `/api/control/circuit-breaker` | `{"action": "trip" \| "reset", "reason": "..."}` | Engage manual kill-switch or reset circuit breaker |
-| `POST` | `/api/sim/inject` | `{"scenario": "spatial" \| "funding" \| "triangular" \| "rollback"}` | Inject simulation dislocation or trigger single-leg rollback drill |
-
----
-
-## 4. Admin Configuration & Management Endpoints (`/api/admin/*`)
-
-| Method | Path | Description |
-|--------|------|-------------|
-| `GET` | `/api/admin/config` | Returns `{ version, runtime_file, config, toml_raw }` |
-| `PUT` | `/api/admin/config/strategies` | Validates, hot-reloads, and persists `StrategiesConfig` (`spatial`, `funding`, `triangular` + `cycles`) |
-| `PUT` | `/api/admin/config/exchanges` | Validates, hot-reloads, and persists `execution_mode`, `feed_mode`, `symbols`, and per-exchange fee/endpoint configs (enforces credential safety check for `live` mode) |
-| `PUT` | `/api/admin/config/risk` | Validates, hot-reloads, and persists `RiskConfig` guardrails |
-| `POST` | `/api/admin/config/import-toml` | Validates and hot-imports a complete TOML configuration string (`{"toml": "..."}`) |
-| `POST` | `/api/admin/config/reset` | Restores factory `config/default.toml` settings and resets circuit breaker |
-| `GET` | `/api/admin/credentials` | Returns masked API credential readiness (`binance_key_masked: "ak_****789"`, never raw secrets) |
-| `PUT` | `/api/admin/credentials` | Updates or clears exchange API keys/secrets/passphrase in `CredentialVault` |
-| `POST` | `/api/admin/portfolio/balance` | Adjusts virtual spot balance (`{"exchange": "binance", "asset": "USDT", "amount": "80000"}`) |
-| `POST` | `/api/admin/portfolio/reset` | Resets all paper wallets and clears open perp hedges |
-| `DELETE` | `/api/admin/telemetry` | Resets execution counters and PnL curve history |
-| `GET` | `/api/admin/export/executions.csv` | Downloads CSV execution and PnL ledger |
-| `GET` | `/api/admin/executions` | SQLite filtered execution blotter (`?strategy=...&status=...&limit=100`) |
-| `POST` | `/api/admin/positions/:id/close` | Atomically unwinds an open Spot-Perp hedged position (`Sell Spot + Buy Perp`) |
-| `POST` | `/api/admin/positions/settle-funding` | Settles an 8h funding interval across open Spot-Perp hedges |
-| `POST` | `/api/admin/portfolio/rebalance` | Executes cross-venue inventory rebalance transfer (`from_exchange`, `to_exchange`, `asset`, `amount`) |
-| `PUT` | `/api/admin/config/alerts` | Updates Feishu/Slack/Telegram webhook channels and alert triggers |
-| `POST` | `/api/admin/alerts/ack` | Marks all system alerts as acknowledged in SQLite |
-| `POST` | `/api/admin/alerts/test` | Dispatches a connectivity test alert to configured webhooks |
-| `GET` | `/api/admin/audit-logs` | Returns chronological list of SQLite-persisted `AuditEntry` records |
+| Method & Path | Minimum Role | Description |
+|---------------|--------------|-------------|
+| `GET / PUT /api/admin/accounts` | `Viewer` / `SuperAdmin` | List or upsert exchange accounts (`AES-256-GCM` secret encryption, UTA mode, VIP fees). |
+| `DELETE /api/admin/accounts/:id` | `SuperAdmin` | Delete exchange account and reconcile WS subscriptions. |
+| `POST /api/admin/accounts/:id/diagnostics` | `QuantOperator` | Probe exchange `/time` REST endpoint for RTT & NTP server clock offset. |
+| `GET /api/admin/catalog` | `Viewer` | List all Spot/Perp `InstrumentSpec`s and multi-chain network routes. |
+| `PUT /api/admin/catalog/spec` | `QuantOperator` | Upsert custom tick/lot/multiplier specification. |
+| `POST /api/admin/catalog/sync` | `QuantOperator` | Sync live `tickSize` & `lotSize` from OKX V5 and Binance Vision REST. |
+| `POST /api/admin/catalog/wallet-status` | `QuantOperator` | Update deposit/withdraw wallet health (triggers Frozen-Wallet Shield when suspended). |
+| `GET / PUT / DELETE /api/admin/rules` | `Viewer` / `QuantOperator` | Manage per-symbol × account × direction × depth routing rules (hot-reconciles WS topics). |
+| `GET / PUT /api/admin/instances` | `Viewer` / `QuantOperator` | Manage strategy instances & Canary lifecycle stages (bounded by `MasterRiskCeiling`). |
+| `POST /api/admin/presets/:id/instantiate` | `QuantOperator` | 1-click instantiate an onboarding strategy preset template. |
+| `GET /api/admin/subscriptions` | `Viewer` | Inspect active WS shards, native channels, pruned topics, and bandwidth saved %. |
+| `PUT /api/admin/subscriptions/config` | `QuantOperator` | Hot-update global `DepthTier`, `PushSpeed`, shard capacity, and batch framing. |
+| `GET /api/admin/treasury` | `Viewer` | Protected NAV, Macro Beta Perp Hedge coverage, in-flight transfers, and reconciliation. |
+| `POST /api/admin/treasury/transfer` | `QuantOperator` | Initiate optimal-chain transfer with Protected In-Flight NAV. |
+| `POST /api/admin/treasury/transfer/:id/settle` | `QuantOperator` | Credit arrived cross-chain transfer to destination exchange wallet. |
+| `POST / DELETE /api/admin/treasury/macro-hedge/sync` | `QuantOperator` | Sync or clear 100% Macro Base-Inventory Perp Short hedge. |
+| `POST /api/admin/oms/dust/sweep` | `QuantOperator` | Sweep accumulated fractional base-asset dust (`>= $5`) into USDT. |
+| `POST /api/admin/backtest/run` | `QuantOperator` | Run deterministic event-driven network RTT latency replay backtest. |
+| `GET / PUT /api/admin/risk/ceiling` | `Viewer` / `RiskOfficer` | View or update `MasterRiskCeiling` & 5 Black-Swan Shield thresholds. |
+| `POST /api/admin/risk/isolate-venue` | `QuantOperator` | Isolate or restore a single exchange without halting healthy venues. |
+| `GET /api/admin/config/versions` | `Viewer` | List historical TOML configuration snapshots from SQLite `config_versions`. |
+| `POST /api/admin/config/rollback/:version` | `QuantOperator` | 1-click hot-rollback system configuration to historical `version`. |

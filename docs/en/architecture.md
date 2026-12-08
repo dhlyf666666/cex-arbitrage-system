@@ -1,73 +1,38 @@
-# System Architecture & Quantitative Design
+# ArbitrageOS v1.0 — System & 12-Domain Quantitative Architecture
 
 **English** | **[简体中文](../zh-CN/architecture.md)**
 
----
+## 1. Architectural Philosophy: Commercial Product vs. Toy Demo
 
-## 1. Layered Frontend & Backend Separation
+Most open-source CEX arbitrage repositories stop at a toy script that polls BBO prices and fires two market orders without accounting for **contract multipliers**, **Spot Fee-in-Base delta leakage**, **WebSocket stream quotas**, **frozen-wallet fake spreads**, or **in-flight withdrawal drawdown traps**.
 
-The platform separates real-time high-frequency trading execution from operator governance through four distinct planes:
+**ArbitrageOS v1.0** is engineered around 12 decoupled Rust domain engines (`Tokio` + `rust_decimal` + `DashMap` + `rusqlite` SQLite WAL + `aes-gcm`) and a **Dual-Portal Web Architecture (`/desk` + `/admin`)**:
 
-1. **Market Data Plane (`src/market/`)**
-   - Native async WebSocket tasks (`tokio-tungstenite` over `rustls`) connecting directly to **Binance** (`@depth5@100ms`, `@markPrice@1s`), **OKX V5** (`books5`, `funding-rate` with `ctVal` contract face-value conversion), and **Bybit V5** (`orderbook.50` delta `BTreeMap` + `tickers`).
-   - Lock-free concurrent `DashMap` snapshots + `tokio::sync::broadcast` microsecond event bus (`MarketStore`).
-2. **Quantitative Strategy & Risk Plane (`src/strategy/`, `src/risk/`)**
-   - Zero-float `rust_decimal::Decimal` arithmetic across all L2 VWAP orderbook sweeps, taker fee deductions, funding APR calculations, and balance validations.
-   - Multi-strategy scanner evaluating **Spatial**, **Spot-Perp Funding**, and **Triangular** opportunities on coalesced market ticks.
-   - Pre-trade `RiskEngine` enforcing circuit breakers, L2 snapshot freshness (`max_book_staleness_ms`), per-route cooldowns, max notional/exposure caps, and multi-venue wallet sufficiency.
-3. **Atomic Execution & Rollback Plane (`src/execution/`)**
-   - `DynamicModeExecutor` seamlessly delegates to `PaperExecutor` (realistic L2 VWAP depth fills against live market books) or `LiveRestExecutor` (HMAC-SHA256 authenticated REST orders on Binance, OKX, Bybit).
-   - `ExecutionCoordinator` dispatches 2-leg trades concurrently via `tokio::join!` and 3-leg triangular cycles sequentially with post-fee quantity propagation.
-   - **Automatic Single-Leg Failure Rollback**: If an asymmetric fill occurs (Leg A fills while Leg B rejects or times out), an emergency opposite unwind order is immediately dispatched on Venue A to neutralize directional delta.
-4. **Admin Control, Hot-Reload & Persistence Plane (`src/persistence/`, `src/web/`)**
-   - `ConfigManager` holds an atomic versioned `RwLock<SystemConfig>` persisted automatically to `data/runtime_config.toml`.
-   - `CredentialVault` stores API secrets in memory and only exposes masked identifiers (`ak_****789`) to the frontend.
-   - `AuditStore` writes append-only records to `data/audit_log.jsonl` and `data/executions.jsonl`.
+| Module | Source Path | Core Quantitative & Engineering Responsibility |
+|--------|-------------|------------------------------------------------|
+| **Security & RBAC** | `src/security/mod.rs` | `AES-256-GCM` authenticated secret encryption (`ARB_MASTER_KEY`), masked API key views, 4-role RBAC (`Viewer`, `QuantOperator`, `RiskOfficer`, `SuperAdmin`). |
+| **Multi-Account Registry** | `src/accounts/mod.rs` | Named exchange sub-accounts, `Mainnet` / `ExchangeTestnet` / `LocalPaper`, `ClassicSplit` vs `UnifiedTradingAccount (UTA)`, negative Maker rebates, per-account token-bucket rate limiter (`15%` unwind reserve), and NTP server clock offset calibration. |
+| **Instrument Catalog & Quantizer** | `src/catalog/mod.rs` | Live REST precision sync (OKX V5 & Binance Vision), `contract_multiplier` (`0.01 BTC/ct`), dynamic `1h/4h/8h` funding cycles, multi-chain fee/status router, Cross-Venue LCM Lot Quantizer, and **Spot Fee-in-Base Gross-Up**. |
+| **Subscription Governor** | `src/subscription/mod.rs` | 4 configurable depth tiers (`Bbo`, `L2Top5`, `L2Top20`, `L2Incremental50`), push speed tiers, dynamic `SUBSCRIBE/UNSUBSCRIBE` topic diff pruning, Bybit `<=10` batch framing, and multi-connection WS sharding. |
+| **Rules & Strategy Factory** | `src/rules/mod.rs` | Per-symbol × per-account × directional block rule matrix, 5 strategy archetypes (`SpatialTakerTaker`, `SpatialMakerTaker`, `DerivativesFundingLifecycle`, `AutoGraphTriangular`, `VipVolumeRebalanceAssist`), and 4-stage Canary lifecycle (`Backtest -> ShadowPaper -> CanaryLive -> ProductionLive`). |
+| **OMS, Dust & Waterfall** | `src/oms/mod.rs` | Residual fractional dust ledger & `sweep_ready_dust`, plus institutional PnL Waterfall attribution (`+Gross Spread +Funding +Maker Rebates +Basis -Taker Fees -Slippage -Rollback Friction`). |
+| **Treasury & Macro Hedger** | `src/treasury/mod.rs` | **Protected In-Flight NAV** (`wallet_equity + in_flight_usd` preventing false drawdown stops during withdrawals), **Macro Base-Inventory Beta Perp Hedger**, and Local vs. Exchange Ledger Reconciler. |
+| **Backtest & Alpha Decay Lab** | `src/backtest/mod.rs` | Real-time 50ms & 150ms post-signal orderbook survival measurement + deterministic event-driven network RTT latency replay backtester. |
+| **Risk & 5 Black-Swan Shields** | `src/risk/mod.rs` | `RiskOfficer` `MasterRiskCeiling` enforcement + 5 Active Shields (Frozen-Wallet/150bps Spread Cap, USDC/FDUSD Depeg Guard, Volatility Toxicity, Per-Venue Isolation, Perp `<15%` Liq Distance Auto-Deleverage). |
+| **Persistence & Rollback** | `src/persistence/mod.rs` | Embedded SQLite WAL (`executions`, `hedged_positions`, `system_alerts`, `audit_logs`, `config_versions`) with **1-Click Historical Config Rollback**. |
 
 ---
 
-## 2. Quantitative Mathematical Models
+## 2. Key Quantitative Formulas & Safeguards
 
-### 2.1 Cross-Exchange Spatial Arbitrage
-For target quote notional $Q_0$, walking L2 ask levels on $E_{\text{buy}}$ yields $P_{\text{buy,vwap}}$ and base quantity $q$, and walking L2 bid levels on $E_{\text{sell}}$ yields $P_{\text{sell,vwap}}$:
+### 2.1 Cross-Venue LCM Step Alignment & Spot Fee-in-Base Gross-Up
+When buying Spot on an account without platform-token fee deduction (no BNB/OKB discount), the exchange deducts the Taker fee $f_{\text{buy}}$ directly from the purchased Base Asset. If Leg A buys $Q$ and Leg B shorts/sells $Q$, the trader is left with a naked net short delta of $-Q \cdot f_{\text{buy}}$ after every trade.
 
-$$\text{Net Edge (bps)} = \frac{q \cdot P_{\text{sell,vwap}}(1 - f_{\text{sell}}) - q \cdot P_{\text{buy,vwap}}(1 + f_{\text{buy}}) - Q_0 \cdot s_{\text{buf}}}{q \cdot P_{\text{buy,vwap}}} \times 10^4$$
+`quantize_dual_leg` computes:
+1. Shared base step $S_{\text{common}} = \operatorname{LCM}(S_{\text{buy}} \cdot M_{\text{buy}},\; S_{\text{sell}} \cdot M_{\text{sell}})$
+2. Matched hedged net quantity $Q_{\text{net}} = \lfloor \frac{\text{Notional}}{P_{\text{ask}} \cdot S_{\text{common}}} \rfloor \cdot S_{\text{common}}$
+3. Grossed-up buy order quantity $Q_{\text{buy}} = \lceil \frac{Q_{\text{net}}}{(1 - f_{\text{buy}}) \cdot S_{\text{buy,eff}}} \rceil \cdot S_{\text{buy,eff}}$, recording any micro excess $(Q_{\text{buy}}(1 - f_{\text{buy}}) - Q_{\text{net}})$ into `OmsAccountingEngine` for periodic dust sweeping.
 
-### 2.2 Spot-Perp Cash-and-Carry Funding Arbitrage
-Given 8-hour funding rate $r_f$, Spot VWAP ask $P_{\text{spot}}$, and Perpetual VWAP bid $P_{\text{perp}}$:
-
-$$\text{APR (\%)} = r_f \times 3 \times 365 \times 100, \qquad \text{Entry Basis (bps)} = \frac{P_{\text{perp}} - P_{\text{spot}}}{P_{\text{spot}}} \times 10^4$$
-
-$$\text{Expected 24h Net Edge (bps)} = 3 r_f \times 10^4 + \text{Entry Basis (bps)} - (f_{\text{spot}} + f_{\text{perp}}) \times 10^4$$
-
-### 2.3 Intra-Exchange Triangular Arbitrage
-For initial quote capital $Q_0$ and venue spot taker fee $f$:
-
-$$q_1 = \frac{Q_0}{P_{\text{ask},1}}(1 - f), \quad q_2 = \frac{q_1}{P_{\text{ask},2}}(1 - f), \quad Q_{\text{final}} = q_2 \cdot P_{\text{bid},3}(1 - f)$$
-
-Both forward (`USDT -> A -> B -> USDT`) and reverse (`USDT -> B -> A -> USDT`) cycles are evaluated simultaneously.
-
----
-
-## 3. Single-Leg Failure Rollback Sequence
-
-```mermaid
-sequenceDiagram
-    participant SE as StrategyEngine
-    participant RE as RiskEngine
-    participant EC as ExecutionCoordinator
-    participant ExA as Venue A (Buy Leg)
-    participant ExB as Venue B (Sell Leg)
-
-    SE->>RE: ArbitrageOpportunity
-    RE->>EC: Pre-Trade Approved
-    par Concurrent Dispatch (tokio::join!)
-        EC->>ExA: Market Buy Qty Q
-        EC->>ExB: Market Sell Qty Q
-    end
-    ExA-->>EC: FILLED (Qty Q)
-    ExB-->>EC: REJECTED / TIMEOUT
-    EC->>ExA: EMERGENCY ROLLBACK: Market Sell Qty Q
-    ExA-->>EC: UNWIND FILLED (Delta Neutralized)
-    EC->>RE: Increment Failure Counter (Auto-Trip Circuit Breaker at Limit)
-```
+### 2.2 Protected NAV During Cross-Chain Rebalancing
+$$\text{Protected NAV}_{\text{USD}} = \sum_{v \in \text{Venues}} \text{WalletEquity}_v + \sum_{t \in \text{InFlight}} Q_{t,\text{net}} \cdot P_{\text{mid}}(t.\text{asset})$$
+Daily Drawdown validation references Protected NAV & realized trading drawdown rather than raw wallet equity drops, eliminating false emergency halts when \$25,000+ is in transit across Arbitrum or TRON.

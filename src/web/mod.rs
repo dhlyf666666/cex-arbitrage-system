@@ -1,4 +1,5 @@
 pub mod admin;
+pub mod enterprise;
 
 use std::time::Duration;
 
@@ -16,7 +17,7 @@ use tower_http::cors::CorsLayer;
 use crate::engine::ArbitrageEngine;
 use crate::market::simulator::InjectedScenario;
 use crate::types::{ExchangeId, StrategyKind};
-use crate::web::admin::verify_admin;
+use crate::web::admin::require_mutation_session;
 
 const INDEX_HTML: &str = include_str!("../../web/index.html");
 const STYLES_CSS: &str = include_str!("../../web/styles.css");
@@ -52,20 +53,129 @@ pub struct ControlAck {
 
 pub fn build_router(engine: ArbitrageEngine) -> Router {
     Router::new()
+        // Dual-Portal Frontend entrypoints (/desk Trading Desk & /admin Control Console)
         .route("/", get(serve_index))
+        .route("/desk", get(serve_index))
+        .route("/admin", get(serve_index))
         .route("/styles.css", get(serve_css))
         .route("/app.js", get(serve_js))
         .route("/ws", get(ws_handler))
-        // Public monitoring & status endpoints
+        // Observability & Prometheus OpenMetrics
+        .route("/metrics", get(enterprise::prometheus_metrics))
         .route("/api/health", get(api_health))
         .route("/api/state", get(api_state))
+        // RBAC Auth & Session
         .route("/api/auth/status", get(admin::api_auth_status))
+        .route("/api/auth/login", post(enterprise::api_login))
+        .route(
+            "/api/admin/users",
+            get(enterprise::get_rbac_users).post(enterprise::upsert_rbac_user),
+        )
         // Quick operator runtime controls
         .route("/api/control/pause", post(api_pause))
         .route("/api/control/strategy", post(api_toggle_strategy))
         .route("/api/control/circuit-breaker", post(api_circuit_breaker))
         .route("/api/sim/inject", post(api_sim_inject))
-        // Admin Configuration & Management Backend API
+        // v1.0 Enterprise Domain APIs
+        .route(
+            "/api/admin/accounts",
+            get(enterprise::list_accounts).put(enterprise::upsert_account),
+        )
+        .route(
+            "/api/admin/accounts/:id",
+            delete(enterprise::delete_account),
+        )
+        .route(
+            "/api/admin/accounts/:id/diagnostics",
+            post(enterprise::diagnose_account),
+        )
+        .route("/api/admin/catalog", get(enterprise::get_catalog))
+        .route(
+            "/api/admin/catalog/spec",
+            put(enterprise::upsert_catalog_spec),
+        )
+        .route(
+            "/api/admin/catalog/sync",
+            post(enterprise::sync_catalog_live),
+        )
+        .route(
+            "/api/admin/catalog/wallet-status",
+            post(enterprise::set_wallet_transfer_status),
+        )
+        .route(
+            "/api/admin/rules",
+            get(enterprise::list_rules)
+                .put(enterprise::upsert_rule)
+                .delete(enterprise::delete_rule),
+        )
+        .route(
+            "/api/admin/instances",
+            get(enterprise::list_instances).put(enterprise::upsert_instance),
+        )
+        .route(
+            "/api/admin/instances/:id",
+            delete(enterprise::delete_instance),
+        )
+        .route(
+            "/api/admin/presets/:template_id/instantiate",
+            post(enterprise::instantiate_preset),
+        )
+        .route(
+            "/api/admin/subscriptions",
+            get(enterprise::get_subscriptions),
+        )
+        .route(
+            "/api/admin/subscriptions/config",
+            put(enterprise::update_subscription_governor),
+        )
+        .route("/api/admin/treasury", get(enterprise::get_treasury))
+        .route(
+            "/api/admin/treasury/transfer",
+            post(enterprise::initiate_treasury_transfer),
+        )
+        .route(
+            "/api/admin/treasury/transfer/:id/settle",
+            post(enterprise::settle_treasury_transfer),
+        )
+        .route(
+            "/api/admin/treasury/macro-hedge/sync",
+            post(enterprise::sync_macro_hedge),
+        )
+        .route(
+            "/api/admin/treasury/macro-hedge",
+            delete(enterprise::clear_macro_hedge),
+        )
+        .route(
+            "/api/admin/treasury/reconcile",
+            post(enterprise::reconcile_treasury_ledger),
+        )
+        .route(
+            "/api/admin/oms/dust/sweep",
+            post(enterprise::sweep_oms_dust),
+        )
+        .route(
+            "/api/admin/oms/waterfall",
+            get(enterprise::get_pnl_waterfall),
+        )
+        .route("/api/admin/backtest/run", post(enterprise::run_backtest))
+        .route("/api/admin/decay", get(enterprise::get_alpha_decay))
+        .route(
+            "/api/admin/risk/ceiling",
+            get(enterprise::get_risk_ceiling).put(enterprise::update_risk_ceiling),
+        )
+        .route(
+            "/api/admin/risk/isolate-venue",
+            post(enterprise::isolate_venue),
+        )
+        .route(
+            "/api/admin/config/versions",
+            get(enterprise::list_config_versions),
+        )
+        .route(
+            "/api/admin/config/rollback/:version",
+            post(enterprise::rollback_config_version),
+        )
+        // Core System Config, Vault, Positions, Alerts & Audit Trail
         .route("/api/admin/config", get(admin::get_admin_config))
         .route(
             "/api/admin/config/strategies",
@@ -161,13 +271,13 @@ async fn api_pause(
     State(engine): State<ArbitrageEngine>,
     Json(req): Json<PauseRequest>,
 ) -> impl IntoResponse {
-    let actor = match verify_admin(&headers) {
-        Ok(a) => a,
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
         Err(err) => return err.into_response(),
     };
     engine.set_paused(req.paused);
     engine.audit_store.record(
-        actor,
+        sess.username,
         "operations",
         if req.paused { "pause" } else { "resume" },
         if req.paused {
@@ -193,15 +303,15 @@ async fn api_toggle_strategy(
     State(engine): State<ArbitrageEngine>,
     Json(req): Json<StrategyToggleRequest>,
 ) -> impl IntoResponse {
-    let actor = match verify_admin(&headers) {
-        Ok(a) => a,
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
         Err(err) => return err.into_response(),
     };
     engine
         .strategy_engine
         .set_enabled(req.strategy, req.enabled);
     engine.audit_store.record(
-        actor,
+        sess.username,
         "strategies",
         "toggle_strategy",
         format!("Set strategy {:?} enabled={}", req.strategy, req.enabled),
@@ -219,8 +329,8 @@ async fn api_circuit_breaker(
     State(engine): State<ArbitrageEngine>,
     Json(req): Json<CircuitBreakerRequest>,
 ) -> impl IntoResponse {
-    let actor = match verify_admin(&headers) {
-        Ok(a) => a,
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
         Err(err) => return err.into_response(),
     };
     match req.action.as_str() {
@@ -230,7 +340,7 @@ async fn api_circuit_breaker(
                 .unwrap_or_else(|| "Manual operator kill-switch".to_string());
             engine.risk_engine.trip_circuit_breaker(reason.clone());
             engine.audit_store.record(
-                actor,
+                sess.username,
                 "risk",
                 "trip_circuit_breaker",
                 format!("Tripped circuit breaker: {}", reason),
@@ -248,7 +358,7 @@ async fn api_circuit_breaker(
         "reset" => {
             engine.risk_engine.reset_circuit_breaker();
             engine.audit_store.record(
-                actor,
+                sess.username,
                 "risk",
                 "reset_circuit_breaker",
                 "Reset risk circuit breaker",
@@ -279,7 +389,7 @@ async fn api_sim_inject(
     State(engine): State<ArbitrageEngine>,
     Json(req): Json<InjectScenarioRequest>,
 ) -> impl IntoResponse {
-    if let Err(err) = verify_admin(&headers) {
+    if let Err(err) = require_mutation_session(&headers, &engine) {
         return err.into_response();
     }
     engine.risk_engine.clear_cooldown();
@@ -350,6 +460,25 @@ async fn api_sim_inject(
                     message:
                         "Armed one-shot Leg-2 fault + spatial spread to trigger emergency rollback"
                             .to_string(),
+                }),
+            )
+                .into_response()
+        }
+        "frozen_wallet_trap" => {
+            engine.sim_controller.inject(
+                InjectedScenario::SpatialDislocation {
+                    symbol: "ETH/USDT".to_string(),
+                    cheap_exchange: ExchangeId::Binance,
+                    rich_exchange: ExchangeId::Okx,
+                    spread_bps: dec!(220),
+                },
+                2_000,
+            );
+            (
+                StatusCode::OK,
+                Json(ControlAck {
+                    ok: true,
+                    message: "Injected 220 bps suspicious spread trap -> intercepted by Black-Swan Shield!".to_string(),
                 }),
             )
                 .into_response()

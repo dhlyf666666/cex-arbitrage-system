@@ -1,43 +1,34 @@
-# Admin Console & Operations Guide
+# ArbitrageOS v1.0 — Dual-Portal Admin & Trading Desk Operations Guide
 
 **English** | **[简体中文](../zh-CN/admin-guide.md)**
 
----
+## 1. Dual-Portal Navigation (`/desk` vs `/admin`)
 
-## 1. Accessing the Web Platform
+ArbitrageOS v1.0 cleanly separates high-frequency monitoring from configuration governance:
+- **Portal A — Trading Desk (`/desk`)**: Designed for live desk monitoring. Contains 6 views:
+  1. **Live Desk Overview**: Protected NAV, Net Realized PnL, 50ms Signal Survival %, PnL SVG curve, and Fault/Black-Swan Drills.
+  2. **L2/BBO Matrix & WS Shards**: Live orderbook spreads alongside active WebSocket shards and bandwidth savings.
+  3. **Derivatives & Liquidation Monitor**: Tracks leverage, margin ratio %, distance to liquidation (`<15%` auto-deleverage), 1–5 ADL indicator lights, break-even days, and `4h/8h` funding settlement.
+  4. **OMS Blotter & Dust Sweeper**: SQLite execution audit table, CSV export, Auto-Graph discovered triangles, and 1-Click Dust Sweeper.
+  5. **PnL Waterfall & Alpha Decay**: Full gross-to-net PnL decomposition and 50ms/150ms post-signal orderbook decay measurements.
+  6. **5 Black-Swan Shields & Alerts**: Real-time shield health and 1-click single-venue fault isolation (`Isolate Venue`).
 
-Once the Rust backend is running, open the Web Platform in your browser. The top bar provides:
-- **Language Switcher (`EN / 中文`)**: Toggles the entire interface between English and Simplified Chinese instantly.
-- **Pause / Resume Engine**: Temporarily suspends order dispatch while keeping market feeds and signal scanning active.
-- **Engage Kill-Switch / Reset Circuit Breaker**: Immediately halts all trading at the Risk Engine layer or clears an auto-tripped circuit breaker.
-- **Config Version Badge (`CFG v1`, `CFG v2`, ...)**: Increments atomically whenever any backend parameter is modified.
+- **Portal B — Admin Control Console (`/admin`)**: Dedicated back-office configuration center with 9 modules:
+  1. **3-Step Guided Onboarding & Preset Marketplace**: 1-click instantiation of 4 institutional templates into `ShadowPaper`.
+  2. **Multi-Account Encrypted Vault**: Configure sub-accounts, `UnifiedTradingAccount (UTA)`, negative Maker rebates, BNB/OKB fee discount toggle, and run **NTP Clock Offset Diagnostics**.
+  3. **Instrument Catalog & Live Sync**: Sync live `price_tick` and `qty_step` from OKX V5 & Binance REST; toggle wallet maintenance status.
+  4. **Symbol × Account × Depth Rule Matrix**: Enable/disable individual pairs, select allowed sub-accounts, block specific directions, and override subscription depth (`BBO`, `L2Top5`, `L2Top20`, `L2Incremental50`).
+  5. **Market Data Subscription Governor**: Tune global depth tier, push speed (`Realtime`, `100ms`, `1000ms`), max streams per WS shard, and Bybit 10-topic batch size.
+  6. **Strategy Factory & Canary Promotion**: Promote instances safely through `ShadowPaper -> CanaryLive ($250 cap) -> ProductionLive`.
+  7. **Treasury & Macro Beta Hedger**: Sync 100% Perp Short coverage over Spot BTC/ETH/SOL inventory and execute Protected-NAV cross-chain transfers.
+  8. **Backtest Lab & RiskOfficer Master Ceilings**: Run latency-decay replay backtests and manage hard risk ceilings.
+  9. **RBAC Users & Config Version Rollback**: Inspect operator roles, audit logs, and 1-click rollback to any prior configuration version.
 
----
+## 2. Production Security Environment Variables
 
-## 2. Using the 5 Functional Modules
-
-### Tab 1: Live Trading Terminal
-- Monitor Net Realized PnL, Filled Arbitrages, Single-Leg Rollbacks, Microsecond Dispatch Latency, and L2 Market Updates.
-- Verify feed authenticity in the **Cross-Exchange Spot L2 Matrix**: `LIVE` indicates direct native exchange WebSocket data; `SIM` indicates synthetic fallback data.
-- Use the **Simulation Lab** toolbar to inject controlled dislocations or test the **Single-Leg Failure Rollback** mechanism in Paper mode.
-
-### Tab 2: Strategy Config Admin
-- Adjust `min_net_spread_bps`, `target_notional_usd`, `slippage_buffer_bps`, and monitored trading pairs for **Spatial Arbitrage**.
-- Adjust `min_funding_rate_bps`, `min_annualized_yield_pct`, and `max_adverse_basis_bps` for **Spot-Perp Funding Arbitrage**.
-- Manage **Triangular Arbitrage** parameters and dynamically add or remove custom `USDT -> Asset A -> Asset B -> USDT` cycles.
-- Click **Save & Hot-Apply Strategy Config**: changes take effect on the very next tick and persist to `data/runtime_config.toml`.
-
-### Tab 3: Venues, Feeds & API Keys
-- **Execution Mode**: Switch between `paper` (zero financial risk) and `live` (authenticated REST orders). *Safety Guard*: the backend refuses to enter `live` mode unless at least one exchange has valid API credentials configured.
-- **Feed Mode**: Hot-switch between `hybrid_auto`, `live` (100% real exchange WS, 0% mock), and `simulated`.
-- **Per-Exchange Settings**: Toggle Binance/OKX/Bybit and edit Maker/Taker fee schedules (in bps) and WS/REST URLs.
-- **API Credentials Vault**: Submit exchange API Keys, Secrets, and OKX Passphrase into the backend memory vault. Raw secrets are never returned by any GET endpoint—only masked status tags (e.g., `READY (ak_****789)`) are displayed.
-
-### Tab 4: Risk Rules & Portfolio Admin
-- Hot-update `max_order_notional_usd`, `max_total_exposure_usd`, `max_book_staleness_ms`, `max_consecutive_failures`, `cooldown_ms_per_route`, and `simulated_leg_failure_rate`.
-- Adjust individual paper wallet balances per venue/asset, reset all paper wallets & perp hedges, clear telemetry history, or download the CSV execution ledger.
-
-### Tab 5: Config Persistence & Audit Trail
-- **Admin Token Authentication**: If the backend was started with `ARB_ADMIN_TOKEN=...`, paste the token into the Admin Auth box to authorize all `/api/admin/*` mutations.
-- **TOML Snapshot Editor**: Inspect or bulk-import a full `runtime_config.toml` configuration, or restore factory defaults (`config/default.toml`) with one click.
-- **Audit Trail**: Review every configuration mutation with timestamp, config version, category, and change summary.
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `ARB_MASTER_KEY` | dev key | Passphrase used to derive the 256-bit `AES-256-GCM` encryption key for API secrets at rest. |
+| `ARB_REQUIRE_LOGIN` | `false` | Set `true` in shared deployments to enforce username/password RBAC session tokens (`POST /api/auth/login`). |
+| `ARB_ADMIN_PASSWORD` | `admin123` | Initial password for the `admin` (`SuperAdmin`) user. |
+| `ARB_DATA_DIR` | `data` | Directory storing `arbitrage.db` (SQLite WAL) and `runtime_config.toml`. |

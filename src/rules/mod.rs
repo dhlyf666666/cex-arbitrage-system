@@ -1,0 +1,683 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+
+use parking_lot::RwLock;
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+use serde::{Deserialize, Serialize};
+
+use crate::accounts::AccountRegistry;
+use crate::config::TriangularCycleConfig;
+use crate::subscription::{DepthTier, PushSpeed, SubscriptionTopic};
+use crate::types::{split_symbol, ExchangeId, InstrumentType};
+
+/// Per-symbol granular routing rule mapping exact exchanges/accounts, allowed directions,
+/// subscription depth override, and risk/spread overrides.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SymbolRoutingRule {
+    pub symbol: String,
+    pub enabled: bool,
+    pub category_tag: String,
+    pub spot_account_ids: Vec<String>,
+    pub perp_account_ids: Vec<String>,
+    /// Optional directional blocks formatted as `"bn-main->okx-uta-01"`
+    pub blocked_directions: Vec<String>,
+    pub depth_tier_override: Option<DepthTier>,
+    pub min_net_spread_bps_override: Option<Decimal>,
+    pub max_order_usd_override: Option<Decimal>,
+    pub slippage_bps_override: Option<Decimal>,
+}
+
+impl SymbolRoutingRule {
+    pub fn allows_spot_exchange(&self, ex: ExchangeId, registry: &AccountRegistry) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        self.spot_account_ids.iter().any(|acc_id| {
+            registry
+                .get(acc_id)
+                .map(|a| a.enabled && a.exchange == ex)
+                .unwrap_or(false)
+        })
+    }
+
+    pub fn allows_direction(
+        &self,
+        buy_ex: ExchangeId,
+        sell_ex: ExchangeId,
+        registry: &AccountRegistry,
+    ) -> bool {
+        if !self.allows_spot_exchange(buy_ex, registry)
+            || !self.allows_spot_exchange(sell_ex, registry)
+        {
+            return false;
+        }
+        let pattern_ex = format!("{}->{}", buy_ex.as_str(), sell_ex.as_str());
+        if self
+            .blocked_directions
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(&pattern_ex))
+        {
+            return false;
+        }
+        // Also check account-id level blocks
+        for b_id in &self.spot_account_ids {
+            for s_id in &self.spot_account_ids {
+                if let (Some(ba), Some(sa)) = (registry.get(b_id), registry.get(s_id)) {
+                    if ba.exchange == buy_ex && sa.exchange == sell_ex {
+                        let pat = format!("{}->{}", b_id, s_id);
+                        if self
+                            .blocked_directions
+                            .iter()
+                            .any(|d| d.eq_ignore_ascii_case(&pat))
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StrategyArchetype {
+    /// Concurrent dual IOC Limit orders across two exchanges
+    SpatialTakerTaker,
+    /// Passive Post-Only Limit order on follower venue + instant IOC hedge on leader venue upon fill
+    SpatialMakerTaker,
+    /// Spot-Perp or Cross-Exchange Perp-Perp funding & basis lifecycle with TWAP slicing & break-even filter
+    DerivativesFundingLifecycle,
+    /// Directed-graph auto-discovered intra-exchange 3-leg triangular cycles
+    AutoGraphTriangular,
+    /// Controlled break-even / micro-negative spread volume farming or zero-fee inventory migration
+    VipVolumeRebalanceAssist,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstanceLifecycleStage {
+    Backtest,
+    /// 100% live market feed evaluation + 50ms/150ms post-signal Alpha Decay measurement, zero orders sent
+    ShadowPaper,
+    /// Small capped notional ($50~$250) live/paper validation
+    CanaryLive,
+    /// Full allocated capital execution
+    ProductionLive,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StrategyInstance {
+    pub instance_id: String,
+    pub name: String,
+    pub archetype: StrategyArchetype,
+    pub stage: InstanceLifecycleStage,
+    pub enabled: bool,
+    pub allocated_capital_usd: Decimal,
+    pub symbols: Vec<String>,
+    pub account_ids: Vec<String>,
+    pub depth_tier: DepthTier,
+    pub min_net_spread_bps: Decimal,
+    pub order_notional_usd: Decimal,
+    /// For Maker-Taker: max ms to rest passive Post-Only order before cancel/refresh
+    pub maker_timeout_ms: u64,
+    /// For Derivatives Funding: TWAP per-slice order size USD & max break-even days
+    pub twap_slice_usd: Decimal,
+    pub max_breakeven_days: Decimal,
+    /// For VIP Volume / Rebalance mode: daily max fee burn USD
+    pub daily_fee_budget_usd: Decimal,
+    pub realized_pnl_usd: Decimal,
+    pub trades_count: u64,
+    pub shadow_signals_count: u64,
+    pub alpha_decay_50ms_survival_pct: Decimal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StrategyPresetTemplate {
+    pub template_id: String,
+    pub title_zh: String,
+    pub title_en: String,
+    pub description_zh: String,
+    pub description_en: String,
+    pub archetype: StrategyArchetype,
+    pub recommended_depth: DepthTier,
+    pub min_net_spread_bps: Decimal,
+    pub default_notional_usd: Decimal,
+    pub risk_profile: String,
+}
+
+/// Automatically discovers all valid 3-asset closed triangular loops (`Quote -> A -> B -> Quote`)
+/// from a set of available `BASE/QUOTE` spot pairs using directed graph traversal!
+pub fn discover_triangular_cycles(
+    available_symbols: &[String],
+    anchor_quotes: &[&str],
+) -> Vec<TriangularCycleConfig> {
+    let pair_set: HashSet<String> = available_symbols
+        .iter()
+        .map(|s| s.trim().to_uppercase())
+        .collect();
+
+    let mut adjacency: HashMap<String, Vec<String>> = HashMap::new();
+    for sym in &pair_set {
+        if let Some((base, quote)) = split_symbol(sym) {
+            adjacency
+                .entry(base.to_string())
+                .or_default()
+                .push(quote.to_string());
+            adjacency
+                .entry(quote.to_string())
+                .or_default()
+                .push(base.to_string());
+        }
+    }
+
+    let find_pair = |x: &str, y: &str| -> Option<String> {
+        let p1 = format!("{}/{}", x, y);
+        if pair_set.contains(&p1) {
+            return Some(p1);
+        }
+        let p2 = format!("{}/{}", y, x);
+        if pair_set.contains(&p2) {
+            return Some(p2);
+        }
+        None
+    };
+
+    let mut seen_canonical = HashSet::new();
+    let mut cycles = Vec::new();
+
+    for &q in anchor_quotes {
+        let quote = q.to_uppercase();
+        let Some(neighbors_a) = adjacency.get(&quote) else {
+            continue;
+        };
+        for a in neighbors_a {
+            if a == &quote {
+                continue;
+            }
+            let Some(neighbors_b) = adjacency.get(a) else {
+                continue;
+            };
+            for b in neighbors_b {
+                if b == &quote || b == a {
+                    continue;
+                }
+                // Check edge back to quote, specifically matching standard `A/QUOTE`, `B/A`, `B/QUOTE` structure
+                let leg1 = format!("{}/{}", a, quote);
+                let leg2 = format!("{}/{}", b, a);
+                let leg3 = format!("{}/{}", b, quote);
+                if pair_set.contains(&leg1) && pair_set.contains(&leg2) && pair_set.contains(&leg3)
+                {
+                    let key = format!("{}-{}-{}", quote, a, b);
+                    if seen_canonical.insert(key.clone()) {
+                        cycles.push(TriangularCycleConfig {
+                            name: key,
+                            quote_asset: quote.clone(),
+                            intermediate_a: a.clone(),
+                            intermediate_b: b.clone(),
+                            leg1_symbol: leg1,
+                            leg2_symbol: leg2,
+                            leg3_symbol: leg3,
+                        });
+                    }
+                } else if let (Some(_), Some(_), Some(_)) =
+                    (find_pair(a, &quote), find_pair(b, a), find_pair(b, &quote))
+                {
+                    // Handled when (a, b) is visited in canonical quote/base order
+                }
+            }
+        }
+    }
+
+    cycles.sort_by(|x, y| x.name.cmp(&y.name));
+    cycles
+}
+
+#[derive(Clone)]
+pub struct RuleAndInstanceEngine {
+    rules: Arc<RwLock<HashMap<String, SymbolRoutingRule>>>,
+    instances: Arc<RwLock<HashMap<String, StrategyInstance>>>,
+}
+
+impl Default for RuleAndInstanceEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RuleAndInstanceEngine {
+    pub fn new() -> Self {
+        let eng = Self {
+            rules: Arc::new(RwLock::new(HashMap::new())),
+            instances: Arc::new(RwLock::new(HashMap::new())),
+        };
+        eng.seed_defaults();
+        eng
+    }
+
+    fn seed_defaults(&self) {
+        let default_rules = vec![
+            SymbolRoutingRule {
+                symbol: "BTC/USDT".to_string(),
+                enabled: true,
+                category_tag: "MAJOR".to_string(),
+                spot_account_ids: vec![
+                    "bn-main".to_string(),
+                    "okx-uta-01".to_string(),
+                    "bybit-uta-01".to_string(),
+                ],
+                perp_account_ids: vec![
+                    "bn-main".to_string(),
+                    "okx-uta-01".to_string(),
+                    "bybit-uta-01".to_string(),
+                ],
+                blocked_directions: vec![],
+                depth_tier_override: Some(DepthTier::Bbo),
+                min_net_spread_bps_override: Some(dec!(3.8)),
+                max_order_usd_override: Some(dec!(5000)),
+                slippage_bps_override: Some(dec!(1.0)),
+            },
+            SymbolRoutingRule {
+                symbol: "ETH/USDT".to_string(),
+                enabled: true,
+                category_tag: "MAJOR".to_string(),
+                spot_account_ids: vec![
+                    "bn-main".to_string(),
+                    "okx-uta-01".to_string(),
+                    "bybit-uta-01".to_string(),
+                ],
+                perp_account_ids: vec![
+                    "bn-main".to_string(),
+                    "okx-uta-01".to_string(),
+                    "bybit-uta-01".to_string(),
+                ],
+                blocked_directions: vec![],
+                depth_tier_override: Some(DepthTier::L2Top5),
+                min_net_spread_bps_override: Some(dec!(4.2)),
+                max_order_usd_override: Some(dec!(4000)),
+                slippage_bps_override: Some(dec!(1.2)),
+            },
+            SymbolRoutingRule {
+                symbol: "SOL/USDT".to_string(),
+                enabled: true,
+                category_tag: "MAJOR".to_string(),
+                spot_account_ids: vec![
+                    "bn-main".to_string(),
+                    "okx-uta-01".to_string(),
+                    "bybit-uta-01".to_string(),
+                ],
+                perp_account_ids: vec!["okx-uta-01".to_string(), "bybit-uta-01".to_string()],
+                blocked_directions: vec![],
+                depth_tier_override: Some(DepthTier::L2Top5),
+                min_net_spread_bps_override: Some(dec!(5.0)),
+                max_order_usd_override: Some(dec!(2500)),
+                slippage_bps_override: Some(dec!(1.5)),
+            },
+            SymbolRoutingRule {
+                symbol: "ARB/USDT".to_string(),
+                enabled: true,
+                category_tag: "ALTCOIN".to_string(),
+                // Example: ARB/USDT routed exclusively between Binance and Bybit with L2Top20 depth!
+                spot_account_ids: vec!["bn-main".to_string(), "bybit-uta-01".to_string()],
+                perp_account_ids: vec!["bybit-uta-01".to_string()],
+                blocked_directions: vec![],
+                depth_tier_override: Some(DepthTier::L2Top20),
+                min_net_spread_bps_override: Some(dec!(7.5)),
+                max_order_usd_override: Some(dec!(1200)),
+                slippage_bps_override: Some(dec!(2.5)),
+            },
+            SymbolRoutingRule {
+                symbol: "XRP/USDT".to_string(),
+                enabled: false, // Disabled by default -> pruned by SubscriptionGovernor!
+                category_tag: "ALTCOIN".to_string(),
+                spot_account_ids: vec!["bn-main".to_string(), "okx-uta-01".to_string()],
+                perp_account_ids: vec!["okx-uta-01".to_string()],
+                blocked_directions: vec![],
+                depth_tier_override: Some(DepthTier::L2Top20),
+                min_net_spread_bps_override: Some(dec!(6.5)),
+                max_order_usd_override: Some(dec!(1500)),
+                slippage_bps_override: Some(dec!(2.0)),
+            },
+            SymbolRoutingRule {
+                symbol: "DOGE/USDT".to_string(),
+                enabled: false,
+                category_tag: "ALTCOIN".to_string(),
+                spot_account_ids: vec!["bn-main".to_string(), "bybit-uta-01".to_string()],
+                perp_account_ids: vec!["bybit-uta-01".to_string()],
+                blocked_directions: vec![],
+                depth_tier_override: Some(DepthTier::L2Top20),
+                min_net_spread_bps_override: Some(dec!(7.0)),
+                max_order_usd_override: Some(dec!(1000)),
+                slippage_bps_override: Some(dec!(2.0)),
+            },
+            SymbolRoutingRule {
+                symbol: "ETH/BTC".to_string(),
+                enabled: true,
+                category_tag: "CROSS".to_string(),
+                spot_account_ids: vec!["bn-main".to_string(), "okx-uta-01".to_string()],
+                perp_account_ids: vec![],
+                blocked_directions: vec![],
+                depth_tier_override: Some(DepthTier::L2Top5),
+                min_net_spread_bps_override: None,
+                max_order_usd_override: Some(dec!(2000)),
+                slippage_bps_override: None,
+            },
+            SymbolRoutingRule {
+                symbol: "SOL/BTC".to_string(),
+                enabled: true,
+                category_tag: "CROSS".to_string(),
+                spot_account_ids: vec!["bn-main".to_string()],
+                perp_account_ids: vec![],
+                blocked_directions: vec![],
+                depth_tier_override: Some(DepthTier::L2Top5),
+                min_net_spread_bps_override: None,
+                max_order_usd_override: Some(dec!(1500)),
+                slippage_bps_override: None,
+            },
+            SymbolRoutingRule {
+                symbol: "SOL/ETH".to_string(),
+                enabled: true,
+                category_tag: "CROSS".to_string(),
+                spot_account_ids: vec!["bn-main".to_string()],
+                perp_account_ids: vec![],
+                blocked_directions: vec![],
+                depth_tier_override: Some(DepthTier::L2Top5),
+                min_net_spread_bps_override: None,
+                max_order_usd_override: Some(dec!(1500)),
+                slippage_bps_override: None,
+            },
+        ];
+
+        let mut r_guard = self.rules.write();
+        for r in default_rules {
+            r_guard.insert(r.symbol.clone(), r);
+        }
+
+        let default_instances = vec![
+            StrategyInstance {
+                instance_id: "inst-majors-bbo".to_string(),
+                name: "Majors High-Freq Spatial (IOC)".to_string(),
+                archetype: StrategyArchetype::SpatialTakerTaker,
+                stage: InstanceLifecycleStage::ProductionLive,
+                enabled: true,
+                allocated_capital_usd: dec!(30000),
+                symbols: vec![
+                    "BTC/USDT".to_string(),
+                    "ETH/USDT".to_string(),
+                    "SOL/USDT".to_string(),
+                ],
+                account_ids: vec![
+                    "bn-main".to_string(),
+                    "okx-uta-01".to_string(),
+                    "bybit-uta-01".to_string(),
+                ],
+                depth_tier: DepthTier::Bbo,
+                min_net_spread_bps: dec!(4.2),
+                order_notional_usd: dec!(1500),
+                maker_timeout_ms: 0,
+                twap_slice_usd: dec!(1500),
+                max_breakeven_days: dec!(2.0),
+                daily_fee_budget_usd: Decimal::ZERO,
+                realized_pnl_usd: Decimal::ZERO,
+                trades_count: 0,
+                shadow_signals_count: 0,
+                alpha_decay_50ms_survival_pct: dec!(86.4),
+            },
+            StrategyInstance {
+                instance_id: "inst-alt-maker-taker".to_string(),
+                name: "Altcoin Lead-Lag Maker-Taker".to_string(),
+                archetype: StrategyArchetype::SpatialMakerTaker,
+                stage: InstanceLifecycleStage::ShadowPaper,
+                enabled: true,
+                allocated_capital_usd: dec!(12000),
+                symbols: vec!["ARB/USDT".to_string(), "SOL/USDT".to_string()],
+                account_ids: vec!["bn-main".to_string(), "bybit-uta-01".to_string()],
+                depth_tier: DepthTier::L2Top20,
+                min_net_spread_bps: dec!(2.5),
+                order_notional_usd: dec!(800),
+                maker_timeout_ms: 2200,
+                twap_slice_usd: dec!(800),
+                max_breakeven_days: dec!(2.0),
+                daily_fee_budget_usd: Decimal::ZERO,
+                realized_pnl_usd: Decimal::ZERO,
+                trades_count: 0,
+                shadow_signals_count: 0,
+                alpha_decay_50ms_survival_pct: dec!(91.2),
+            },
+            StrategyInstance {
+                instance_id: "inst-uta-funding-carry".to_string(),
+                name: "UTA Delta-Neutral Funding Carry (TWAP)".to_string(),
+                archetype: StrategyArchetype::DerivativesFundingLifecycle,
+                stage: InstanceLifecycleStage::ProductionLive,
+                enabled: true,
+                allocated_capital_usd: dec!(40000),
+                symbols: vec!["ETH/USDT".to_string(), "SOL/USDT".to_string()],
+                account_ids: vec!["okx-uta-01".to_string(), "bybit-uta-01".to_string()],
+                depth_tier: DepthTier::L2Top5,
+                min_net_spread_bps: dec!(2.5),
+                order_notional_usd: dec!(2000),
+                maker_timeout_ms: 0,
+                twap_slice_usd: dec!(1000),
+                max_breakeven_days: dec!(2.5),
+                daily_fee_budget_usd: Decimal::ZERO,
+                realized_pnl_usd: Decimal::ZERO,
+                trades_count: 0,
+                shadow_signals_count: 0,
+                alpha_decay_50ms_survival_pct: dec!(95.8),
+            },
+            StrategyInstance {
+                instance_id: "inst-bn-graph-tri".to_string(),
+                name: "Binance Auto-Graph Triangular".to_string(),
+                archetype: StrategyArchetype::AutoGraphTriangular,
+                stage: InstanceLifecycleStage::ProductionLive,
+                enabled: true,
+                allocated_capital_usd: dec!(15000),
+                symbols: vec![
+                    "BTC/USDT".to_string(),
+                    "ETH/USDT".to_string(),
+                    "SOL/USDT".to_string(),
+                    "ETH/BTC".to_string(),
+                    "SOL/BTC".to_string(),
+                    "SOL/ETH".to_string(),
+                ],
+                account_ids: vec!["bn-main".to_string()],
+                depth_tier: DepthTier::L2Top5,
+                min_net_spread_bps: dec!(3.5),
+                order_notional_usd: dec!(1200),
+                maker_timeout_ms: 0,
+                twap_slice_usd: dec!(1200),
+                max_breakeven_days: dec!(1.0),
+                daily_fee_budget_usd: Decimal::ZERO,
+                realized_pnl_usd: Decimal::ZERO,
+                trades_count: 0,
+                shadow_signals_count: 0,
+                alpha_decay_50ms_survival_pct: dec!(82.0),
+            },
+        ];
+
+        let mut i_guard = self.instances.write();
+        for inst in default_instances {
+            i_guard.insert(inst.instance_id.clone(), inst);
+        }
+    }
+
+    pub fn preset_templates() -> Vec<StrategyPresetTemplate> {
+        vec![
+            StrategyPresetTemplate {
+                template_id: "tpl-conservative-carry".to_string(),
+                title_zh: "稳健期现/双永续吃息模板 (UTA 推荐)".to_string(),
+                title_en: "Conservative UTA Cash & Carry Yield".to_string(),
+                description_zh: "自动筛选回本周期 ≤ 2.5 天且年化 ≥ 25% 的合约，TWAP 分批建仓并开启强平距离自动减仓保护。".to_string(),
+                description_en: "Filters contracts with break-even <= 2.5 days & APR >= 25%, using TWAP entry slicing and liquidation auto-deleverage.".to_string(),
+                archetype: StrategyArchetype::DerivativesFundingLifecycle,
+                recommended_depth: DepthTier::L2Top5,
+                min_net_spread_bps: dec!(2.5),
+                default_notional_usd: dec!(2000),
+                risk_profile: "LOW_RISK".to_string(),
+            },
+            StrategyPresetTemplate {
+                template_id: "tpl-majors-bbo-ioc".to_string(),
+                title_zh: "主流币 BBO 极速跨所吃单模板".to_string(),
+                title_en: "Majors BBO Ultra-Low-Latency Spatial".to_string(),
+                description_zh: "仅订阅 BTC/ETH/SOL 最优一档极速流 (BBO)，双腿并发 IOC 滑点保护单 + 库存偏斜自动纠偏。".to_string(),
+                description_en: "Subscribes to BBO tick-by-tick streams on majors with dual IOC limit protection and dynamic inventory skew bias.".to_string(),
+                archetype: StrategyArchetype::SpatialTakerTaker,
+                recommended_depth: DepthTier::Bbo,
+                min_net_spread_bps: dec!(4.0),
+                default_notional_usd: dec!(1500),
+                risk_profile: "BALANCED".to_string(),
+            },
+            StrategyPresetTemplate {
+                template_id: "tpl-alt-maker-taker".to_string(),
+                title_zh: "山寨币主从挂单对冲模板 (Maker-Taker)".to_string(),
+                title_en: "Altcoin Lead-Lag Maker-Taker".to_string(),
+                description_zh: "在从属所挂 Post-Only 享低费率/返佣，高波动自动撤单，成交后毫秒级在主导所 IOC 对冲。".to_string(),
+                description_en: "Rests Post-Only limit orders on follower venue for maker rebates, auto-cancels on volatility spikes, and hedges instantly.".to_string(),
+                archetype: StrategyArchetype::SpatialMakerTaker,
+                recommended_depth: DepthTier::L2Top20,
+                min_net_spread_bps: dec!(2.2),
+                default_notional_usd: dec!(800),
+                risk_profile: "MODERATE".to_string(),
+            },
+            StrategyPresetTemplate {
+                template_id: "tpl-vip-volume-assist".to_string(),
+                title_zh: "VIP 晋升刷量与零提币费跨所搬仓模板".to_string(),
+                title_en: "VIP Volume Farming & Zero-Fee Rebalancer".to_string(),
+                description_zh: "在严格日手续费预算上限内捕捉微利/保本价差，安全冲刺交易所 VIP 费率等级或平衡跨所头寸。".to_string(),
+                description_en: "Executes near-zero spread routes within a strict daily fee burn budget to unlock higher VIP tiers or migrate inventory.".to_string(),
+                archetype: StrategyArchetype::VipVolumeRebalanceAssist,
+                recommended_depth: DepthTier::Bbo,
+                min_net_spread_bps: dec!(-0.2),
+                default_notional_usd: dec!(1000),
+                risk_profile: "UTILITY".to_string(),
+            },
+        ]
+    }
+
+    pub fn list_rules(&self) -> Vec<SymbolRoutingRule> {
+        let mut out: Vec<SymbolRoutingRule> = self.rules.read().values().cloned().collect();
+        out.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+        out
+    }
+
+    pub fn get_rule(&self, symbol: &str) -> Option<SymbolRoutingRule> {
+        self.rules.read().get(&symbol.to_uppercase()).cloned()
+    }
+
+    pub fn upsert_rule(&self, mut rule: SymbolRoutingRule) -> SymbolRoutingRule {
+        rule.symbol = rule.symbol.trim().to_uppercase();
+        self.rules.write().insert(rule.symbol.clone(), rule.clone());
+        rule
+    }
+
+    pub fn delete_rule(&self, symbol: &str) -> bool {
+        self.rules.write().remove(&symbol.to_uppercase()).is_some()
+    }
+
+    pub fn list_instances(&self) -> Vec<StrategyInstance> {
+        let mut out: Vec<StrategyInstance> = self.instances.read().values().cloned().collect();
+        out.sort_by(|a, b| a.instance_id.cmp(&b.instance_id));
+        out
+    }
+
+    pub fn upsert_instance(&self, inst: StrategyInstance) -> StrategyInstance {
+        self.instances
+            .write()
+            .insert(inst.instance_id.clone(), inst.clone());
+        inst
+    }
+
+    pub fn delete_instance(&self, instance_id: &str) -> bool {
+        self.instances.write().remove(instance_id).is_some()
+    }
+
+    pub fn record_instance_pnl(&self, instance_id: &str, pnl_usd: Decimal, is_shadow: bool) {
+        if let Some(inst) = self.instances.write().get_mut(instance_id) {
+            if is_shadow {
+                inst.shadow_signals_count += 1;
+            } else {
+                inst.trades_count += 1;
+                inst.realized_pnl_usd = (inst.realized_pnl_usd + pnl_usd).round_dp(4);
+            }
+        }
+    }
+
+    /// Computes exact desired `(Exchange, Symbol, Instrument, DepthTier)` topics across all enabled
+    /// routing rules & strategy instances, plus `USDC/USDT` & `FDUSD/USDT` for the Stablecoin Depeg Shield!
+    pub fn build_desired_subscription_set(
+        &self,
+        registry: &AccountRegistry,
+        default_tier: DepthTier,
+        push_speed: PushSpeed,
+    ) -> BTreeSet<SubscriptionTopic> {
+        let mut topics = BTreeSet::new();
+        let rules = self.rules.read();
+        let instances = self.instances.read();
+
+        let mut referenced_symbols: HashMap<String, DepthTier> = HashMap::new();
+        for inst in instances.values().filter(|i| i.enabled) {
+            for sym in &inst.symbols {
+                let entry = referenced_symbols
+                    .entry(sym.clone())
+                    .or_insert(inst.depth_tier);
+                if inst.depth_tier > *entry {
+                    *entry = inst.depth_tier;
+                }
+            }
+        }
+
+        for rule in rules.values().filter(|r| r.enabled) {
+            let tier = rule
+                .depth_tier_override
+                .or_else(|| referenced_symbols.get(&rule.symbol).copied())
+                .unwrap_or(default_tier);
+
+            for acc_id in &rule.spot_account_ids {
+                if let Some(acc) = registry.get(acc_id) {
+                    if acc.enabled {
+                        topics.insert(SubscriptionTopic::new(
+                            acc.exchange,
+                            rule.symbol.clone(),
+                            InstrumentType::Spot,
+                            tier,
+                            push_speed,
+                        ));
+                    }
+                }
+            }
+            for acc_id in &rule.perp_account_ids {
+                if let Some(acc) = registry.get(acc_id) {
+                    if acc.enabled {
+                        topics.insert(SubscriptionTopic::new(
+                            acc.exchange,
+                            rule.symbol.clone(),
+                            InstrumentType::Perp,
+                            tier,
+                            push_speed,
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Always keep lightweight BBO watch on USDC/USDT & FDUSD/USDT on Binance for Stablecoin Depeg Shield
+        topics.insert(SubscriptionTopic::new(
+            ExchangeId::Binance,
+            "USDC/USDT",
+            InstrumentType::Spot,
+            DepthTier::Bbo,
+            PushSpeed::Realtime,
+        ));
+        topics.insert(SubscriptionTopic::new(
+            ExchangeId::Binance,
+            "FDUSD/USDT",
+            InstrumentType::Spot,
+            DepthTier::Bbo,
+            PushSpeed::Realtime,
+        ));
+
+        topics
+    }
+}

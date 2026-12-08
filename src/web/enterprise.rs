@@ -1,0 +1,1105 @@
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+use axum::Json;
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+use serde::Deserialize;
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::accounts::UpsertAccountPayload;
+use crate::backtest::BacktestRequest;
+use crate::catalog::InstrumentSpec;
+use crate::engine::ArbitrageEngine;
+use crate::risk::MasterRiskCeiling;
+use crate::rules::{
+    InstanceLifecycleStage, RuleAndInstanceEngine, StrategyInstance, SymbolRoutingRule,
+};
+use crate::security::UserRole;
+use crate::subscription::SubscriptionGovernorConfig;
+use crate::types::ExchangeId;
+use crate::web::admin::{require_mutation_session, resolve_request_session};
+
+// --- 1. RBAC Login, Session & User Management ---
+
+#[derive(Debug, Deserialize)]
+pub struct LoginRequest {
+    pub username: String,
+    pub password: String,
+}
+
+pub async fn api_login(
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<LoginRequest>,
+) -> impl IntoResponse {
+    match engine.rbac.login(&req.username, &req.password) {
+        Ok(session) => {
+            engine.audit_store.record(
+                session.username.clone(),
+                "security",
+                "rbac_login",
+                format!("Authenticated session with role {:?}", session.role),
+                engine.config_mgr.version(),
+            );
+            (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "session": session })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn get_rbac_users(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    if let Err(err) = resolve_request_session(&headers, &engine) {
+        return err.into_response();
+    }
+    Json(json!({
+        "ok": true,
+        "users": engine.rbac.list_users()
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpsertUserRequest {
+    pub username: String,
+    pub display_name: String,
+    pub role: UserRole,
+    pub password: Option<String>,
+    pub enabled: bool,
+}
+
+pub async fn upsert_rbac_user(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<UpsertUserRequest>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    if !sess.role.can_manage_accounts_and_users() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "error": "RBAC Denied: only SuperAdmin may create or modify operator roles"
+            })),
+        )
+            .into_response();
+    }
+    let user = engine.rbac.upsert_user(
+        req.username,
+        req.display_name,
+        req.role,
+        req.password,
+        req.enabled,
+    );
+    engine.audit_store.record(
+        sess.username,
+        "security",
+        "upsert_user",
+        format!(
+            "Upserted RBAC user '{}' (role={:?})",
+            user.username, user.role
+        ),
+        engine.config_mgr.version(),
+    );
+    Json(json!({ "ok": true, "user": user, "users": engine.rbac.list_users() })).into_response()
+}
+
+// --- 2. Multi-Account Registry & NTP/RTT Diagnostics ---
+
+pub async fn list_accounts(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    if let Err(err) = resolve_request_session(&headers, &engine) {
+        return err.into_response();
+    }
+    Json(json!({
+        "ok": true,
+        "accounts": engine.account_registry.list()
+    }))
+    .into_response()
+}
+
+pub async fn upsert_account(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(payload): Json<UpsertAccountPayload>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    if !sess.role.can_manage_accounts_and_users() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "error": "RBAC Denied: only SuperAdmin may manage exchange API accounts & encrypted secrets"
+            })),
+        )
+            .into_response();
+    }
+    match engine.account_registry.upsert(payload) {
+        Ok(acc) => {
+            let (added, removed) = engine.reconcile_subscriptions();
+            engine.audit_store.record(
+                sess.username,
+                "accounts",
+                "upsert_account",
+                format!(
+                    "Upserted account '{}' ({} {:?} {:?}, sub diff +{} -{})",
+                    acc.account_id,
+                    acc.exchange,
+                    acc.environment,
+                    acc.margin_mode,
+                    added.len(),
+                    removed.len()
+                ),
+                engine.config_mgr.version(),
+            );
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "account": acc,
+                    "accounts": engine.account_registry.list(),
+                    "message": format!("Account '{}' saved (AES-256-GCM vault) & subscriptions reconciled", acc.account_id)
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn delete_account(
+    headers: HeaderMap,
+    Path(account_id): Path<String>,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    if !sess.role.can_manage_accounts_and_users() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "error": "RBAC Denied: only SuperAdmin may delete exchange accounts"
+            })),
+        )
+            .into_response();
+    }
+    let deleted = engine.account_registry.delete(&account_id);
+    let _ = engine.reconcile_subscriptions();
+    engine.audit_store.record(
+        sess.username,
+        "accounts",
+        "delete_account",
+        format!("Removed exchange account '{}'", account_id),
+        engine.config_mgr.version(),
+    );
+    Json(json!({
+        "ok": deleted,
+        "accounts": engine.account_registry.list()
+    }))
+    .into_response()
+}
+
+pub async fn diagnose_account(
+    headers: HeaderMap,
+    Path(account_id): Path<String>,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    if let Err(err) = require_mutation_session(&headers, &engine) {
+        return err.into_response();
+    }
+    match engine.account_registry.run_diagnostics(&account_id).await {
+        Ok(report) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "report": report,
+                "accounts": engine.account_registry.list()
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+// --- 3. Instrument Catalog, Live Exchange Sync & Wallet Health ---
+
+pub async fn get_catalog(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    if let Err(err) = resolve_request_session(&headers, &engine) {
+        return err.into_response();
+    }
+    Json(json!({
+        "ok": true,
+        "specs": engine.catalog.list_specs(),
+        "chains": engine.catalog.list_chains(),
+    }))
+    .into_response()
+}
+
+pub async fn upsert_catalog_spec(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(spec): Json<InstrumentSpec>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    engine.catalog.upsert_spec(spec.clone());
+    let _ = engine.reconcile_subscriptions();
+    engine.audit_store.record(
+        sess.username,
+        "catalog",
+        "upsert_spec",
+        format!(
+            "Updated catalog spec {} {} {:?} (tick={}, step={}, mult={})",
+            spec.exchange,
+            spec.symbol,
+            spec.instrument,
+            spec.price_tick,
+            spec.qty_step,
+            spec.contract_multiplier
+        ),
+        engine.config_mgr.version(),
+    );
+    Json(json!({ "ok": true, "specs": engine.catalog.list_specs() })).into_response()
+}
+
+pub async fn sync_catalog_live(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    match engine.catalog.sync_live_exchange_specs().await {
+        Ok(count) => {
+            engine.audit_store.record(
+                sess.username,
+                "catalog",
+                "sync_live_specs",
+                format!(
+                    "Synchronized {} live instrument precision specs from exchanges",
+                    count
+                ),
+                engine.config_mgr.version(),
+            );
+            Json(json!({
+                "ok": true,
+                "synced_count": count,
+                "specs": engine.catalog.list_specs(),
+                "message": format!("Synced {} live tick/lot specs from OKX V5 & Binance Vision REST", count)
+            }))
+            .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WalletStatusPayload {
+    pub exchange: ExchangeId,
+    pub symbol_or_asset: String,
+    pub deposit_enabled: bool,
+    pub withdraw_enabled: bool,
+}
+
+pub async fn set_wallet_transfer_status(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<WalletStatusPayload>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    engine.catalog.set_wallet_transfer_status(
+        req.exchange,
+        &req.symbol_or_asset,
+        req.deposit_enabled,
+        req.withdraw_enabled,
+    );
+    engine.audit_store.record(
+        sess.username,
+        "catalog",
+        "wallet_status",
+        format!(
+            "Set {} {} wallet deposit={}, withdraw={}",
+            req.exchange, req.symbol_or_asset, req.deposit_enabled, req.withdraw_enabled
+        ),
+        engine.config_mgr.version(),
+    );
+    Json(json!({
+        "ok": true,
+        "specs": engine.catalog.list_specs(),
+        "message": format!("Updated {} {} wallet transfer health", req.exchange, req.symbol_or_asset)
+    }))
+    .into_response()
+}
+
+// --- 4. Granular Symbol Routing Rules, Strategy Instances & Presets ---
+
+pub async fn list_rules(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    if let Err(err) = resolve_request_session(&headers, &engine) {
+        return err.into_response();
+    }
+    Json(json!({
+        "ok": true,
+        "rules": engine.rule_engine.list_rules()
+    }))
+    .into_response()
+}
+
+pub async fn upsert_rule(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(rule): Json<SymbolRoutingRule>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    let saved = engine.rule_engine.upsert_rule(rule);
+    let (added, removed) = engine.reconcile_subscriptions();
+    engine.audit_store.record(
+        sess.username,
+        "rules",
+        "upsert_rule",
+        format!(
+            "Updated routing rule for {} (enabled={}, accounts={}, WS diff +{} -{})",
+            saved.symbol,
+            saved.enabled,
+            saved.spot_account_ids.len(),
+            added.len(),
+            removed.len()
+        ),
+        engine.config_mgr.version(),
+    );
+    Json(json!({
+        "ok": true,
+        "rule": saved,
+        "rules": engine.rule_engine.list_rules(),
+        "subscriptions": engine.sub_governor.snapshot(),
+        "topics_added": added.len(),
+        "topics_removed": removed.len(),
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DeleteRuleQuery {
+    pub symbol: String,
+}
+
+pub async fn delete_rule(
+    headers: HeaderMap,
+    Query(q): Query<DeleteRuleQuery>,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    let deleted = engine.rule_engine.delete_rule(&q.symbol);
+    let _ = engine.reconcile_subscriptions();
+    engine.audit_store.record(
+        sess.username,
+        "rules",
+        "delete_rule",
+        format!("Deleted routing rule for {}", q.symbol),
+        engine.config_mgr.version(),
+    );
+    Json(json!({
+        "ok": deleted,
+        "rules": engine.rule_engine.list_rules(),
+        "subscriptions": engine.sub_governor.snapshot(),
+    }))
+    .into_response()
+}
+
+pub async fn list_instances(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    if let Err(err) = resolve_request_session(&headers, &engine) {
+        return err.into_response();
+    }
+    Json(json!({
+        "ok": true,
+        "instances": engine.rule_engine.list_instances(),
+        "presets": RuleAndInstanceEngine::preset_templates(),
+    }))
+    .into_response()
+}
+
+pub async fn upsert_instance(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(inst): Json<StrategyInstance>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    let ceiling = engine.risk_engine.master_ceiling();
+    if !sess.role.can_edit_risk_ceilings()
+        && inst.order_notional_usd > ceiling.ceiling_max_order_usd
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "error": format!(
+                    "RBAC Risk Ceiling violation: instance order_notional_usd (${}) exceeds RiskOfficer ceiling (${})",
+                    inst.order_notional_usd, ceiling.ceiling_max_order_usd
+                )
+            })),
+        )
+            .into_response();
+    }
+    let saved = engine.rule_engine.upsert_instance(inst);
+    let _ = engine.reconcile_subscriptions();
+    engine.audit_store.record(
+        sess.username,
+        "instances",
+        "upsert_instance",
+        format!(
+            "Upserted strategy instance '{}' ({:?}, stage={:?}, enabled={})",
+            saved.instance_id, saved.archetype, saved.stage, saved.enabled
+        ),
+        engine.config_mgr.version(),
+    );
+    Json(json!({
+        "ok": true,
+        "instance": saved,
+        "instances": engine.rule_engine.list_instances(),
+        "subscriptions": engine.sub_governor.snapshot(),
+    }))
+    .into_response()
+}
+
+pub async fn delete_instance(
+    headers: HeaderMap,
+    Path(instance_id): Path<String>,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    let deleted = engine.rule_engine.delete_instance(&instance_id);
+    let _ = engine.reconcile_subscriptions();
+    engine.audit_store.record(
+        sess.username,
+        "instances",
+        "delete_instance",
+        format!("Deleted strategy instance '{}'", instance_id),
+        engine.config_mgr.version(),
+    );
+    Json(json!({
+        "ok": deleted,
+        "instances": engine.rule_engine.list_instances()
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InstantiatePresetPayload {
+    pub custom_name: Option<String>,
+    pub stage: Option<InstanceLifecycleStage>,
+    pub allocated_capital_usd: Option<Decimal>,
+}
+
+pub async fn instantiate_preset(
+    headers: HeaderMap,
+    Path(template_id): Path<String>,
+    State(engine): State<ArbitrageEngine>,
+    payload: Option<Json<InstantiatePresetPayload>>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    let Some(tpl) = RuleAndInstanceEngine::preset_templates()
+        .into_iter()
+        .find(|t| t.template_id == template_id)
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Preset template not found" })),
+        )
+            .into_response();
+    };
+
+    let opts = payload.map(|Json(p)| p);
+    let id = format!(
+        "inst-{}-{}",
+        tpl.template_id.replace("tpl-", ""),
+        &Uuid::new_v4().to_string()[..4]
+    );
+    let inst = StrategyInstance {
+        instance_id: id.clone(),
+        name: opts
+            .as_ref()
+            .and_then(|o| o.custom_name.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| tpl.title_en.clone()),
+        archetype: tpl.archetype,
+        stage: opts
+            .as_ref()
+            .and_then(|o| o.stage)
+            .unwrap_or(InstanceLifecycleStage::ShadowPaper),
+        enabled: true,
+        allocated_capital_usd: opts
+            .as_ref()
+            .and_then(|o| o.allocated_capital_usd)
+            .unwrap_or(dec!(20000)),
+        symbols: vec![
+            "BTC/USDT".to_string(),
+            "ETH/USDT".to_string(),
+            "SOL/USDT".to_string(),
+        ],
+        account_ids: engine
+            .account_registry
+            .list()
+            .into_iter()
+            .filter(|a| a.enabled)
+            .map(|a| a.account_id)
+            .collect(),
+        depth_tier: tpl.recommended_depth,
+        min_net_spread_bps: tpl.min_net_spread_bps,
+        order_notional_usd: tpl.default_notional_usd,
+        maker_timeout_ms: 2000,
+        twap_slice_usd: (tpl.default_notional_usd / dec!(2)).max(dec!(250)),
+        max_breakeven_days: dec!(2.5),
+        daily_fee_budget_usd: dec!(35),
+        realized_pnl_usd: Decimal::ZERO,
+        trades_count: 0,
+        shadow_signals_count: 0,
+        alpha_decay_50ms_survival_pct: dec!(90.0),
+    };
+
+    let saved = engine.rule_engine.upsert_instance(inst);
+    let _ = engine.reconcile_subscriptions();
+    engine.audit_store.record(
+        sess.username,
+        "onboarding",
+        "instantiate_preset",
+        format!(
+            "Instantiated preset '{}' -> '{}' ({:?})",
+            template_id, saved.instance_id, saved.stage
+        ),
+        engine.config_mgr.version(),
+    );
+    Json(json!({
+        "ok": true,
+        "instance": saved,
+        "instances": engine.rule_engine.list_instances(),
+        "subscriptions": engine.sub_governor.snapshot(),
+    }))
+    .into_response()
+}
+
+// --- 5. Dynamic Market Data Subscription & Sharding Governor ---
+
+pub async fn get_subscriptions(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    if let Err(err) = resolve_request_session(&headers, &engine) {
+        return err.into_response();
+    }
+    Json(json!({
+        "ok": true,
+        "subscriptions": engine.sub_governor.snapshot()
+    }))
+    .into_response()
+}
+
+pub async fn update_subscription_governor(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(cfg): Json<SubscriptionGovernorConfig>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    engine.sub_governor.update_config(cfg);
+    let (added, removed) = engine.reconcile_subscriptions();
+    let snap = engine.sub_governor.snapshot();
+    engine.audit_store.record(
+        sess.username,
+        "subscriptions",
+        "update_governor",
+        format!(
+            "Updated WS Subscription Governor (default={:?}, shard_cap={}, active_topics={}, shards={})",
+            snap.config.default_depth_tier,
+            snap.config.max_streams_per_ws_shard,
+            snap.active_topics_count,
+            snap.total_ws_shards
+        ),
+        engine.config_mgr.version(),
+    );
+    Json(json!({
+        "ok": true,
+        "subscriptions": snap,
+        "topics_added": added.len(),
+        "topics_removed": removed.len(),
+    }))
+    .into_response()
+}
+
+// --- 6. Treasury Protected NAV, Macro Beta Hedge & Ledger Reconciler ---
+
+pub async fn get_treasury(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    if let Err(err) = resolve_request_session(&headers, &engine) {
+        return err.into_response();
+    }
+    Json(json!({
+        "ok": true,
+        "treasury": engine.treasury.snapshot(&engine.portfolio, &engine.store)
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CrossChainTransferPayload {
+    pub from_exchange: ExchangeId,
+    pub to_exchange: ExchangeId,
+    pub asset: String,
+    pub amount: Decimal,
+}
+
+pub async fn initiate_treasury_transfer(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<CrossChainTransferPayload>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    match engine.treasury.initiate_cross_chain_transfer(
+        &engine.portfolio,
+        &engine.catalog,
+        &engine.store,
+        req.from_exchange,
+        req.to_exchange,
+        &req.asset,
+        req.amount,
+    ) {
+        Ok(tx) => {
+            let nav_dd = engine.evaluate_protected_nav_drawdown_usd();
+            engine.audit_store.record(
+                sess.username,
+                "treasury",
+                "initiate_transfer",
+                format!(
+                    "Initiated in-flight transfer {} {} via {} ({} -> {}, Protected NAV DD=${})",
+                    tx.amount, tx.asset, tx.chain, tx.from_exchange, tx.to_exchange, nav_dd
+                ),
+                engine.config_mgr.version(),
+            );
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "transfer": tx,
+                    "protected_nav_drawdown_usd": nav_dd,
+                    "treasury": engine.treasury.snapshot(&engine.portfolio, &engine.store),
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn settle_treasury_transfer(
+    headers: HeaderMap,
+    Path(transfer_id): Path<Uuid>,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    match engine
+        .treasury
+        .settle_transfer(transfer_id, &engine.portfolio)
+    {
+        Ok(tx) => {
+            engine.audit_store.record(
+                sess.username,
+                "treasury",
+                "settle_transfer",
+                format!(
+                    "Credited in-flight transfer {} ({} {} arrived on {})",
+                    tx.transfer_id, tx.net_arrival_amount, tx.asset, tx.to_exchange
+                ),
+                engine.config_mgr.version(),
+            );
+            Json(json!({
+                "ok": true,
+                "transfer": tx,
+                "treasury": engine.treasury.snapshot(&engine.portfolio, &engine.store),
+            }))
+            .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn sync_macro_hedge(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    let snap = engine
+        .treasury
+        .sync_macro_base_inventory_hedge(&engine.portfolio, &engine.store);
+    engine.audit_store.record(
+        sess.username,
+        "treasury",
+        "sync_macro_hedge",
+        format!(
+            "Synced Macro Base-Inventory Perp Hedge (hedged=${}, coverage={}%)",
+            snap.total_hedged_usd, snap.overall_coverage_pct
+        ),
+        engine.config_mgr.version(),
+    );
+    Json(json!({
+        "ok": true,
+        "macro_hedge": snap,
+        "treasury": engine.treasury.snapshot(&engine.portfolio, &engine.store),
+    }))
+    .into_response()
+}
+
+pub async fn clear_macro_hedge(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    engine.treasury.clear_macro_hedge();
+    engine.audit_store.record(
+        sess.username,
+        "treasury",
+        "clear_macro_hedge",
+        "Disabled Macro Base-Inventory Perp Hedge overlay",
+        engine.config_mgr.version(),
+    );
+    Json(json!({
+        "ok": true,
+        "treasury": engine.treasury.snapshot(&engine.portfolio, &engine.store),
+    }))
+    .into_response()
+}
+
+pub async fn reconcile_treasury_ledger(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    if let Err(err) = require_mutation_session(&headers, &engine) {
+        return err.into_response();
+    }
+    let report = engine
+        .treasury
+        .reconcile_ledger(&engine.portfolio, &engine.store);
+    Json(json!({ "ok": true, "reconciliation": report })).into_response()
+}
+
+// --- 7. OMS Dust Sweeper & PnL Waterfall ---
+
+pub async fn sweep_oms_dust(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    let (swept_count, recovered_usd) = engine
+        .oms
+        .sweep_ready_dust(&engine.store, &engine.portfolio);
+    engine.audit_store.record(
+        sess.username,
+        "oms",
+        "sweep_dust",
+        format!(
+            "Swept {} residual dust positions (+${} USDT)",
+            swept_count, recovered_usd
+        ),
+        engine.config_mgr.version(),
+    );
+    Json(json!({
+        "ok": true,
+        "swept_count": swept_count,
+        "recovered_usd": recovered_usd,
+        "dust": engine.oms.list_dust(&engine.store),
+    }))
+    .into_response()
+}
+
+pub async fn get_pnl_waterfall(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    if let Err(err) = resolve_request_session(&headers, &engine) {
+        return err.into_response();
+    }
+    Json(json!({
+        "ok": true,
+        "waterfall": engine.oms.waterfall_snapshot(),
+        "dust": engine.oms.list_dust(&engine.store),
+    }))
+    .into_response()
+}
+
+// --- 8. Event-Driven Backtester & Alpha Decay Lab ---
+
+pub async fn run_backtest(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<BacktestRequest>,
+) -> impl IntoResponse {
+    if let Err(err) = require_mutation_session(&headers, &engine) {
+        return err.into_response();
+    }
+    let report = engine.backtest_lab.run_event_driven_backtest(req);
+    Json(json!({ "ok": true, "report": report })).into_response()
+}
+
+pub async fn get_alpha_decay(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    if let Err(err) = resolve_request_session(&headers, &engine) {
+        return err.into_response();
+    }
+    Json(json!({
+        "ok": true,
+        "alpha_decay": engine.backtest_lab.decay_summary(),
+        "latest_backtest": engine.backtest_lab.latest_backtest(),
+    }))
+    .into_response()
+}
+
+// --- 9. RiskOfficer Master Ceiling, Black-Swan Venue Isolation & Config Rollback ---
+
+pub async fn get_risk_ceiling(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    if let Err(err) = resolve_request_session(&headers, &engine) {
+        return err.into_response();
+    }
+    Json(json!({
+        "ok": true,
+        "master_ceiling": engine.risk_engine.master_ceiling(),
+        "risk": engine.risk_engine.status_snapshot_with_store(Some(&engine.store)),
+    }))
+    .into_response()
+}
+
+pub async fn update_risk_ceiling(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(ceiling): Json<MasterRiskCeiling>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    if !sess.role.can_edit_risk_ceilings() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "error": "RBAC Denied: only RiskOfficer or SuperAdmin may edit MasterRiskCeiling & Black-Swan thresholds"
+            })),
+        )
+            .into_response();
+    }
+    match engine.risk_engine.update_master_ceiling(ceiling) {
+        Ok(saved) => {
+            engine.audit_store.record(
+                sess.username,
+                "risk",
+                "update_master_ceiling",
+                format!(
+                    "Updated RiskOfficer ceiling (max_order=${}, max_dd=${}, rational_spread={}bps, depeg={}bps)",
+                    saved.ceiling_max_order_usd,
+                    saved.ceiling_max_daily_drawdown_usd,
+                    saved.max_rational_spread_bps,
+                    saved.max_stablecoin_depeg_bps
+                ),
+                engine.config_mgr.version(),
+            );
+            Json(json!({ "ok": true, "master_ceiling": saved })).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct IsolateVenuePayload {
+    pub exchange: ExchangeId,
+    pub isolated: bool,
+}
+
+pub async fn isolate_venue(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<IsolateVenuePayload>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    engine
+        .risk_engine
+        .set_venue_isolated(req.exchange, req.isolated);
+    engine.audit_store.record(
+        sess.username,
+        "risk",
+        "venue_isolation",
+        format!("Set venue {} isolated={}", req.exchange, req.isolated),
+        engine.config_mgr.version(),
+    );
+    Json(json!({
+        "ok": true,
+        "risk": engine.risk_engine.status_snapshot_with_store(Some(&engine.store))
+    }))
+    .into_response()
+}
+
+pub async fn list_config_versions(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    if let Err(err) = resolve_request_session(&headers, &engine) {
+        return err.into_response();
+    }
+    Json(json!({
+        "ok": true,
+        "current_version": engine.config_mgr.version(),
+        "versions": engine.config_mgr.list_versions(),
+    }))
+    .into_response()
+}
+
+pub async fn rollback_config_version(
+    headers: HeaderMap,
+    Path(target_ver): Path<u64>,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    match engine
+        .config_mgr
+        .rollback_to_version(target_ver, &sess.username, true)
+    {
+        Ok((new_ver, cfg)) => {
+            engine.risk_engine.clear_cooldown();
+            engine.audit_store.record(
+                sess.username,
+                "system",
+                "rollback_config",
+                format!(
+                    "Rolled back system configuration to v{} (new v{})",
+                    target_ver, new_ver
+                ),
+                new_ver,
+            );
+            Json(json!({
+                "ok": true,
+                "version": new_ver,
+                "config": cfg,
+                "versions": engine.config_mgr.list_versions(),
+            }))
+            .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+// --- 10. Prometheus /metrics OpenMetrics Exporter ---
+
+pub async fn prometheus_metrics(State(engine): State<ArbitrageEngine>) -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        engine.export_prometheus_metrics(),
+    )
+}

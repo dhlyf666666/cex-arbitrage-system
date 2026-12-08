@@ -1,644 +1,801 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>ArbitrageOS — Institutional CEX Quantitative Workstation</title>
-    <meta name="description" content="Enterprise low-latency CEX arbitrage trading workstation and risk control plane across Binance, OKX, and Bybit.">
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="/styles.css">
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ArbitrageOS v1.0 — Enterprise CEX Trading Desk &amp; Admin Control Plane</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-    <div class="app-shell">
-        <!-- Left Institutional Navigation Rail -->
+    <div id="app-shell" class="app-shell">
         <aside class="sidebar">
             <div>
                 <div class="sidebar-brand">
-                    <h1 class="brand-title">ArbitrageOS <span class="tag tag-cyan">v0.2</span></h1>
-                    <div class="brand-sub">RUST TOKIO QUANT WORKSTATION</div>
+                    <div class="brand-title">
+                        <span>ArbitrageOS</span>
+                        <span class="tag tag-cyan">v1.0</span>
+                    </div>
+                    <div class="brand-sub" data-i18n="brand_sub">Institutional Multi-CEX Engine</div>
                 </div>
 
-                <div class="nav-group-label" data-i18n="grp_trading">TRADING &amp; POSITIONS</div>
-                <nav class="side-nav" aria-label="Workstation Modules">
-                    <button type="button" class="side-btn active" data-view="view-exec" id="nav-exec">
-                        <span data-i18n="nav_exec">套利执行总览</span>
-                        <span class="nav-count" id="badge-execs">0</span>
-                    </button>
-                    <button type="button" class="side-btn" data-view="view-depth" id="nav-depth">
-                        <span data-i18n="nav_depth">L2 深度与价差台</span>
-                    </button>
-                    <button type="button" class="side-btn" data-view="view-positions" id="nav-positions">
-                        <span data-i18n="nav_pos">期现持仓与跨所平衡</span>
-                        <span class="nav-count" id="badge-positions">0</span>
-                    </button>
+                <!-- Dual-Portal Switcher -->
+                <div class="portal-switcher">
+                    <button id="btn-portal-desk" class="portal-tab active-desk" onclick="switchPortal('desk')" data-i18n="portal_desk">交易作战台 /desk</button>
+                    <button id="btn-portal-admin" class="portal-tab" onclick="switchPortal('admin')" data-i18n="portal_admin">管理后台 /admin</button>
+                </div>
 
-                    <div class="nav-group-label" data-i18n="grp_admin">CONTROL PLANE &amp; OPS</div>
-                    <button type="button" class="side-btn" data-view="view-strategies" id="nav-strategies">
-                        <span data-i18n="nav_strat">策略引擎参数中心</span>
-                    </button>
-                    <button type="button" class="side-btn" data-view="view-risk" id="nav-risk">
-                        <span data-i18n="nav_risk">风控合规与告警网关</span>
-                        <span class="nav-count" id="badge-alerts">0</span>
-                    </button>
-                    <button type="button" class="side-btn" data-view="view-gateways" id="nav-gateways">
-                        <span data-i18n="nav_gw">交易所网关与运维</span>
-                    </button>
-                </nav>
+                <!-- Portal A: Trading Desk Navigation (6 Views) -->
+                <div id="nav-portal-desk">
+                    <div class="nav-group-label" data-i18n="grp_desk">Portal A · Trading Desk</div>
+                    <nav class="side-nav">
+                        <button class="side-btn active" data-view="desk-overview" onclick="switchView('desk-overview')">
+                            <span data-i18n="d_overview">实时作战大盘</span>
+                            <span id="badge-opps" class="nav-count">0</span>
+                        </button>
+                        <button class="side-btn" data-view="desk-market" onclick="switchView('desk-market')">
+                            <span data-i18n="d_market">多档行情与 WS 分片</span>
+                            <span id="badge-topics" class="nav-count">0</span>
+                        </button>
+                        <button class="side-btn" data-view="desk-derivatives" onclick="switchView('desk-derivatives')">
+                            <span data-i18n="d_deriv">衍生品对冲与强平监控</span>
+                            <span id="badge-positions" class="nav-count">0</span>
+                        </button>
+                        <button class="side-btn" data-view="desk-oms" onclick="switchView('desk-oms')">
+                            <span data-i18n="d_oms">订单簿记与碎股归集</span>
+                            <span id="badge-execs" class="nav-count">0</span>
+                        </button>
+                        <button class="side-btn" data-view="desk-waterfall" onclick="switchView('desk-waterfall')">
+                            <span data-i18n="d_waterfall">收益瀑布与衰减分析</span>
+                        </button>
+                        <button class="side-btn" data-view="desk-shields" onclick="switchView('desk-shields')">
+                            <span data-i18n="d_shields">5重黑天鹅盾牌与告警</span>
+                            <span id="badge-alerts" class="nav-count">0</span>
+                        </button>
+                    </nav>
+                </div>
+
+                <!-- Portal B: Admin Control Console Navigation (9 Views) -->
+                <div id="nav-portal-admin" class="hidden">
+                    <div class="nav-group-label" data-i18n="grp_admin">Portal B · Admin Console</div>
+                    <nav class="side-nav">
+                        <button class="side-btn" data-view="adm-wizard" onclick="switchView('adm-wizard')">
+                            <span data-i18n="a_wizard">1. 开箱向导与模板广场</span>
+                        </button>
+                        <button class="side-btn" data-view="adm-accounts" onclick="switchView('adm-accounts')">
+                            <span data-i18n="a_accounts">2. 多账户与加密金库</span>
+                            <span id="badge-accounts" class="nav-count">3</span>
+                        </button>
+                        <button class="side-btn" data-view="adm-catalog" onclick="switchView('adm-catalog')">
+                            <span data-i18n="a_catalog">3. 标的字典与精度中心</span>
+                        </button>
+                        <button class="side-btn" data-view="adm-rules" onclick="switchView('adm-rules')">
+                            <span data-i18n="a_rules">4. 币对×账户规则矩阵</span>
+                        </button>
+                        <button class="side-btn" data-view="adm-subscriptions" onclick="switchView('adm-subscriptions')">
+                            <span data-i18n="a_subs">5. 深度分级与订阅治理</span>
+                        </button>
+                        <button class="side-btn" data-view="adm-instances" onclick="switchView('adm-instances')">
+                            <span data-i18n="a_inst">6. 策略工厂与灰度晋升</span>
+                            <span id="badge-instances" class="nav-count">4</span>
+                        </button>
+                        <button class="side-btn" data-view="adm-treasury" onclick="switchView('adm-treasury')">
+                            <span data-i18n="a_treasury">7. 跨链资金与底仓对冲</span>
+                        </button>
+                        <button class="side-btn" data-view="adm-backtest" onclick="switchView('adm-backtest')">
+                            <span data-i18n="a_backtest">8. 回测实验室与风控硬顶</span>
+                        </button>
+                        <button class="side-btn" data-view="adm-system" onclick="switchView('adm-system')">
+                            <span data-i18n="a_system">9. 角色权限与版本回滚</span>
+                        </button>
+                    </nav>
+                </div>
             </div>
 
             <div class="sidebar-footer">
-                <div id="footer-db">SQLite WAL: data/arbitrage.db</div>
-                <div id="footer-cfg">Config Version: v1</div>
-                <div id="footer-uptime">Uptime: 0s</div>
+                <div>CFG VER: <span id="side-cfg-ver" class="pos">v1</span> · SQLite WAL</div>
+                <div>WS SAVED: <span id="side-ws-saved" class="cyan-text">0%</span></div>
+                <div>UPTIME: <span id="side-uptime">0s</span> · <a href="/metrics" target="_blank" style="color:var(--accent-cyan);text-decoration:none;">/metrics</a></div>
             </div>
         </aside>
 
-        <!-- Main Operational Area -->
         <div class="main-area">
             <header class="topbar">
-                <div class="gateway-strip" id="venue-health-strip">
-                    <span class="tag"><span class="dot" id="ws-dot"></span> <span id="ws-text">CONNECTING</span></span>
+                <div class="gateway-strip">
+                    <span id="badge-ws" class="tag tag-positive"><span class="dot"></span>WS CONNECTED</span>
+                    <span id="badge-exec-mode" class="tag tag-cyan">EXEC: PAPER</span>
+                    <span id="badge-feed-mode" class="tag">FEED: HYBRID</span>
+                    <div id="gateway-pills" class="gateway-strip"></div>
                 </div>
                 <div class="topbar-controls">
-                    <span class="tag tag-cyan" id="exec-mode-tag">PAPER</span>
-                    <span class="tag" id="feed-mode-tag">HYBRID</span>
-                    <button type="button" class="btn btn-xs" id="btn-lang-switch">EN / 中文</button>
-                    <button type="button" class="btn btn-xs" id="btn-pause-toggle" data-i18n="pause_engine">暂停派单</button>
-                    <button type="button" class="btn btn-xs btn-danger" id="btn-kill-switch" data-i18n="engage_kill">紧急熔断</button>
+                    <select id="rbac-role-select" class="role-select" onchange="changeSimulatedRole(this.value)" title="RBAC Role Perspective">
+                        <option value="super_admin">RBAC: SuperAdmin (最高管理员)</option>
+                        <option value="risk_officer">RBAC: RiskOfficer (风控总监)</option>
+                        <option value="quant_operator">RBAC: QuantOperator (量化交易员)</option>
+                        <option value="viewer">RBAC: Viewer (只读审计员)</option>
+                    </select>
+                    <button id="btn-pause" class="btn" onclick="togglePause()">暂停发单</button>
+                    <button id="btn-kill" class="btn btn-danger" onclick="tripCircuitBreaker()">紧急熔断</button>
+                    <button id="btn-lang" class="btn" onclick="toggleLanguage()">EN / 中文</button>
                 </div>
             </header>
 
-            <main class="content-wrap">
-                <div class="risk-banner" id="risk-alert-banner" role="alert">
-                    <span id="risk-alert-message">Circuit breaker active — automated order dispatch halted.</span>
-                    <button type="button" class="btn btn-xs" id="btn-banner-reset" data-i18n="reset_cb">解除熔断</button>
-                </div>
+            <div class="rbac-bar">
+                <span id="rbac-hint">当前视角: SuperAdmin — 拥有全部账户加密金库、风控总监硬顶与策略灰度权限</span>
+                <span class="mono" id="peg-strip">USDC/USDT: 1.0000 · FDUSD/USDT: 0.9999 · Peg Shield: OK</span>
+            </div>
 
-                <!-- MODULE 1: EXECUTION DESK -->
-                <div class="view-pane active" id="view-exec">
-                    <section class="kpi-strip">
-                        <div class="kpi-tile">
-                            <span class="kpi-label" data-i18n="kpi_pnl">净已实现收益 (Net PnL)</span>
-                            <span class="kpi-value" id="kpi-pnl">$0.0000</span>
-                            <span class="kpi-sub" id="kpi-fees">Fees: $0.0000</span>
-                        </div>
-                        <div class="kpi-tile">
-                            <span class="kpi-label" data-i18n="kpi_win">胜率与盈亏比 (Win / PF)</span>
-                            <span class="kpi-value" id="kpi-winrate">0.0%</span>
-                            <span class="kpi-sub" id="kpi-pf">Profit Factor: 0.00</span>
-                        </div>
-                        <div class="kpi-tile">
-                            <span class="kpi-label" data-i18n="kpi_dd">最大回撤 / 日止损线</span>
-                            <span class="kpi-value" id="kpi-dd">$0.00</span>
-                            <span class="kpi-sub" id="kpi-dd-limit">Limit: $500.00</span>
-                        </div>
-                        <div class="kpi-tile">
-                            <span class="kpi-label" data-i18n="kpi_eff">价差捕获效率 (Capture)</span>
-                            <span class="kpi-value" id="kpi-capture">100.0%</span>
-                            <span class="kpi-sub" id="kpi-counts">0 Filled / 0 Unwind</span>
-                        </div>
-                        <div class="kpi-tile">
-                            <span class="kpi-label" data-i18n="kpi_lat">双腿派单耗时 (Latency)</span>
-                            <span class="kpi-value" id="kpi-latency">0 us</span>
-                            <span class="kpi-sub" id="kpi-avg-latency">Avg: 0 us</span>
-                        </div>
-                        <div class="kpi-tile">
-                            <span class="kpi-label" data-i18n="kpi_guard">风控状态与期现敞口</span>
-                            <span class="kpi-value text-pos" id="kpi-risk-state">ARMED</span>
-                            <span class="kpi-sub" id="kpi-hedges-sub">0 Open Hedges</span>
-                        </div>
-                    </section>
+            <div id="cb-banner" class="banner">
+                <span id="cb-reason">全局风控熔断器已激活，所有自动套利发单已拦截。</span>
+                <button class="btn btn-xs" onclick="resetCircuitBreaker()">解除熔断恢复运行</button>
+            </div>
 
-                    <div class="grid-exec">
-                        <section class="panel">
-                            <div class="panel-header">
-                                <span class="panel-title" data-i18n="panel_pnl">累计净值曲线与动态回撤监控 (USD)</span>
-                                <div class="gateway-strip">
-                                    <button type="button" class="btn btn-xs" id="quick-spatial" data-strategy="spatial">Spatial: ON</button>
-                                    <button type="button" class="btn btn-xs" id="quick-funding" data-strategy="funding_rate">Funding: ON</button>
-                                    <button type="button" class="btn btn-xs" id="quick-triangular" data-strategy="triangular">Triangular: ON</button>
-                                </div>
-                            </div>
-                            <div class="chart-box">
-                                <svg id="pnl-svg" viewBox="0 0 620 165" preserveAspectRatio="none"></svg>
-                            </div>
-                        </section>
+            <main class="workspace">
+                <!-- ================= PORTAL A: TRADING DESK (6 VIEWS) ================= -->
 
-                        <section class="panel">
-                            <div class="panel-header">
-                                <span class="panel-title" data-i18n="panel_scanner">实时多策略可执行机会队列 (L2 VWAP)</span>
-                                <span class="mono text-muted" id="signals-counter">0 scanned</span>
-                            </div>
-                            <div class="table-wrap scroll-box" style="max-height: 185px;">
-                                <table>
-                                    <thead>
-                                        <tr>
-                                            <th>Time</th>
-                                            <th>Strategy</th>
-                                            <th>Executable Route</th>
-                                            <th class="num-right">Net Edge</th>
-                                        </tr>
-                                    </thead>
-                                    <tbody id="tbody-opportunities">
-                                        <tr><td colspan="4" class="empty-row">Scanning live multi-venue L2 books...</td></tr>
-                                    </tbody>
-                                </table>
-                            </div>
-                        </section>
+                <!-- A1: Desk Overview -->
+                <section id="view-desk-overview" class="view-pane active">
+                    <div class="kpi-strip">
+                        <div class="kpi-card">
+                            <div class="kpi-label" data-i18n="k_nav">受保护总净值 (含在途)</div>
+                            <div id="kpi-nav" class="kpi-value cyan-text">$0.00</div>
+                            <div id="kpi-inflight" class="kpi-sub">在途划转: $0.00</div>
+                        </div>
+                        <div class="kpi-card">
+                            <div class="kpi-label" data-i18n="k_pnl">累计净收益 (Net PnL)</div>
+                            <div id="kpi-pnl" class="kpi-value pos">+$0.0000</div>
+                            <div id="kpi-fees" class="kpi-sub">累计手续费: $0.00</div>
+                        </div>
+                        <div class="kpi-card">
+                            <div class="kpi-label" data-i18n="k_win">胜率 / 盈亏比</div>
+                            <div id="kpi-winrate" class="kpi-value">0.0%</div>
+                            <div id="kpi-pf" class="kpi-sub">PF: 0.00 · 捕获率: 100%</div>
+                        </div>
+                        <div class="kpi-card">
+                            <div class="kpi-label" data-i18n="k_decay">50ms 信号存活率</div>
+                            <div id="kpi-decay" class="kpi-value pos">100.0%</div>
+                            <div id="kpi-decay-sub" class="kpi-sub">平均衰减: 0.00 bps</div>
+                        </div>
+                        <div class="kpi-card">
+                            <div class="kpi-label" data-i18n="k_fills">原子成交 / 应急回滚</div>
+                            <div id="kpi-fills" class="kpi-value">0 / 0</div>
+                            <div id="kpi-lat" class="kpi-sub">平均延迟: 0 us</div>
+                        </div>
+                        <div class="kpi-card">
+                            <div class="kpi-label" data-i18n="k_dd">最大回撤 / 风控硬顶</div>
+                            <div id="kpi-dd" class="kpi-value">$0.00</div>
+                            <div id="kpi-dd-cap" class="kpi-sub">日止损上限: $500</div>
+                        </div>
                     </div>
 
-                    <!-- Order & Rollback Blotter with Filters -->
-                    <section class="panel">
-                        <div class="panel-header">
-                            <span class="panel-title" data-i18n="panel_blotter">多腿原子成交与单腿异常回滚台账 (SQLite Blotter)</span>
-                            <div class="gateway-strip">
-                                <select class="form-select" style="width:130px;height:25px;padding:2px 6px;" id="filter-strategy">
-                                    <option value="all">All Strategies</option>
-                                    <option value="spatial">Spatial</option>
-                                    <option value="funding_rate">Funding Carry</option>
-                                    <option value="triangular">Triangular</option>
-                                </select>
-                                <select class="form-select" style="width:120px;height:25px;padding:2px 6px;" id="filter-status">
-                                    <option value="all">All Status</option>
-                                    <option value="filled">Filled</option>
-                                    <option value="rolled_back">Rolled Back</option>
-                                </select>
-                                <a href="/api/admin/export/executions.csv" class="btn btn-xs" data-i18n="export_csv">导出 CSV</a>
-                            </div>
-                        </div>
-                        <div class="table-wrap scroll-box">
-                            <table>
-                                <thead>
-                                    <tr>
-                                        <th>Time</th>
-                                        <th>Strategy</th>
-                                        <th>Status</th>
-                                        <th>Atomic Leg Fills &amp; Emergency Hedge Unwinds</th>
-                                        <th class="num-right">Notional</th>
-                                        <th class="num-right">Fees</th>
-                                        <th class="num-right">Latency</th>
-                                        <th class="num-right">Realized PnL</th>
-                                    </tr>
-                                </thead>
-                                <tbody id="tbody-executions">
-                                    <tr><td colspan="8" class="empty-row">No executions recorded in current filter.</td></tr>
-                                </tbody>
-                            </table>
-                        </div>
-                    </section>
-                </div>
-
-                <!-- MODULE 2: L2 DEPTH LADDER & SPREAD MATRIX -->
-                <div class="view-pane" id="view-depth">
-                    <section class="panel">
-                        <div class="panel-header">
-                            <span class="panel-title" data-i18n="depth_header">多交易所 5 档 L2 深度阶梯与大单 VWAP 冲击测算</span>
-                            <div class="gateway-strip">
-                                <span class="text-muted">Symbol:</span>
-                                <select class="form-select" style="width:130px;height:26px;padding:2px 8px;" id="depth-symbol-select">
-                                    <option value="BTC/USDT">BTC/USDT</option>
-                                    <option value="ETH/USDT">ETH/USDT</option>
-                                    <option value="SOL/USDT">SOL/USDT</option>
-                                    <option value="ETH/BTC">ETH/BTC</option>
-                                </select>
-                                <span class="text-muted">VWAP Test Size ($):</span>
-                                <select class="form-select" style="width:110px;height:26px;padding:2px 8px;" id="depth-size-select">
-                                    <option value="1000">$1,000</option>
-                                    <option value="2500" selected>$2,500</option>
-                                    <option value="10000">$10,000</option>
-                                    <option value="25000">$25,000</option>
-                                </select>
-                            </div>
-                        </div>
-                    </section>
-
-                    <div class="grid-3col" id="l2-ladders-grid">
-                        <!-- Populated dynamically for Binance, OKX, Bybit -->
-                    </div>
-
-                    <div class="grid-2col">
-                        <section class="panel">
-                            <div class="panel-header">
-                                <span class="panel-title" data-i18n="matrix_title">3×3 跨所扣费后净可执行价差矩阵 (Post-Fee Net bps)</span>
-                            </div>
-                            <div class="table-wrap">
-                                <table>
-                                    <thead>
-                                        <tr>
-                                            <th>Buy \ Sell Venue</th>
-                                            <th class="num-right">Sell Binance</th>
-                                            <th class="num-right">Sell OKX</th>
-                                            <th class="num-right">Sell Bybit</th>
-                                        </tr>
-                                    </thead>
-                                    <tbody id="tbody-spread-matrix"></tbody>
-                                </table>
-                            </div>
-                        </section>
-
-                        <section class="panel">
-                            <div class="panel-header">
-                                <span class="panel-title" data-i18n="funding_matrix_title">永续合约资金费率与期现基差全景</span>
-                            </div>
-                            <div class="table-wrap">
-                                <table>
-                                    <thead>
-                                        <tr>
-                                            <th>Venue</th>
-                                            <th>Pair</th>
-                                            <th class="num-right">Mark / Index</th>
-                                            <th class="num-right">Basis</th>
-                                            <th class="num-right">8h Rate</th>
-                                            <th class="num-right">Annual APR</th>
-                                        </tr>
-                                    </thead>
-                                    <tbody id="tbody-funding"></tbody>
-                                </table>
-                            </div>
-                        </section>
-                    </div>
-                </div>
-
-                <!-- MODULE 3: HEDGED POSITIONS LIFECYCLE & INVENTORY REBALANCER -->
-                <div class="view-pane" id="view-positions">
-                    <section class="panel">
-                        <div class="panel-header">
-                            <span class="panel-title" data-i18n="pos_lifecycle_title">期现套利活跃对冲持仓生命周期管理 (Spot Long + Perp Short)</span>
-                            <button type="button" class="btn btn-xs btn-primary" id="btn-settle-funding" data-i18n="btn_settle_funding">立即结算一次 8h 资金费收益</button>
-                        </div>
-                        <div class="table-wrap">
-                            <table>
-                                <thead>
-                                    <tr>
-                                        <th>Venue / Pair</th>
-                                        <th>Status</th>
-                                        <th class="num-right">Hedged Qty</th>
-                                        <th class="num-right">Entry Spot / Perp</th>
-                                        <th class="num-right">Live Spot / Perp</th>
-                                        <th class="num-right">Live APR</th>
-                                        <th class="num-right">Basis MTM</th>
-                                        <th class="num-right">Accrued Funding</th>
-                                        <th class="num-right">Net PnL</th>
-                                        <th class="num-right">Action</th>
-                                    </tr>
-                                </thead>
-                                <tbody id="tbody-positions">
-                                    <tr><td colspan="10" class="empty-row">No active or closed Spot-Perp hedged positions yet.</td></tr>
-                                </tbody>
-                            </table>
-                        </div>
-                    </section>
-
-                    <div class="grid-2col">
-                        <section class="panel">
-                            <div class="panel-header">
-                                <span class="panel-title" data-i18n="skew_title">跨交易所资产分布偏斜度监控 (Inventory Skew)</span>
-                                <span class="mono text-muted">Yellow=Binance · Cyan=OKX · Green=Bybit</span>
-                            </div>
-                            <div class="table-wrap">
-                                <table>
-                                    <thead>
-                                        <tr>
-                                            <th>Asset</th>
-                                            <th class="num-right">Total Holdings</th>
-                                            <th style="width:180px;">Venue Share Distribution</th>
-                                            <th>Binance / OKX / Bybit %</th>
-                                            <th>Status</th>
-                                        </tr>
-                                    </thead>
-                                    <tbody id="tbody-skew"></tbody>
-                                </table>
-                            </div>
-                        </section>
-
-                        <section class="panel">
-                            <div class="panel-header">
-                                <span class="panel-title" data-i18n="rebal_plan_title">自动再平衡划转建议与账户资金明细</span>
-                                <span class="mono text-muted" id="total-equity-caption">Equity: $0</span>
-                            </div>
-                            <div class="panel-body">
-                                <div id="rebalance-recs-box"></div>
-                                <div class="table-wrap">
-                                    <table>
-                                        <thead>
-                                            <tr>
-                                                <th>Venue</th>
-                                                <th class="num-right">USDT</th>
-                                                <th class="num-right">BTC</th>
-                                                <th class="num-right">ETH</th>
-                                                <th class="num-right">SOL</th>
-                                                <th class="num-right">Est. Equity</th>
-                                            </tr>
-                                        </thead>
-                                        <tbody id="tbody-wallets"></tbody>
-                                    </table>
-                                </div>
-                            </div>
-                        </section>
-                    </div>
-                </div>
-
-                <!-- MODULE 4: STRATEGY ENGINE CONFIG -->
-                <div class="view-pane" id="view-strategies">
-                    <div class="grid-3col">
-                        <section class="panel">
-                            <div class="panel-header">
-                                <span class="panel-title">Cross-CEX Spatial Engine</span>
-                                <label class="mono"><input type="checkbox" id="cfg-spatial-enabled"> Enabled</label>
-                            </div>
-                            <div class="panel-body">
-                                <div class="form-field"><label class="form-label">Min Net Spread (bps)</label><input class="form-input" id="cfg-spatial-min-bps"></div>
-                                <div class="form-field"><label class="form-label">Target Order Notional (USD)</label><input class="form-input" id="cfg-spatial-notional"></div>
-                                <div class="form-field"><label class="form-label">Slippage Reserve Buffer (bps)</label><input class="form-input" id="cfg-spatial-slip"></div>
-                                <div class="form-field"><label class="form-label">Min L2 Depth Coverage Ratio (x)</label><input class="form-input" id="cfg-spatial-depth"></div>
-                                <div class="form-field"><label class="form-label">Inventory Skew Spread Bias (bps)</label><input class="form-input" id="cfg-spatial-skew"></div>
-                                <div class="form-field"><label class="form-label">Universe Symbols (CSV)</label><input class="form-input" id="cfg-spatial-symbols"></div>
-                            </div>
-                        </section>
-
-                        <section class="panel">
-                            <div class="panel-header">
-                                <span class="panel-title">Spot-Perp Funding Lifecycle</span>
-                                <label class="mono"><input type="checkbox" id="cfg-funding-enabled"> Enabled</label>
-                            </div>
-                            <div class="panel-body">
-                                <div class="form-field"><label class="form-label">Min Entry 8h Funding Rate (bps)</label><input class="form-input" id="cfg-funding-min-bps"></div>
-                                <div class="form-field"><label class="form-label">Min Entry Annualized APR (%)</label><input class="form-input" id="cfg-funding-apr"></div>
-                                <div class="form-field"><label class="form-label">Auto-Exit Unwind APR Threshold (%)</label><input class="form-input" id="cfg-funding-exit-apr"></div>
-                                <div class="form-field"><label class="form-label">Max Adverse Entry Basis (bps)</label><input class="form-input" id="cfg-funding-basis"></div>
-                                <div class="form-field"><label class="form-label">Target Hedge Notional (USD)</label><input class="form-input" id="cfg-funding-notional"></div>
-                                <div class="form-field"><label class="form-label">Max Concurrent Open Positions</label><input class="form-input" type="number" id="cfg-funding-max-pos"></div>
-                                <div class="form-field"><label class="form-label">Perp Symbols (CSV)</label><input class="form-input" id="cfg-funding-symbols"></div>
-                            </div>
-                        </section>
-
-                        <section class="panel">
-                            <div class="panel-header">
-                                <span class="panel-title">Intra-CEX Triangular Cycles</span>
-                                <label class="mono"><input type="checkbox" id="cfg-tri-enabled"> Enabled</label>
-                            </div>
-                            <div class="panel-body">
-                                <div class="form-field"><label class="form-label">Min 3-Leg Net Profit (bps)</label><input class="form-input" id="cfg-tri-min-bps"></div>
-                                <div class="form-field"><label class="form-label">Cycle Quote Capital (USD)</label><input class="form-input" id="cfg-tri-notional"></div>
-                                <div class="table-wrap">
-                                    <table>
-                                        <thead><tr><th>Cycle</th><th>3-Leg Path</th><th></th></tr></thead>
-                                        <tbody id="tbody-tri-cycles"></tbody>
-                                    </table>
-                                </div>
-                                <div class="form-grid">
-                                    <input class="form-input" id="new-cycle-a" placeholder="Asset A (BTC)">
-                                    <input class="form-input" id="new-cycle-b" placeholder="Asset B (SOL)">
-                                </div>
-                                <button type="button" class="btn btn-xs" id="btn-add-cycle">+ Add USDT Triangular Route</button>
-                            </div>
-                        </section>
-                    </div>
                     <div class="panel">
                         <div class="panel-header">
-                            <span class="text-muted">All parameter updates hot-reload atomically into the running Tokio strategy loop and persist to runtime_config.toml.</span>
-                            <button type="button" class="btn btn-success" id="btn-save-strategies">Save &amp; Hot-Apply Strategy Engine Config</button>
+                            <span class="panel-title" data-i18n="p_drills">作战演练与故障注入台 (真实引擎执行验证)</span>
+                            <div class="topbar-controls">
+                                <button class="btn btn-xs" onclick="injectScenario('spatial')">注入跨所价差 (ETH 38bps)</button>
+                                <button class="btn btn-xs" onclick="injectScenario('funding')">注入高资金费率 (SOL 74% APR)</button>
+                                <button class="btn btn-xs" onclick="injectScenario('triangular')">注入三角错价 (ETH/BTC 45bps)</button>
+                                <button class="btn btn-xs btn-danger" onclick="injectScenario('rollback')">演练单腿故障与自动回滚</button>
+                                <button class="btn btn-xs btn-danger" onclick="injectScenario('frozen_wallet_trap')">演练 220bps 假价差黑天鹅拦截</button>
+                            </div>
                         </div>
                     </div>
-                </div>
 
-                <!-- MODULE 5: RISK GUARDRAILS, ALERTS & WEBHOOKS -->
-                <div class="view-pane" id="view-risk">
-                    <div class="grid-2col">
-                        <section class="panel">
-                            <div class="panel-header"><span class="panel-title">Pre-Trade Risk &amp; Daily Drawdown Kill-Switch</span></div>
-                            <div class="panel-body">
-                                <div class="form-grid">
-                                    <div class="form-field"><label class="form-label">Max Single-Order Notional ($)</label><input class="form-input" id="risk-max-order"></div>
-                                    <div class="form-field"><label class="form-label">Max Aggregate Perp Exposure ($)</label><input class="form-input" id="risk-max-exp"></div>
-                                    <div class="form-field"><label class="form-label">Max Daily Drawdown Stop-Loss ($)</label><input class="form-input" id="risk-daily-dd"></div>
-                                    <div class="form-field"><label class="form-label">Max Single-Venue Asset Skew (%)</label><input class="form-input" id="risk-max-skew"></div>
-                                    <div class="form-field"><label class="form-label">Max Book Staleness (ms)</label><input class="form-input" type="number" id="risk-staleness"></div>
-                                    <div class="form-field"><label class="form-label">Circuit Breaker Consecutive Fails</label><input class="form-input" type="number" id="risk-max-fails"></div>
-                                    <div class="form-field"><label class="form-label">Route Cooldown Window (ms)</label><input class="form-input" type="number" id="risk-cooldown"></div>
-                                    <div class="form-field"><label class="form-label">Fault-Test Leg Failure Rate (0~1)</label><input class="form-input" id="risk-sim-fail"></div>
-                                </div>
-                                <div style="display:flex;justify-content:flex-end;">
-                                    <button type="button" class="btn btn-success" id="btn-save-risk">Save &amp; Hot-Apply Risk Guardrails</button>
-                                </div>
-                            </div>
-                        </section>
-
-                        <section class="panel">
+                    <div class="grid-chart">
+                        <div class="panel">
                             <div class="panel-header">
-                                <span class="panel-title">Webhook Alert Channels (Feishu / Slack / Telegram)</span>
-                                <button type="button" class="btn btn-xs" id="btn-test-alert">Send Test Alert</button>
+                                <span class="panel-title" data-i18n="p_curve">累计已实现净收益曲线 (USD)</span>
+                                <span id="chart-meta" class="panel-meta">0 samples</span>
                             </div>
                             <div class="panel-body">
-                                <div class="form-grid">
-                                    <div class="form-field span-2"><label class="form-label">Feishu / Lark Bot Webhook URL</label><input class="form-input" id="alert-feishu" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."></div>
-                                    <div class="form-field span-2"><label class="form-label">Slack / Discord Incoming Webhook URL</label><input class="form-input" id="alert-slack" placeholder="https://hooks.slack.com/services/..."></div>
-                                    <div class="form-field"><label class="form-label">Telegram Bot Token</label><input class="form-input" type="password" id="alert-tg-token" placeholder="123456:ABC-DEF..."></div>
-                                    <div class="form-field"><label class="form-label">Telegram Chat ID</label><input class="form-input" id="alert-tg-chat" placeholder="-100123456789"></div>
-                                </div>
-                                <div style="display:flex;justify-content:space-between;align-items:center;">
-                                    <label class="mono"><input type="checkbox" id="alert-enabled" checked> Enable Alert Push</label>
-                                    <button type="button" class="btn btn-primary" id="btn-save-alerts">Save Webhook Settings</button>
-                                </div>
-                            </div>
-                        </section>
-                    </div>
-
-                    <section class="panel">
-                        <div class="panel-header">
-                            <span class="panel-title">System Risk &amp; Execution Alert Center (SQLite Persisted)</span>
-                            <button type="button" class="btn btn-xs" id="btn-ack-alerts">Mark All Read</button>
-                        </div>
-                        <div class="table-wrap scroll-box" style="max-height: 230px;">
-                            <table>
-                                <thead><tr><th>Time</th><th>Severity</th><th>Category</th><th>Title &amp; Diagnostic Detail</th></tr></thead>
-                                <tbody id="tbody-alerts">
-                                    <tr><td colspan="4" class="empty-row">No risk alerts triggered.</td></tr>
-                                </tbody>
-                            </table>
-                        </div>
-                    </section>
-                </div>
-
-                <!-- MODULE 6: EXCHANGE GATEWAYS, DB, WALLET OPS & SANDBOX -->
-                <div class="view-pane" id="view-gateways">
-                    <section class="panel">
-                        <div class="panel-header"><span class="panel-title">Global Execution &amp; Market Data Feed Plane</span></div>
-                        <div class="panel-body">
-                            <div class="form-grid">
-                                <div class="form-field">
-                                    <label class="form-label">Execution Mode</label>
-                                    <select class="form-select" id="cfg-exec-mode">
-                                        <option value="paper">paper — Virtual L2 VWAP Matching (Zero Capital Risk)</option>
-                                        <option value="live">live — Authenticated Exchange REST Execution (Requires API Vault)</option>
-                                    </select>
-                                </div>
-                                <div class="form-field">
-                                    <label class="form-label">Market Feed Mode</label>
-                                    <select class="form-select" id="cfg-feed-mode">
-                                        <option value="hybrid_auto">hybrid_auto — Native Live WS Priority + Geo-Fallback</option>
-                                        <option value="live">live — Strict 100% Native Exchange WebSockets (0% Synthetic)</option>
-                                        <option value="simulated">simulated — Deterministic Offline Microstructure</option>
-                                    </select>
-                                </div>
-                                <div class="form-field span-2">
-                                    <label class="form-label">Global Subscribed Symbols (CSV)</label>
-                                    <input class="form-input" id="cfg-global-symbols">
+                                <div class="chart-box">
+                                    <svg id="pnl-svg" viewBox="0 0 640 175" preserveAspectRatio="none" style="width:100%;height:100%;">
+                                        <line x1="0" y1="88" x2="640" y2="88" stroke="hsl(218, 15%, 18%)" stroke-dasharray="4 4" />
+                                        <path id="pnl-area" d="" fill="hsla(199, 84%, 54%, 0.12)" />
+                                        <path id="pnl-line" d="" fill="none" stroke="hsl(199, 84%, 54%)" stroke-width="2" />
+                                    </svg>
                                 </div>
                             </div>
                         </div>
-                    </section>
 
-                    <div class="grid-3col">
-                        <section class="panel">
-                            <div class="panel-header"><span class="panel-title">Binance Gateway</span><label class="mono"><input type="checkbox" id="ex-binance-enabled"> Active</label></div>
-                            <div class="panel-body">
-                                <div class="form-grid">
-                                    <div class="form-field"><label class="form-label">Spot Maker (bps)</label><input class="form-input" id="ex-binance-maker"></div>
-                                    <div class="form-field"><label class="form-label">Spot Taker (bps)</label><input class="form-input" id="ex-binance-taker"></div>
-                                    <div class="form-field span-2"><label class="form-label">Perp Taker (bps)</label><input class="form-input" id="ex-binance-perp"></div>
-                                    <div class="form-field span-2"><label class="form-label">Spot WS Endpoint</label><input class="form-input" id="ex-binance-spot-ws"></div>
-                                    <div class="form-field span-2"><label class="form-label">REST Endpoint</label><input class="form-input" id="ex-binance-rest"></div>
-                                </div>
-                            </div>
-                        </section>
-
-                        <section class="panel">
-                            <div class="panel-header"><span class="panel-title">OKX Gateway</span><label class="mono"><input type="checkbox" id="ex-okx-enabled"> Active</label></div>
-                            <div class="panel-body">
-                                <div class="form-grid">
-                                    <div class="form-field"><label class="form-label">Spot Maker (bps)</label><input class="form-input" id="ex-okx-maker"></div>
-                                    <div class="form-field"><label class="form-label">Spot Taker (bps)</label><input class="form-input" id="ex-okx-taker"></div>
-                                    <div class="form-field span-2"><label class="form-label">Perp Taker (bps)</label><input class="form-input" id="ex-okx-perp"></div>
-                                    <div class="form-field span-2"><label class="form-label">V5 Public WS Endpoint</label><input class="form-input" id="ex-okx-spot-ws"></div>
-                                    <div class="form-field span-2"><label class="form-label">V5 REST Endpoint</label><input class="form-input" id="ex-okx-rest"></div>
-                                </div>
-                            </div>
-                        </section>
-
-                        <section class="panel">
-                            <div class="panel-header"><span class="panel-title">Bybit Gateway</span><label class="mono"><input type="checkbox" id="ex-bybit-enabled"> Active</label></div>
-                            <div class="panel-body">
-                                <div class="form-grid">
-                                    <div class="form-field"><label class="form-label">Spot Maker (bps)</label><input class="form-input" id="ex-bybit-maker"></div>
-                                    <div class="form-field"><label class="form-label">Spot Taker (bps)</label><input class="form-input" id="ex-bybit-taker"></div>
-                                    <div class="form-field span-2"><label class="form-label">Perp Taker (bps)</label><input class="form-input" id="ex-bybit-perp"></div>
-                                    <div class="form-field span-2"><label class="form-label">V5 Spot WS Endpoint</label><input class="form-input" id="ex-bybit-spot-ws"></div>
-                                    <div class="form-field span-2"><label class="form-label">V5 REST Endpoint</label><input class="form-input" id="ex-bybit-rest"></div>
-                                </div>
-                            </div>
-                        </section>
-                    </div>
-
-                    <div style="display:flex;justify-content:flex-end;">
-                        <button type="button" class="btn btn-success" id="btn-save-exchanges">Save Gateways, Fees &amp; Feed Configuration</button>
-                    </div>
-
-                    <div class="grid-2col">
-                        <!-- API Key Vault -->
-                        <section class="panel">
+                        <div class="panel">
                             <div class="panel-header">
-                                <span class="panel-title">Encrypted In-Memory API Credentials Vault</span>
-                                <span class="mono text-muted" id="creds-summary-badge">Masked Only</span>
+                                <span class="panel-title" data-i18n="p_inst_live">运行中策略实例矩阵 (Canary / Shadow / Live)</span>
+                                <button class="btn btn-xs" onclick="switchPortal('admin');switchView('adm-instances');">管理实例 →</button>
                             </div>
-                            <div class="panel-body">
-                                <div class="form-grid">
-                                    <div class="form-field"><label class="form-label">Binance Key <span id="cred-tag-binance" class="tag">UNSET</span></label><input class="form-input" type="password" id="cred-binance-key" placeholder="BINANCE_API_KEY"></div>
-                                    <div class="form-field"><label class="form-label">Binance Secret</label><input class="form-input" type="password" id="cred-binance-secret" placeholder="BINANCE_API_SECRET"></div>
-                                    <div class="form-field"><label class="form-label">OKX Key <span id="cred-tag-okx" class="tag">UNSET</span></label><input class="form-input" type="password" id="cred-okx-key" placeholder="OKX_API_KEY"></div>
-                                    <div class="form-field"><label class="form-label">OKX Secret / Passphrase</label>
-                                        <div style="display:flex;gap:6px;">
-                                            <input class="form-input" type="password" id="cred-okx-secret" placeholder="SECRET">
-                                            <input class="form-input" type="password" id="cred-okx-pass" placeholder="PASSPHRASE">
-                                        </div>
-                                    </div>
-                                    <div class="form-field"><label class="form-label">Bybit Key <span id="cred-tag-bybit" class="tag">UNSET</span></label><input class="form-input" type="password" id="cred-bybit-key" placeholder="BYBIT_API_KEY"></div>
-                                    <div class="form-field"><label class="form-label">Bybit Secret</label><input class="form-input" type="password" id="cred-bybit-secret" placeholder="BYBIT_API_SECRET"></div>
-                                </div>
-                                <div style="display:flex;justify-content:flex-end;">
-                                    <button type="button" class="btn btn-primary" id="btn-save-creds">Update API Credentials Vault</button>
-                                </div>
-                            </div>
-                        </section>
-
-                        <!-- Paper Account Ops & Stress-Test Drill Sandbox -->
-                        <section class="panel">
-                            <div class="panel-header"><span class="panel-title">Account Capital Allocation &amp; Fault-Drill Sandbox</span></div>
-                            <div class="panel-body">
-                                <div class="form-grid">
-                                    <div class="form-field">
-                                        <label class="form-label">Venue / Asset</label>
-                                        <div style="display:flex;gap:6px;">
-                                            <select class="form-select" id="adj-exchange"><option value="binance">Binance</option><option value="okx">OKX</option><option value="bybit">Bybit</option></select>
-                                            <select class="form-select" id="adj-asset"><option value="USDT">USDT</option><option value="BTC">BTC</option><option value="ETH">ETH</option><option value="SOL">SOL</option></select>
-                                        </div>
-                                    </div>
-                                    <div class="form-field">
-                                        <label class="form-label">Set Balance &amp; Apply</label>
-                                        <div style="display:flex;gap:6px;">
-                                            <input class="form-input" id="adj-amount" value="50000">
-                                            <button type="button" class="btn btn-primary" id="btn-set-balance">Set</button>
-                                        </div>
-                                    </div>
-                                </div>
-                                <div class="gateway-strip" style="padding-top:4px;">
-                                    <button type="button" class="btn btn-xs" id="btn-reset-wallets">Reset All Wallets</button>
-                                    <button type="button" class="btn btn-xs btn-danger" id="btn-clear-telemetry">Reset PnL Ledger</button>
-                                </div>
-                                <div style="border-top:1px solid var(--border-subtle);padding-top:8px;">
-                                    <div class="form-label" style="margin-bottom:6px;">QA Stress-Test &amp; Fault-Injection Drills (Paper Mode Sandbox):</div>
-                                    <div class="gateway-strip">
-                                        <button type="button" class="btn btn-xs" id="btn-sim-spatial">Drill: Spatial Dislocation</button>
-                                        <button type="button" class="btn btn-xs" id="btn-sim-funding">Drill: Open Funding Hedge</button>
-                                        <button type="button" class="btn btn-xs" id="btn-sim-triangular">Drill: Triangular Cycle</button>
-                                        <button type="button" class="btn btn-xs btn-warning" id="btn-sim-rollback">Drill: Leg-2 Fault &amp; Rollback</button>
-                                    </div>
-                                </div>
-                            </div>
-                        </section>
-                    </div>
-
-                    <!-- Admin Auth, TOML Snapshot & SQLite Audit Trail -->
-                    <div class="grid-2col">
-                        <section class="panel">
-                            <div class="panel-header">
-                                <span class="panel-title">Runtime TOML Configuration &amp; Admin Token</span>
-                                <div class="gateway-strip">
-                                    <input class="form-input" style="width:165px;height:24px;" type="password" id="admin-token-input" placeholder="X-Admin-Token">
-                                    <button type="button" class="btn btn-xs" id="btn-save-token">Auth</button>
-                                    <button type="button" class="btn btn-xs btn-danger" id="btn-factory-reset">Factory Reset</button>
-                                </div>
-                            </div>
-                            <div class="panel-body">
-                                <textarea class="form-textarea" id="toml-raw-editor" spellcheck="false"></textarea>
-                                <div style="display:flex;justify-content:space-between;align-items:center;">
-                                    <span class="mono text-muted" id="auth-status-badge">OPEN OPERATOR</span>
-                                    <button type="button" class="btn btn-primary" id="btn-import-toml">Validate &amp; Hot-Import TOML</button>
-                                </div>
-                            </div>
-                        </section>
-
-                        <section class="panel">
-                            <div class="panel-header">
-                                <span class="panel-title">SQLite Configuration &amp; Operations Audit Log</span>
-                                <button type="button" class="btn btn-xs" id="btn-refresh-admin">Refresh</button>
-                            </div>
-                            <div class="table-wrap scroll-box" style="max-height:285px;">
+                            <div class="panel-body flush table-scroll" style="max-height:220px;">
                                 <table>
-                                    <thead><tr><th>Time</th><th>Ver</th><th>Domain</th><th>Operation Summary</th></tr></thead>
-                                    <tbody id="tbody-audit"></tbody>
+                                    <thead>
+                                        <tr><th>实例</th><th>阶段</th><th class="num">成交 / 影子</th><th class="num">已实现盈亏</th></tr>
+                                    </thead>
+                                    <tbody id="desk-instances-tbody"></tbody>
                                 </table>
                             </div>
-                        </section>
+                        </div>
                     </div>
-                </div>
+
+                    <div class="panel">
+                        <div class="panel-header">
+                            <span class="panel-title" data-i18n="p_opps">实时净正套利信号扫描器 (扣除 VIP 费率 + 滑点 + 库存偏斜纠偏)</span>
+                            <span id="opps-meta" class="panel-meta">0 detected</span>
+                        </div>
+                        <div class="panel-body flush table-scroll" style="max-height:240px;">
+                            <table>
+                                <thead>
+                                    <tr><th>时间</th><th>策略</th><th>执行路径摘要</th><th class="num">毛利 (bps)</th><th class="num">成本 (bps)</th><th class="num">净利 (bps)</th><th class="num">名义本金</th><th class="num">预期净赚</th></tr>
+                                </thead>
+                                <tbody id="opps-tbody"></tbody>
+                            </table>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- A2: Market Matrix & WS Shards -->
+                <section id="view-desk-market" class="view-pane">
+                    <div class="grid-2">
+                        <div class="panel">
+                            <div class="panel-header">
+                                <span class="panel-title">WebSocket 动态连接分片与带宽治理实时拓扑</span>
+                                <span id="ws-gov-meta" class="panel-meta"></span>
+                            </div>
+                            <div class="panel-body flush table-scroll">
+                                <table>
+                                    <thead>
+                                        <tr><th>分片 ID</th><th>交易所</th><th class="num">流数量</th><th class="num">订阅分批</th><th class="num">预估带宽</th><th>原生订阅频道示例</th></tr>
+                                    </thead>
+                                    <tbody id="ws-shards-tbody"></tbody>
+                                </table>
+                            </div>
+                        </div>
+                        <div class="panel">
+                            <div class="panel-header">
+                                <span class="panel-title">永续合约资金费率与基差矩阵</span>
+                            </div>
+                            <div class="panel-body flush table-scroll">
+                                <table>
+                                    <thead>
+                                        <tr><th>标的</th><th>交易所</th><th class="num">费率 (bps)</th><th class="num">折算年化</th><th class="num">标记价</th><th>数据源</th></tr>
+                                    </thead>
+                                    <tbody id="funding-tbody"></tbody>
+                                </table>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="panel">
+                        <div class="panel-header">
+                            <span class="panel-title">多交易所实时盘口与买卖深度扫描表</span>
+                        </div>
+                        <div class="panel-body flush table-scroll">
+                            <table>
+                                <thead>
+                                    <tr><th>标的</th><th>类型</th><th>交易所</th><th class="num">买一 (Bid)</th><th class="num">卖一 (Ask)</th><th class="num">盘口点差</th><th class="num">5档买深 ($)</th><th class="num">5档卖深 ($)</th><th>数据源</th></tr>
+                                </thead>
+                                <tbody id="books-tbody"></tbody>
+                            </table>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- A3: Derivatives & Hedges -->
+                <section id="view-desk-derivatives" class="view-pane">
+                    <div class="panel">
+                        <div class="panel-header">
+                            <span class="panel-title">期现 / UTA 衍生品对冲头寸生命周期监控 (含强平距离与 ADL 指示灯)</span>
+                            <button class="btn btn-xs btn-primary" onclick="settleFundingCycle()">模拟结算一次资金费率周期</button>
+                        </div>
+                        <div class="panel-body flush table-scroll">
+                            <table>
+                                <thead>
+                                    <tr><th>交易所 / 标的</th><th>状态</th><th class="num">对冲数量</th><th class="num">杠杆 / 保证金率</th><th class="num">距强平距离</th><th>ADL 队列</th><th class="num">回本天数</th><th class="num">当前年化</th><th class="num">累计收息</th><th class="num">净收益</th><th>操作</th></tr>
+                                </thead>
+                                <tbody id="positions-tbody"></tbody>
+                            </table>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- A4: OMS, Dust & Blotter -->
+                <section id="view-desk-oms" class="view-pane">
+                    <div class="grid-2">
+                        <div class="panel">
+                            <div class="panel-header">
+                                <span class="panel-title">碎股与精度尾差账本 (Residual Dust Sweeper)</span>
+                                <button class="btn btn-xs btn-success" onclick="sweepDust()">一键归集达标碎股 → USDT</button>
+                            </div>
+                            <div class="panel-body flush table-scroll" style="max-height:220px;">
+                                <table>
+                                    <thead>
+                                        <tr><th>交易所</th><th>资产</th><th class="num">碎股数量</th><th class="num">估值 ($)</th><th>可归集 (≥$5)</th></tr>
+                                    </thead>
+                                    <tbody id="dust-tbody"></tbody>
+                                </table>
+                            </div>
+                        </div>
+                        <div class="panel">
+                            <div class="panel-header">
+                                <span class="panel-title">有向图自动发现三角套利闭环 (Auto-Graph Triangles)</span>
+                            </div>
+                            <div class="panel-body flush table-scroll" style="max-height:220px;">
+                                <table>
+                                    <thead>
+                                        <tr><th>闭环名称</th><th>锚定币</th><th>Leg 1</th><th>Leg 2</th><th>Leg 3</th></tr>
+                                    </thead>
+                                    <tbody id="triangles-tbody"></tbody>
+                                </table>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="panel">
+                        <div class="panel-header">
+                            <span class="panel-title">SQLite 持久化成交与回滚审计流水 (Execution Blotter)</span>
+                            <div class="topbar-controls">
+                                <a class="btn btn-xs" href="/api/admin/export/executions.csv" target="_blank">导出 CSV</a>
+                            </div>
+                        </div>
+                        <div class="panel-body flush table-scroll">
+                            <table>
+                                <thead>
+                                    <tr><th>时间</th><th>策略</th><th>状态</th><th>执行摘要</th><th class="num">名义本金</th><th class="num">手续费</th><th class="num">已实现净利</th><th class="num">耗时</th></tr>
+                                </thead>
+                                <tbody id="execs-tbody"></tbody>
+                            </table>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- A5: PnL Waterfall & Alpha Decay -->
+                <section id="view-desk-waterfall" class="view-pane">
+                    <div class="panel">
+                        <div class="panel-header">
+                            <span class="panel-title">机构级收益瀑布归因分解 (PnL Waterfall Attribution)</span>
+                        </div>
+                        <div class="panel-body">
+                            <div id="waterfall-cards" class="waterfall-grid"></div>
+                        </div>
+                    </div>
+
+                    <div class="grid-2">
+                        <div class="panel">
+                            <div class="panel-header"><span class="panel-title">按策略 / 币对 / 交易所净收益贡献</span></div>
+                            <div class="panel-body flush table-scroll">
+                                <table>
+                                    <thead><tr><th>归因维度</th><th>名称</th><th class="num">已实现净收益 (USD)</th></tr></thead>
+                                    <tbody id="attribution-tbody"></tbody>
+                                </table>
+                            </div>
+                        </div>
+                        <div class="panel">
+                            <div class="panel-header"><span class="panel-title">信号触发后 50ms / 150ms 盘口 Alpha 衰减实测</span></div>
+                            <div class="panel-body flush table-scroll">
+                                <table>
+                                    <thead><tr><th>标的 / 路径</th><th class="num">触发净利</th><th class="num">50ms 后</th><th class="num">150ms 后</th><th>50ms 存活</th></tr></thead>
+                                    <tbody id="decay-tbody"></tbody>
+                                </table>
+                            </div>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- A6: Black-Swan Shields & Alerts -->
+                <section id="view-desk-shields" class="view-pane">
+                    <div class="panel">
+                        <div class="panel-header">
+                            <span class="panel-title">5 重黑天鹅主动防御盾牌 (Black-Swan Active Defense Shields)</span>
+                            <div class="topbar-controls">
+                                <button class="btn btn-xs" onclick="toggleVenueIsolation('bybit')">切换 Bybit 单所隔离演练</button>
+                            </div>
+                        </div>
+                        <div class="panel-body">
+                            <div id="shields-grid" class="grid-3"></div>
+                        </div>
+                    </div>
+
+                    <div class="grid-2">
+                        <div class="panel">
+                            <div class="panel-header">
+                                <span class="panel-title">风控引擎实时拦截日志</span>
+                            </div>
+                            <div class="panel-body flush table-scroll">
+                                <table>
+                                    <thead><tr><th>时间</th><th>策略</th><th>路由</th><th>拦截原因</th></tr></thead>
+                                    <tbody id="risk-rejects-tbody"></tbody>
+                                </table>
+                            </div>
+                        </div>
+                        <div class="panel">
+                            <div class="panel-header">
+                                <span class="panel-title">系统告警中心 (SQLite &amp; Webhooks)</span>
+                                <button class="btn btn-xs" onclick="ackAllAlerts()">全部已读</button>
+                            </div>
+                            <div class="panel-body flush table-scroll">
+                                <table>
+                                    <thead><tr><th>时间</th><th>级别</th><th>标题</th><th>详情</th></tr></thead>
+                                    <tbody id="alerts-tbody"></tbody>
+                                </table>
+                            </div>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- ================= PORTAL B: ADMIN CONTROL CONSOLE (9 VIEWS) ================= -->
+
+                <!-- B1: 3-Step Onboarding Wizard & Preset Marketplace -->
+                <section id="view-adm-wizard" class="view-pane">
+                    <div class="panel">
+                        <div class="panel-header">
+                            <span class="panel-title">3 步快速开箱向导 (3-Step Guided Onboarding)</span>
+                            <span class="tag tag-warning">零配置门槛 · 开箱即用</span>
+                        </div>
+                        <div class="panel-body">
+                            <div class="wizard-steps">
+                                <div class="step-card">
+                                    <span class="step-num">STEP 1 · 接入账户与费率校准</span>
+                                    <strong>配置交易所子账户或统一账户 (UTA)</strong>
+                                    <span class="muted">支持本地模拟盘、交易所官方测试网或主网实盘；一键校准服务器 NTP 时钟偏移与 VIP 负返佣费率。</span>
+                                    <div><button class="btn btn-xs btn-admin" onclick="switchView('adm-accounts')">前往多账户金库 →</button></div>
+                                </div>
+                                <div class="step-card">
+                                    <span class="step-num">STEP 2 · 勾选套利币对与深度档位</span>
+                                    <strong>精细化币对×账户×深度规则矩阵</strong>
+                                    <span class="muted">主流币选 BBO 极速流省带宽，山寨币选 L2Top20 防滑点；未启用币对自动退订释放连接额度。</span>
+                                    <div><button class="btn btn-xs btn-admin" onclick="switchView('adm-rules')">配置币对规则矩阵 →</button></div>
+                                </div>
+                                <div class="step-card">
+                                    <span class="step-num">STEP 3 · 一键挂载预设模板灰度观察</span>
+                                    <strong>ShadowPaper 影子跟盘 → Canary → 实盘</strong>
+                                    <span class="muted">先在 100% 真实行情下测算 50ms 信号存活率，确认正期望后再小额灰度晋升正式实盘。</span>
+                                    <div><button class="btn btn-xs btn-admin" onclick="switchView('adm-instances')">管理策略灰度阶段 →</button></div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="panel">
+                        <div class="panel-header">
+                            <span class="panel-title">机构级策略预设模板广场 (1-Click Preset Marketplace)</span>
+                        </div>
+                        <div class="panel-body">
+                            <div id="presets-grid" class="grid-2"></div>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- B2: Multi-Account & Sub-Account Registry -->
+                <section id="view-adm-accounts" class="view-pane">
+                    <div class="panel">
+                        <div class="panel-header">
+                            <span class="panel-title">多交易所多子账户注册表 (AES-256-GCM 加密存储 · UTA 统一账户 · NTP 时钟校准)</span>
+                        </div>
+                        <div class="panel-body flush table-scroll">
+                            <table>
+                                <thead>
+                                    <tr><th>账户 ID</th><th>名称 / 交易所</th><th>环境</th><th>保证金模式</th><th>VIP / 平台币抵扣</th><th class="num">现货 Maker/Taker</th><th class="num">合约 Maker/Taker</th><th>健康 / 时钟偏移</th><th>操作</th></tr>
+                                </thead>
+                                <tbody id="accounts-tbody"></tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    <div class="panel">
+                        <div class="panel-header">
+                            <span class="panel-title">新增或更新交易账户 / 子账户 (SuperAdmin 专属权限)</span>
+                        </div>
+                        <div class="panel-body">
+                            <div class="form-grid">
+                                <div class="field"><label>账户唯一 ID (如 bn-sub-02)</label><input id="acc-id" type="text" value="bn-sub-02" /></div>
+                                <div class="field"><label>显示名称</label><input id="acc-label" type="text" value="Binance Altcoin Sub-02" /></div>
+                                <div class="field"><label>所属交易所</label>
+                                    <select id="acc-ex"><option value="binance">Binance</option><option value="okx">OKX</option><option value="bybit">Bybit</option></select>
+                                </div>
+                                <div class="field"><label>运行环境</label>
+                                    <select id="acc-env"><option value="local_paper">LocalPaper (本地模拟盘)</option><option value="exchange_testnet">ExchangeTestnet (官方测试网)</option><option value="mainnet">Mainnet (正式主网)</option></select>
+                                </div>
+                                <div class="field"><label>账户保证金架构</label>
+                                    <select id="acc-margin"><option value="unified_trading_account">UnifiedTradingAccount (UTA 统一账户)</option><option value="classic_split">ClassicSplit (经典现货/合约分仓)</option></select>
+                                </div>
+                                <div class="field"><label>VIP 等级标签</label><input id="acc-vip" type="text" value="VIP2 (Maker Rebate)" /></div>
+                                <div class="field"><label>现货 Maker 费率 (bps, 支持负数返佣)</label><input id="acc-sm" type="number" step="0.05" value="-0.20" /></div>
+                                <div class="field"><label>现货 Taker 费率 (bps)</label><input id="acc-st" type="number" step="0.05" value="7.50" /></div>
+                                <div class="field"><label>合约 Taker 费率 (bps)</label><input id="acc-pt" type="number" step="0.05" value="4.00" /></div>
+                                <div class="field"><label>API Key (AES-256-GCM 落盘加密)</label><input id="acc-key" type="password" placeholder="模拟盘可留空" /></div>
+                                <div class="field"><label>API Secret (绝不回传前端)</label><input id="acc-sec" type="password" placeholder="模拟盘可留空" /></div>
+                                <div class="field"><label>OKX Passphrase (选填)</label><input id="acc-pass" type="password" placeholder="仅 OKX 需要" /></div>
+                            </div>
+                            <div style="margin-top:10px;display:flex;gap:18px;">
+                                <label class="check-inline"><input id="acc-bnb" type="checkbox" checked /> 开启 BNB/OKB 平台币抵扣 (关闭时引擎自动启用现货买腿 Base 扣费补齐 Gross-Up!)</label>
+                                <label class="check-inline"><input id="acc-enabled" type="checkbox" checked /> 启用该账户参与路由</label>
+                            </div>
+                            <div class="form-actions">
+                                <button class="btn btn-admin" onclick="saveAccount()">加密保存账户配置</button>
+                            </div>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- B3: Instrument Catalog & Precision Sync -->
+                <section id="view-adm-catalog" class="view-pane">
+                    <div class="panel">
+                        <div class="panel-header">
+                            <span class="panel-title">标的精度字典、合约面值乘数与充提钱包健康中心</span>
+                            <button class="btn btn-xs btn-admin" onclick="syncLiveCatalog()">一键从交易所 REST 同步真实 Tick / Lot 精度</button>
+                        </div>
+                        <div class="panel-body flush table-scroll">
+                            <table>
+                                <thead>
+                                    <tr><th>标的</th><th>交易所</th><th>类型</th><th class="num">价格 Tick</th><th class="num">数量 Step</th><th class="num">合约乘数</th><th class="num">最小名义额</th><th class="num">资费周期</th><th>充提钱包状态</th><th>维护开关演练</th></tr>
+                                </thead>
+                                <tbody id="catalog-tbody"></tbody>
+                            </table>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- B4: Granular Symbol Routing Rule Matrix -->
+                <section id="view-adm-rules" class="view-pane">
+                    <div class="panel">
+                        <div class="panel-header">
+                            <span class="panel-title">精细化币对 × 交易所账户 × 方向禁行 × 订阅深度规则矩阵</span>
+                        </div>
+                        <div class="panel-body flush table-scroll">
+                            <table>
+                                <thead>
+                                    <tr><th>币对</th><th>启用</th><th>分类</th><th>允许现货账户</th><th>允许合约账户</th><th>单币对深度覆盖</th><th class="num">最低净利 (bps)</th><th class="num">单笔上限 ($)</th><th>禁行方向</th><th>快捷操作</th></tr>
+                                </thead>
+                                <tbody id="rules-tbody"></tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    <div class="panel">
+                        <div class="panel-header"><span class="panel-title">新增或修改单币对路由规则 (保存后自动触发 WebSocket 订阅增减量对账)</span></div>
+                        <div class="panel-body">
+                            <div class="form-grid">
+                                <div class="field"><label>交易币对 (如 ARB/USDT, XRP/USDT)</label><input id="rule-sym" type="text" value="XRP/USDT" /></div>
+                                <div class="field"><label>分类标签</label><input id="rule-cat" type="text" value="ALTCOIN" /></div>
+                                <div class="field"><label>专属行情深度档位 (留空继承全局)</label>
+                                    <select id="rule-depth">
+                                        <option value="bbo">BBO (极速一档买一卖一)</option>
+                                        <option value="l2_top5">L2Top5 (轻量5档快照)</option>
+                                        <option value="l2_top20" selected>L2Top20 (20档深度防山寨滑点)</option>
+                                        <option value="l2_incremental50">L2Incremental50 (本地50档增量账本)</option>
+                                    </select>
+                                </div>
+                                <div class="field"><label>允许现货账户 (逗号分隔)</label><input id="rule-spot-accs" type="text" value="bn-main, okx-uta-01" /></div>
+                                <div class="field"><label>允许合约账户 (逗号分隔)</label><input id="rule-perp-accs" type="text" value="okx-uta-01" /></div>
+                                <div class="field"><label>单向禁行路径 (如 okx->binance, 可空)</label><input id="rule-blocked" type="text" placeholder="如 okx->binance" /></div>
+                                <div class="field"><label>单币对最低净价差覆盖 (bps)</label><input id="rule-spread" type="number" step="0.1" value="6.0" /></div>
+                                <div class="field"><label>单币对最大单笔金额 ($)</label><input id="rule-maxusd" type="number" step="50" value="1500" /></div>
+                                <div class="field"><label>启用状态</label>
+                                    <select id="rule-enabled"><option value="true" selected>启用并立即订阅 WS</option><option value="false">停用并退订释放带宽</option></select>
+                                </div>
+                            </div>
+                            <div class="form-actions">
+                                <button class="btn btn-admin" onclick="saveRoutingRule()">保存币对规则并热更新 WS 订阅</button>
+                            </div>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- B5: Market Data Subscription & Sharding Governor -->
+                <section id="view-adm-subscriptions" class="view-pane">
+                    <div class="panel">
+                        <div class="panel-header">
+                            <span class="panel-title">行情订阅分级与 WebSocket 连接池自动分片治理器</span>
+                        </div>
+                        <div class="panel-body">
+                            <div class="form-grid">
+                                <div class="field"><label>全局默认行情深度档位</label>
+                                    <select id="sub-tier">
+                                        <option value="bbo">BBO (@bookTicker / bbo-tbt / orderbook.1)</option>
+                                        <option value="l2_top5" selected>L2Top5 (@depth5 / books5)</option>
+                                        <option value="l2_top20">L2Top20 (@depth20 / books)</option>
+                                        <option value="l2_incremental50">L2Incremental50 (50档增量 + 序号校验重同步)</option>
+                                    </select>
+                                </div>
+                                <div class="field"><label>推送频率档位</label>
+                                    <select id="sub-speed">
+                                        <option value="realtime">Realtime (Tick-by-Tick 极速)</option>
+                                        <option value="ms100" selected>100ms (机构标准低延迟)</option>
+                                        <option value="ms1000">1000ms (低带宽省流模式)</option>
+                                    </select>
+                                </div>
+                                <div class="field"><label>单条 WS 连接最大 Topic 上限 (超限自动开新分片)</label><input id="sub-shard-max" type="number" value="30" /></div>
+                                <div class="field"><label>单帧 SUBSCRIBE 批量大小 (适配 Bybit ≤10 限制)</label><input id="sub-batch-sz" type="number" value="10" /></div>
+                                <div class="field"><label>订阅批次限流间隔 (ms)</label><input id="sub-batch-ms" type="number" value="250" /></div>
+                            </div>
+                            <div class="form-actions">
+                                <button class="btn btn-admin" onclick="saveSubscriptionGovernor()">热更新订阅治理策略并重新分片</button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="panel">
+                        <div class="panel-header"><span class="panel-title">当前活跃订阅 Topic 清单 (未关联策略的闲置币对已自动裁剪)</span></div>
+                        <div class="panel-body flush table-scroll">
+                            <table>
+                                <thead><tr><th>交易所</th><th>币对</th><th>类型</th><th>深度档位</th><th>交易所原生频道名</th></tr></thead>
+                                <tbody id="sub-topics-tbody"></tbody>
+                            </table>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- B6: Strategy Factory & Canary Lifecycle -->
+                <section id="view-adm-instances" class="view-pane">
+                    <div class="panel">
+                        <div class="panel-header">
+                            <span class="panel-title">多策略实例工厂与四阶灰度生命周期 (Backtest → ShadowPaper → CanaryLive → ProductionLive)</span>
+                        </div>
+                        <div class="panel-body flush table-scroll">
+                            <table>
+                                <thead>
+                                    <tr><th>实例 ID / 名称</th><th>策略原型</th><th>当前阶段</th><th>绑定币对</th><th>深度档位</th><th class="num">单笔 ($)</th><th class="num">50ms 存活</th><th class="num">净盈亏</th><th>灰度晋升 / 切换</th></tr>
+                                </thead>
+                                <tbody id="adm-instances-tbody"></tbody>
+                            </table>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- B7: Treasury, Macro Beta Hedge & Ledger Reconciler -->
+                <section id="view-adm-treasury" class="view-pane">
+                    <div class="grid-2">
+                        <div class="panel">
+                            <div class="panel-header">
+                                <span class="panel-title">宏观现货底仓 Beta 永续空头对冲器 (消除币价暴跌底仓亏损)</span>
+                                <div class="topbar-controls">
+                                    <button class="btn btn-xs btn-admin" onclick="syncMacroHedge()">一键 100% 对冲现货底仓 Beta</button>
+                                    <button class="btn btn-xs" onclick="clearMacroHedge()">解除宏观对冲</button>
+                                </div>
+                            </div>
+                            <div class="panel-body flush table-scroll">
+                                <table>
+                                    <thead><tr><th>底仓币种</th><th class="num">全所现货总量</th><th class="num">宏观永续空单</th><th class="num">未对冲敞口 ($)</th><th class="num">对冲覆盖率</th></tr></thead>
+                                    <tbody id="macro-hedge-tbody"></tbody>
+                                </table>
+                            </div>
+                        </div>
+
+                        <div class="panel">
+                            <div class="panel-header">
+                                <span class="panel-title">跨链最优网络智能路由与在途资金净值保护 (Protected NAV)</span>
+                            </div>
+                            <div class="panel-body">
+                                <div class="form-grid-2">
+                                    <div class="field"><label>划出交易所</label><select id="tx-from"><option value="okx">OKX</option><option value="binance">Binance</option><option value="bybit">Bybit</option></select></div>
+                                    <div class="field"><label>划入交易所</label><select id="tx-to"><option value="binance">Binance</option><option value="bybit">Bybit</option><option value="okx">OKX</option></select></div>
+                                    <div class="field"><label>资产</label><select id="tx-asset"><option value="USDT">USDT</option><option value="ETH">ETH</option><option value="SOL">SOL</option><option value="BTC">BTC</option></select></div>
+                                    <div class="field"><label>划转数量 (自动优选最低费率开放公链)</label><input id="tx-amt" type="number" value="15000" /></div>
+                                </div>
+                                <div class="form-actions">
+                                    <button class="btn btn-admin" onclick="initiateProtectedTransfer()">发起在途保护划转 (不误触日回撤熔断!)</button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="panel">
+                        <div class="panel-header">
+                            <span class="panel-title">在途跨链资金跟踪器与本地/交易所账本一致性对账</span>
+                            <button class="btn btn-xs" onclick="runLedgerReconcile()">立即执行三所账本一致性对账</button>
+                        </div>
+                        <div class="panel-body flush table-scroll">
+                            <table>
+                                <thead><tr><th>划转单号</th><th>资产 / 公链</th><th>路径</th><th class="num">划出总额</th><th class="num">链上提币费</th><th class="num">净到账额</th><th>状态</th><th>操作</th></tr></thead>
+                                <tbody id="transfers-tbody"></tbody>
+                            </table>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- B8: Backtest Lab & RiskOfficer Master Ceilings -->
+                <section id="view-adm-backtest" class="view-pane">
+                    <div class="grid-2">
+                        <div class="panel">
+                            <div class="panel-header"><span class="panel-title">事件驱动历史回放与网络延迟衰减实验室 (Backtest Lab)</span></div>
+                            <div class="panel-body">
+                                <div class="form-grid-2">
+                                    <div class="field"><label>回测标的</label><input id="bt-sym" type="text" value="ETH/USDT" /></div>
+                                    <div class="field"><label>策略架构</label>
+                                        <select id="bt-arch"><option value="spatial_taker_taker">双边吃单 IOC (Taker-Taker)</option><option value="spatial_maker_taker">主从挂单返佣 (Maker-Taker)</option></select>
+                                    </div>
+                                    <div class="field"><label>模拟跨所网络 RTT 延迟 (ms)</label><input id="bt-lat" type="number" value="18" /></div>
+                                    <div class="field"><label>最低净价差门槛 (bps)</label><input id="bt-spread" type="number" step="0.2" value="4.0" /></div>
+                                    <div class="field"><label>单腿费率 (bps)</label><input id="bt-fee" type="number" step="0.2" value="7.5" /></div>
+                                    <div class="field"><label>回放 Tick 数量</label><input id="bt-ticks" type="number" value="2500" /></div>
+                                </div>
+                                <div class="form-actions">
+                                    <button class="btn btn-primary" onclick="executeBacktest()">运行事件驱动回测</button>
+                                </div>
+                                <div id="bt-result-box" style="margin-top:10px;font-family:var(--font-mono);font-size:11.5px;color:var(--text-secondary);">点击“运行事件驱动回测”查看延迟损耗、夏普比率与净值曲线结果。</div>
+                            </div>
+                        </div>
+
+                        <div class="panel">
+                            <div class="panel-header">
+                                <span class="panel-title">风控总监最高硬顶与黑天鹅阈值 (RiskOfficer Master Ceiling)</span>
+                                <span class="tag tag-warning">RiskOfficer / SuperAdmin 专属</span>
+                            </div>
+                            <div class="panel-body">
+                                <div class="form-grid-2">
+                                    <div class="field"><label>单笔最高硬顶 ($)</label><input id="ceil-order" type="number" value="25000" /></div>
+                                    <div class="field"><label>总敞口最高硬顶 ($)</label><input id="ceil-exp" type="number" value="150000" /></div>
+                                    <div class="field"><label>单日最大止损硬顶 ($)</label><input id="ceil-dd" type="number" value="2500" /></div>
+                                    <div class="field"><label>暂停充提假价差拦截上限 (bps)</label><input id="ceil-spread" type="number" value="150" /></div>
+                                    <div class="field"><label>稳定币脱锚熔断阈值 (bps)</label><input id="ceil-depeg" type="number" value="35" /></div>
+                                    <div class="field"><label>剧烈波动毒性阈值 (bps/s)</label><input id="ceil-vol" type="number" value="85" /></div>
+                                </div>
+                                <div class="form-actions">
+                                    <button class="btn btn-admin" onclick="saveMasterCeiling()">更新风控总监最高硬顶</button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="panel">
+                        <div class="panel-header"><span class="panel-title">交易员日常运行风控护栏 (受上方风控总监硬顶约束)</span></div>
+                        <div class="panel-body">
+                            <div class="form-grid">
+                                <div class="field"><label>日常单笔最大名义本金 ($)</label><input id="rk-order" type="number" value="5000" /></div>
+                                <div class="field"><label>日常总衍生品敞口上限 ($)</label><input id="rk-exp" type="number" value="25000" /></div>
+                                <div class="field"><label>日常日内回撤自动熔断 ($)</label><input id="rk-dd" type="number" value="500" /></div>
+                                <div class="field"><label>盘口最大允许陈旧毫秒 (ms)</label><input id="rk-stale" type="number" value="8000" /></div>
+                                <div class="field"><label>连续单腿失败熔断次数</label><input id="rk-fails" type="number" value="3" /></div>
+                                <div class="field"><label>同路由冷却时间 (ms)</label><input id="rk-cool" type="number" value="900" /></div>
+                            </div>
+                            <div class="form-actions">
+                                <button class="btn btn-primary" onclick="saveOperationalRisk()">热更新日常运行风控参数</button>
+                            </div>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- B9: RBAC Users, Config Version Rollback & Audit Trail -->
+                <section id="view-adm-system" class="view-pane">
+                    <div class="grid-2">
+                        <div class="panel">
+                            <div class="panel-header"><span class="panel-title">配置历史版本快照与一键回滚 (Config Version Rollback)</span></div>
+                            <div class="panel-body flush table-scroll" style="max-height:230px;">
+                                <table>
+                                    <thead><tr><th>版本号</th><th>时间</th><th>操作人</th><th>变更摘要</th><th>操作</th></tr></thead>
+                                    <tbody id="versions-tbody"></tbody>
+                                </table>
+                            </div>
+                        </div>
+
+                        <div class="panel">
+                            <div class="panel-header"><span class="panel-title">RBAC 四级权限角色账户表</span></div>
+                            <div class="panel-body flush table-scroll" style="max-height:230px;">
+                                <table>
+                                    <thead><tr><th>用户名</th><th>显示名称</th><th>角色等级</th><th>状态</th></tr></thead>
+                                    <tbody id="users-tbody"></tbody>
+                                </table>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="panel">
+                        <div class="panel-header">
+                            <span class="panel-title">不可篡改管理变更审计日志 (SQLite Audit Trail)</span>
+                            <button class="btn btn-xs btn-danger" onclick="resetFactoryDefaults()">恢复出厂默认配置</button>
+                        </div>
+                        <div class="panel-body flush table-scroll">
+                            <table>
+                                <thead><tr><th>时间</th><th>操作员</th><th>配置版本</th><th>模块</th><th>动作</th><th>变更详情</th></tr></thead>
+                                <tbody id="audit-tbody"></tbody>
+                            </table>
+                        </div>
+                    </div>
+                </section>
             </main>
         </div>
     </div>
 
-    <div class="toast" id="toast-box"></div>
+    <div id="toast" class="toast"></div>
     <script src="/app.js"></script>
 </body>
 </html>

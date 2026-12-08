@@ -1,72 +1,92 @@
-# ArbitrageOS v0.2 — Enterprise CEX Quantitative Workstation (Rust)
+# ArbitrageOS v1.0 — Commercial-Grade Dual-Portal CEX Arbitrage Platform (Rust)
 
 **English** | **[简体中文](./README.zh-CN.md)**
 
-An institutional-grade, low-latency **Centralized Exchange (CEX) Arbitrage Trading Workstation & Control Plane** written in **Rust** (`Tokio` + native WebSockets + `rust_decimal` + `rusqlite` SQLite WAL + `Axum`).
+An institutional-grade, commercial-ready **Centralized Exchange (CEX) Arbitrage Trading Desk & Independent Admin Control Plane** written from scratch in **Rust** (`Tokio` + native WebSockets + `rust_decimal` + `aes-gcm` AES-256-GCM Vault + `rusqlite` SQLite WAL + `Axum` + Prometheus `/metrics`).
 
-Designed for professional quantitative arbitrage operations across **Binance**, **OKX**, and **Bybit**, combining a **6-Domain Prop-Desk Workstation UI (`中文 / EN`)** with **Inventory-Aware Dynamic Spread Bias**, **Full-Lifecycle Spot-Perp Hedged Position Management**, **Embedded SQLite WAL Persistence**, **Daily Drawdown Kill-Switch**, **Single-Leg Emergency Rollback**, and **Multi-Channel Webhook Alerting** (Feishu/Lark, Slack, Telegram).
+Engineered for real-world multi-account quantitative operations across **Binance**, **OKX**, and **Bybit**, featuring strict separation between **Portal A: Real-Time Trading Desk (`/desk`, 6 views)** and **Portal B: Dedicated System & Risk Admin Console (`/admin`, 9 views)**, **4-Role RBAC (`SuperAdmin`, `RiskOfficer`, `QuantOperator`, `Viewer`)**, **Granular Symbol × Account × Direction × Depth Routing Rules**, **Dynamic WebSocket Connection Sharding & Bandwidth Pruning**, and **12 Enterprise Quantitative Safeguards**.
 
 ---
 
-## Documentation Index
+## Bilingual Documentation Index
 
 | Document | English | 简体中文 |
 |----------|---------|---------|
 | **README Overview** | [README.md](./README.md) | [README.zh-CN.md](./README.zh-CN.md) |
-| **System & Quantitative Architecture** | [docs/en/architecture.md](./docs/en/architecture.md) | [docs/zh-CN/architecture.md](./docs/zh-CN/architecture.md) |
-| **Workstation & Admin Operations Guide** | [docs/en/admin-guide.md](./docs/en/admin-guide.md) | [docs/zh-CN/admin-guide.md](./docs/zh-CN/admin-guide.md) |
-| **REST, Admin & WebSocket API Reference** | [docs/en/api-reference.md](./docs/en/api-reference.md) | [docs/zh-CN/api-reference.md](./docs/zh-CN/api-reference.md) |
+| **System & 12-Domain Quantitative Architecture** | [docs/en/architecture.md](./docs/en/architecture.md) | [docs/zh-CN/architecture.md](./docs/zh-CN/architecture.md) |
+| **Dual-Portal Admin & Trading Operations Guide** | [docs/en/admin-guide.md](./docs/en/admin-guide.md) | [docs/zh-CN/admin-guide.md](./docs/zh-CN/admin-guide.md) |
+| **REST, RBAC Admin, WebSocket & Prometheus API** | [docs/en/api-reference.md](./docs/en/api-reference.md) | [docs/zh-CN/api-reference.md](./docs/zh-CN/api-reference.md) |
 
 ---
 
-## Enterprise Capabilities (v0.2)
+## What Makes ArbitrageOS v1.0 Commercial-Grade
 
-### 1. Six-Domain Institutional Prop-Desk Workstation (`中文 / EN`)
-1. **Execution Desk**: Real-time Net PnL, Win Rate %, Profit Factor, Max Drawdown vs Daily Stop-Loss, Edge Capture Efficiency %, Microsecond Dispatch Latency, Live Scanner Queue, and SQL-Filterable Multi-Leg Blotter with CSV export.
-2. **L2 Depth & Spread Matrix**: Multi-venue 5-level L2 Orderbook Depth Ladders with horizontal liquidity volume bars, interactive VWAP Slippage Impact Calculator (`$1k`–`$25k`), and a live **$3 \times 3$ Post-Fee Net Executable Spread Heatmap**.
-3. **Spot-Perp Hedged Positions & Inventory Rebalancer**:
-   - **Full-Lifecycle Cash-and-Carry Position Desk (`PositionManager`)**: Tracks open `Long Spot + Short Perp` hedges, marks basis PnL & live APR to market continuously, settles 8-hour funding payouts, auto-unwinds positions when APR drops below `auto_exit_annualized_yield_pct`, and supports **1-Click Atomic Dual-Leg Unwind (`Close Position`)**.
-   - **Cross-Exchange Inventory Skew & Rebalancer (`InventoryRebalancer`)**: Monitors per-asset (`USDT`, `BTC`, `ETH`, `SOL`) venue share `%`, generates cross-venue transfer plans, and feeds **Inventory-Aware Dynamic Spread Bias (`inventory_skew_bias_bps`)** into the Spatial engine so naturally rebalancing routes get execution priority without chain withdrawal fees.
-4. **Strategy Engine Config**: Zero-restart hot-reloading for Spatial (spread, notional, slippage, L2 depth coverage ratio, skew bias), Funding (entry/exit APR, adverse basis, max open positions), and Triangular (custom 3-leg cycle builder).
-5. **Risk Guardrails & Webhook Alert Gateway**: Pre-trade notional/exposure/staleness checks, **Daily Max Drawdown Kill-Switch**, automatic consecutive-failure Circuit Breaker, in-app Severity Alert Center, and async HTTP push notifications to **Feishu/Lark**, **Slack**, and **Telegram**.
-6. **Exchange Gateways, SQLite WAL & Ops**: Live per-venue WebSocket health & latency telemetry, VIP fee schedule management, encrypted in-memory Masked API Key Vault, embedded **SQLite WAL database (`data/arbitrage.db`)**, `runtime_config.toml` snapshot editor, immutable Audit Trail, and isolated QA Fault-Drill Sandbox.
+### 1. Dual-Portal Architecture & 4-Tier RBAC (`中文 / EN`)
+- **Portal A — Real-Time Trading Desk (`/desk`, 6 Views)**: Live Desk Overview (Protected NAV, Net PnL, 50ms Alpha Survival), L2/BBO Matrix & Live WS Shard Topology, Derivatives Liquidation & ADL Monitor, OMS Blotter & Residual Dust Sweeper, PnL Waterfall Attribution & Alpha Decay Analyzer, and 5 Black-Swan Active Defense Shields.
+- **Portal B — Dedicated Admin Control Console (`/admin`, 9 Views)**: 3-Step Guided Onboarding Wizard & 1-Click Preset Marketplace, Multi-Account & Sub-Account Encrypted Vault, Instrument Precision & Wallet Health Catalog, Granular Symbol × Account × Direction × Depth Rule Matrix, Market Data Subscription & WS Sharding Governor, Strategy Factory & 4-Stage Canary Lifecycle (`Backtest -> ShadowPaper -> CanaryLive -> ProductionLive`), Treasury Protected NAV & Macro Base-Inventory Beta Hedger, Event-Driven Latency Backtester & RiskOfficer Master Ceilings, and RBAC Users & Config Version Rollback.
+- **4-Role RBAC Separation**:
+  - `SuperAdmin`: Full system control including AES-256-GCM encrypted API credentials and RBAC users.
+  - `RiskOfficer`: Exclusively governs `MasterRiskCeiling` (hard order/exposure/drawdown caps & Black-Swan thresholds).
+  - `QuantOperator`: Configures strategy instances and symbol rules, strictly bounded by `RiskOfficer` ceilings (`HTTP 403` on breach).
+  - `Viewer`: Read-only audit access (`HTTP 403` on any mutating endpoint).
+
+### 2. Granular Routing Rules & Dynamic Market Data Subscription Governor
+- **Per-Symbol × Per-Account × Direction Rule Matrix (`src/rules/mod.rs`)**: Choose exact trading pairs (`BTC/USDT`, `ETH/USDT`, `SOL/USDT`, `ARB/USDT`, `XRP/USDT`, `DOGE/USDT`, cross pairs), bind specific exchange accounts/sub-accounts per pair, block one-way directions (e.g., `okx->binance`), and set per-symbol spread/notional overrides.
+- **4 Configurable Depth Tiers & Auto-Sharding (`src/subscription/mod.rs`)**:
+  - `BBO` (`@bookTicker` / `bbo-tbt` / `orderbook.1`) for ultra-low-latency majors (~4 kbps/stream),
+  - `L2Top5` (`@depth5` / `books5`) for standard multi-level VWAP sweep,
+  - `L2Top20` (`@depth20` / `books`) for thinner altcoins,
+  - `L2Incremental50` (50-level incremental book with sequence validation).
+  - Automatically **UNSUBSCRIBES idle pairs**, batches control frames (`<= 10` topics/frame for Bybit compliance), and splits connections across **WebSocket Shards** when stream counts grow.
+
+### 3. Real-World Exchange Precision, UTA & Execution Safeguards
+- **Cross-Venue LCM Lot Quantizer & Spot Fee-in-Base Gross-Up (`src/catalog/mod.rs`)**: Aligns order sizes across Spot lots (`0.00001 BTC`) and Perp contract multipliers (`0.01 BTC/contract` on OKX), automatically grossing up Spot Buy quantities when platform token discounts (BNB/OKB) are disabled so net received base assets match the short/sell leg without naked delta leakage, while sweeping fractional dust via `OmsAccountingEngine`.
+- **Unified Trading Account (UTA) & Negative Maker Rebates (`src/accounts/mod.rs`)**: Models `ClassicSplit` vs `UnifiedTradingAccount` shared collateral, negative Maker fee rebates (e.g., `-0.50 bps`), per-account token-bucket rate limiters reserving `15%` quota for emergency unwinds, and live **NTP Server Clock Offset Diagnostics**.
+- **5 Black-Swan Active Defense Shields (`src/risk/mod.rs` & `src/positions/mod.rs`)**:
+  1. **Suspended-Wallet Fake-Spread Trap Shield** (checks deposit/withdraw status & caps rational spatial spread at `150 bps`),
+  2. **Stablecoin Depeg Shield** (real-time BBO watch on `USDC/USDT` & `FDUSD/USDT`, halting above `35 bps` depeg),
+  3. **Volatility Toxicity Shield** (halts entry during flash-crash velocity spikes),
+  4. **Per-Venue Fault Isolation Pod** (isolates a single degraded exchange while healthy venues continue trading),
+  5. **Perp Liquidation Distance Auto-Deleverage** (triggers synchronized dual-leg unwind if `distance_to_liq_pct < 15%`).
+- **Protected NAV Cross-Chain Treasury & Macro Base-Inventory Beta Hedger (`src/treasury/mod.rs`)**:
+  - Tracks **In-Flight Cross-Chain Transfers** inside `total_protected_nav_usd` (`wallet_equity + in_flight_usd`) so withdrawals never false-trigger the Daily Drawdown Kill-Switch, while routing via the cheapest open blockchain (`Arbitrum One` \$0.10 vs `TRC20` \$1.00).
+  - **Macro Base-Inventory Perp Hedger** neutralizes `100%` of Spot working inventory Beta (`BTC`, `ETH`, `SOL`).
 
 ---
 
-## System Architecture
+## Architecture Diagram
 
 ```mermaid
 flowchart TB
-    subgraph Workstation["6-Module Quantitative Workstation (中文 / EN)"]
-        M1["1. Execution Desk & Blotter"]
-        M2["2. 5-Level L2 Depth & 3x3 Spread Matrix"]
-        M3["3. Hedged Positions & Inventory Rebalancer"]
-        M4["4. Strategy Engine Hot-Config"]
-        M5["5. Risk Guard & Webhook Alerts"]
-        M6["6. Exchange Gateways, Vault & SQLite Ops"]
+    subgraph Portals["Dual-Portal Web Application (中文 / EN + 4-Role RBAC)"]
+        Desk["Portal A: Trading Desk (/desk · 6 Live Views)"]
+        Admin["Portal B: Admin Control Console (/admin · 9 Config Views)"]
     end
 
-    subgraph ControlPlane["Axum Backend & Dynamic Control Plane"]
-        WS["Real-Time Telemetry Stream (/ws)"]
-        ADM["Protected Control API (/api/admin/*)"]
-        CM["ConfigManager (Hot-Reload + runtime_config.toml)"]
-        DB[("Embedded SQLite WAL (data/arbitrage.db)")]
-        AL["AlertManager (Feishu / Slack / Telegram)"]
+    subgraph ControlPlane["Axum Enterprise Control Plane & Observability"]
+        RBAC["RbacManager + AES-256-GCM SecretCipher"]
+        CFG["ConfigManager (SQLite Version History & 1-Click Rollback)"]
+        PROM["Prometheus OpenMetrics Exporter (GET /metrics)"]
+        DB[("SQLite WAL (data/arbitrage.db)")]
     end
 
-    subgraph TradingCore["Rust Tokio Low-Latency Core (rust_decimal)"]
-        MS["Lock-Free MarketStore (Binance / OKX / Bybit Native WS)"]
-        SE["StrategyEngine (Skew-Biased Spatial / Funding / Triangular)"]
-        PM["PositionManager (MTM, Funding Accrual & Auto-Exit)"]
-        RE["RiskEngine (Pre-Trade + Daily Drawdown Kill-Switch)"]
-        EC["ExecutionCoordinator (Concurrent Join & Emergency Rollback)"]
+    subgraph Core["ArbitrageOS v1.0 Rust Core (rust_decimal)"]
+        SUB["SubscriptionGovernor (BBO / L2Top5 / L2Top20 / L2Inc50 + WS Shards)"]
+        CAT["InstrumentCatalog (Tick/Lot Sync + LCM Quantizer + Base-Fee Gross-Up)"]
+        RUL["RuleAndInstanceEngine (Symbol×Account Matrix + Shadow/Canary/Live)"]
+        RSK["RiskEngine (RiskOfficer Ceilings + 5 Black-Swan Shields)"]
+        OMS["ExecutionCoordinator + OmsAccountingEngine (Waterfall & Dust Sweeper)"]
+        TRS["TreasuryEngine (Protected In-Flight NAV + Macro Beta Perp Hedger)"]
+        LAB["BacktestAndDecayLab (50ms/150ms Alpha Decay + Event Replay)"]
     end
 
-    Workstation <--> WS & ADM
-    ADM --> CM & DB & AL & PM
-    MS --> SE & PM
-    SE --> RE --> EC
-    EC --> PM & DB & AL
+    Desk & Admin <--> RBAC & CFG & PROM
+    RUL --> SUB & CAT
+    SUB --> RSK
+    CAT --> OMS
+    RUL --> RSK --> OMS --> DB
+    TRS --> RSK
+    LAB <--> RUL
 ```
 
 ---
@@ -77,14 +97,11 @@ flowchart TB
 git clone https://github.com/dhlyf666666/cex-arbitrage-system.git
 cd cex-arbitrage-system
 
-# Run workstation locally on http://localhost:8080 (Paper execution + Hybrid live WS feeds)
+# Launch ArbitrageOS v1.0 (serves /desk, /admin, /ws, and /metrics on port 8080)
 cargo run --release
 
-# Strict 100% live exchange WebSocket feeds (0% synthetic fallback)
-cargo run --release -- --feed live --mode paper
-
-# Run with Admin Bearer Token protection
-ARB_ADMIN_TOKEN="your-strong-secret" cargo run --release
+# Configure custom AES-256-GCM master key & enforce RBAC login
+ARB_MASTER_KEY="your-32-char-production-master-key" ARB_REQUIRE_LOGIN=true cargo run --release
 ```
 
 ### Docker Compose Deployment
@@ -94,7 +111,7 @@ cp .env.example .env
 docker compose up --build -d
 ```
 
-### Verification & Automated Tests
+### Automated Quality & Integration Suite (17 End-to-End Tests)
 
 ```bash
 cargo fmt --all -- --check

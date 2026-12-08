@@ -86,13 +86,19 @@ pub async fn run_market_simulator(
         ("BTC/USDT".to_string(), 95_200.0),
         ("ETH/USDT".to_string(), 3_420.0),
         ("SOL/USDT".to_string(), 192.5),
+        ("BNB/USDT".to_string(), 685.0),
+        ("ARB/USDT".to_string(), 0.985),
+        ("XRP/USDT".to_string(), 2.38),
+        ("DOGE/USDT".to_string(), 0.382),
+        ("USDC/USDT".to_string(), 1.0000),
+        ("FDUSD/USDT".to_string(), 0.9999),
     ]);
 
     let mut venue_offsets_bps: HashMap<(ExchangeId, String), f64> = HashMap::new();
     let mut funding_bps_state: HashMap<(ExchangeId, String), f64> = HashMap::new();
 
     for ex in ExchangeId::ALL {
-        for sym in ["BTC/USDT", "ETH/USDT", "SOL/USDT"] {
+        for sym in ["BTC/USDT", "ETH/USDT", "SOL/USDT", "ARB/USDT"] {
             funding_bps_state.insert((ex, sym.to_string()), rng.gen_range(1.2..3.6));
         }
     }
@@ -121,12 +127,12 @@ pub async fn run_market_simulator(
                     continue;
                 }
 
-                for sym in ["BTC/USDT", "ETH/USDT", "SOL/USDT"] {
+                for sym in ["BTC/USDT", "ETH/USDT", "SOL/USDT", "ARB/USDT", "XRP/USDT", "DOGE/USDT"] {
                     if let Some(live_mid) = store.live_reference_mid(sym).and_then(|d| d.to_f64()) {
                         fair_prices.insert(sym.to_string(), live_mid);
                     } else if let Some(price) = fair_prices.get_mut(sym) {
                         let shock = rng.gen_range(-0.00045..0.00045);
-                        *price = (*price * (1.0 + shock)).max(1.0);
+                        *price = (*price * (1.0 + shock)).max(0.01);
                     }
                 }
 
@@ -140,17 +146,32 @@ pub async fn run_market_simulator(
                 let natural_pulse = tick_count.is_multiple_of(25);
                 let enabled_exchanges = config.exchanges.enabled_exchanges();
 
+                let mut sim_symbols = config.symbols.clone();
+                for extra in ["ARB/USDT", "USDC/USDT", "FDUSD/USDT"] {
+                    if !sim_symbols.iter().any(|s| s == extra) {
+                        sim_symbols.push(extra.to_string());
+                    }
+                }
+
                 for &ex in &enabled_exchanges {
-                    for sym in &config.symbols {
+                    for sym in &sim_symbols {
                         let Some(&base_fair) = fair_prices.get(sym) else {
                             continue;
                         };
 
+                        let is_stable = sym == "USDC/USDT" || sym == "FDUSD/USDT";
                         let offset = venue_offsets_bps.entry((ex, sym.clone())).or_insert(0.0);
-                        *offset = *offset * 0.72 + rng.gen_range(-2.2..2.2);
+                        if is_stable {
+                            *offset = *offset * 0.5 + rng.gen_range(-0.25..0.25);
+                        } else {
+                            *offset = *offset * 0.72 + rng.gen_range(-2.2..2.2);
+                        }
 
                         if natural_pulse && ex == ExchangeId::Bybit && sym == "BTC/USDT" {
                             *offset += if rng.gen_bool(0.5) { 26.0 } else { -26.0 };
+                        }
+                        if tick_count.is_multiple_of(31) && ex == ExchangeId::Bybit && sym == "ARB/USDT" {
+                            *offset += 29.0;
                         }
                         if tick_count.is_multiple_of(37) && ex == ExchangeId::Binance && sym == "ETH/BTC" {
                             *offset -= 32.0;

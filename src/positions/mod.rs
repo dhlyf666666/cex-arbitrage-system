@@ -24,6 +24,25 @@ pub enum PositionStatus {
     Closed,
 }
 
+fn default_leverage() -> Decimal {
+    dec!(3.0)
+}
+fn default_margin_ratio() -> Decimal {
+    dec!(18.5)
+}
+fn default_liq_dist() -> Decimal {
+    dec!(31.5)
+}
+fn default_adl() -> u8 {
+    2
+}
+fn default_breakeven() -> Decimal {
+    dec!(1.1)
+}
+fn default_funding_hours() -> u32 {
+    8
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HedgedPosition {
     pub id: Uuid,
@@ -39,6 +58,18 @@ pub struct HedgedPosition {
     pub current_perp_price: Decimal,
     pub current_basis_bps: Decimal,
     pub current_apr_pct: Decimal,
+    #[serde(default = "default_leverage")]
+    pub leverage: Decimal,
+    #[serde(default = "default_margin_ratio")]
+    pub margin_ratio_pct: Decimal,
+    #[serde(default = "default_liq_dist")]
+    pub distance_to_liq_pct: Decimal,
+    #[serde(default = "default_adl")]
+    pub adl_lights: u8,
+    #[serde(default = "default_breakeven")]
+    pub breakeven_days: Decimal,
+    #[serde(default = "default_funding_hours")]
+    pub funding_interval_hours: u32,
     pub unrealized_basis_pnl_usd: Decimal,
     pub accrued_funding_usd: Decimal,
     pub funding_settlements_count: u32,
@@ -79,6 +110,15 @@ impl PositionManager {
     }
 
     pub fn record_funding_entry(&self, report: &ExecutionReport, apr_pct: Decimal) {
+        self.record_funding_entry_with_interval(report, apr_pct, 8);
+    }
+
+    pub fn record_funding_entry_with_interval(
+        &self,
+        report: &ExecutionReport,
+        apr_pct: Decimal,
+        funding_interval_hours: u32,
+    ) {
         if report.strategy != StrategyKind::FundingRate || report.leg_results.len() < 2 {
             return;
         }
@@ -97,6 +137,24 @@ impl PositionManager {
             / spot_leg.avg_fill_price)
             * dec!(10000);
         let fees = spot_leg.fee_usd + perp_leg.fee_usd;
+        // Round-trip fees (entry + estimated exit) divided by daily funding income
+        let est_round_trip_fees = fees * dec!(2);
+        let daily_yield_usd =
+            report.notional_usd * (apr_pct.max(dec!(1.0)) / dec!(100)) / dec!(365);
+        let breakeven_days = if daily_yield_usd > Decimal::ZERO {
+            (est_round_trip_fees / daily_yield_usd).round_dp(2)
+        } else {
+            dec!(99.0)
+        };
+        let adl_lights = if apr_pct >= dec!(80) {
+            4
+        } else if apr_pct >= dec!(50) {
+            3
+        } else if apr_pct >= dec!(20) {
+            2
+        } else {
+            1
+        };
 
         // If an open position already exists on the same exchange & symbol, merge into it
         let mut guard = self.positions.write();
@@ -133,6 +191,12 @@ impl PositionManager {
             current_perp_price: perp_leg.avg_fill_price,
             current_basis_bps: entry_basis_bps.round_dp(2),
             current_apr_pct: apr_pct.round_dp(2),
+            leverage: dec!(3.0),
+            margin_ratio_pct: dec!(18.5),
+            distance_to_liq_pct: dec!(31.5),
+            adl_lights,
+            breakeven_days,
+            funding_interval_hours: funding_interval_hours.max(1),
             unrealized_basis_pnl_usd: Decimal::ZERO,
             accrued_funding_usd: Decimal::ZERO,
             funding_settlements_count: 0,
@@ -147,8 +211,8 @@ impl PositionManager {
         guard.insert(0, pos);
     }
 
-    /// Updates live mark-to-market basis PnL & current funding APR across all open positions.
-    /// Returns IDs of positions whose APR fell below `auto_exit_apr_pct`.
+    /// Updates live mark-to-market basis PnL, liquidation distance & current funding APR across all open positions.
+    /// Returns IDs of positions whose APR fell below `auto_exit_apr_pct` OR whose `distance_to_liq_pct < 15%`.
     pub fn mark_to_market(&self, store: &MarketStore, auto_exit_apr_pct: Decimal) -> Vec<Uuid> {
         let mut to_close = Vec::new();
         let now_ms = Utc::now().timestamp_millis();
@@ -172,7 +236,10 @@ impl PositionManager {
                 }
             }
             if let Some(ft) = store.get_funding(pos.exchange, &pos.symbol) {
-                pos.current_apr_pct = ft.annualized_yield_pct().round_dp(2);
+                // Adjust APR dynamically for 1h/4h/8h funding interval
+                let cycles_per_day = Decimal::from(24 / pos.funding_interval_hours.max(1));
+                pos.current_apr_pct =
+                    (ft.funding_rate * cycles_per_day * dec!(365) * dec!(100)).round_dp(2);
             }
 
             if pos.current_spot_price > Decimal::ZERO {
@@ -182,6 +249,29 @@ impl PositionManager {
                 .round_dp(2);
             }
 
+            // Compute short perp liquidation price & distance to liquidation (%)
+            if pos.current_perp_price > Decimal::ZERO && pos.leverage > Decimal::ZERO {
+                let maint_buffer = dec!(0.018);
+                let liq_px =
+                    pos.entry_perp_price * (dec!(1) + (dec!(1) / pos.leverage) - maint_buffer);
+                let dist = ((liq_px - pos.current_perp_price) / pos.current_perp_price) * dec!(100);
+                pos.distance_to_liq_pct = dist.max(Decimal::ZERO).round_dp(2);
+                pos.margin_ratio_pct = (dec!(100)
+                    / (pos.leverage * (dec!(1) + dist / dec!(100)).max(dec!(0.2))))
+                .min(dec!(99.9))
+                .round_dp(1);
+            }
+
+            pos.adl_lights = if pos.current_apr_pct >= dec!(80) {
+                4
+            } else if pos.current_apr_pct >= dec!(50) {
+                3
+            } else if pos.current_apr_pct >= dec!(20) {
+                2
+            } else {
+                1
+            };
+
             // Long Spot PnL + Short Perp PnL
             let spot_leg_pnl = (pos.current_spot_price - pos.entry_spot_price) * pos.base_qty;
             let perp_leg_pnl = (pos.entry_perp_price - pos.current_perp_price) * pos.base_qty;
@@ -190,8 +280,10 @@ impl PositionManager {
                 - pos.total_fees_usd)
                 .round_dp(4);
 
-            // Auto-exit check after minimum 10s holding window if funding yield collapses
-            if (now_ms - pos.opened_at_ms) > 10_000 && pos.current_apr_pct < auto_exit_apr_pct {
+            // Black-Swan Shield 5: Emergency auto-deleverage / unwind if perp short approaches liquidation (< 15% distance)!
+            let yield_collapsed =
+                (now_ms - pos.opened_at_ms) > 10_000 && pos.current_apr_pct < auto_exit_apr_pct;
+            if pos.distance_to_liq_pct < dec!(15.0) || yield_collapsed {
                 to_close.push(pos.id);
             }
         }

@@ -688,3 +688,468 @@ async fn test_inventory_rebalancer_skew_bias_and_sqlite_blotter() {
         .unwrap();
     assert_eq!(sq_res.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn test_aes256_gcm_vault_and_rbac_four_role_risk_ceiling_enforcement() {
+    use cex_arbitrage_system::security::SecretCipher;
+
+    let cipher = SecretCipher::from_passphrase("institutional-master-key-2026", true);
+    let enc = cipher.encrypt("sk_live_ultra_secret_999").unwrap();
+    assert!(enc.starts_with("enc:v1:"));
+    assert!(!enc.contains("sk_live_ultra_secret_999"));
+    assert_eq!(cipher.decrypt(&enc).unwrap(), "sk_live_ultra_secret_999");
+
+    let cfg = SystemConfig::default();
+    let engine = ArbitrageEngine::new(cfg.clone());
+    let app = build_router(engine.clone());
+
+    // 1. Viewer role MUST be blocked (403 Forbidden) from any control/config mutation
+    let viewer_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/control/pause")
+                .header("content-type", "application/json")
+                .header("x-simulated-role", "viewer")
+                .body(Body::from("{\"paused\":true}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(viewer_res.status(), StatusCode::FORBIDDEN);
+
+    // 2. QuantOperator attempting to raise max_order_notional_usd ($50,000) above RiskOfficer ceiling ($25,000) -> 403!
+    let mut excessive_risk = cfg.risk.clone();
+    excessive_risk.max_order_notional_usd = dec!(50000);
+    let trader_blocked = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/admin/config/risk")
+                .header("content-type", "application/json")
+                .header("x-simulated-role", "quant_operator")
+                .body(Body::from(serde_json::to_string(&excessive_risk).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(trader_blocked.status(), StatusCode::FORBIDDEN);
+
+    // 3. RiskOfficer CAN update MasterRiskCeiling to $60,000 (200 OK), after which QuantOperator's $50,000 is allowed!
+    let mut ceiling = engine.risk_engine.master_ceiling();
+    ceiling.ceiling_max_order_usd = dec!(60000);
+    let ro_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/admin/risk/ceiling")
+                .header("content-type", "application/json")
+                .header("x-simulated-role", "risk_officer")
+                .body(Body::from(serde_json::to_string(&ceiling).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ro_ok.status(), StatusCode::OK);
+
+    let trader_now_ok = app
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/admin/config/risk")
+                .header("content-type", "application/json")
+                .header("x-simulated-role", "quant_operator")
+                .body(Body::from(serde_json::to_string(&excessive_risk).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(trader_now_ok.status(), StatusCode::OK);
+}
+
+#[test]
+fn test_cross_venue_lcm_lot_quantizer_spot_fee_gross_up_and_dust_sweeper() {
+    use cex_arbitrage_system::catalog::{common_base_step, quantize_dual_leg, InstrumentCatalog};
+    use cex_arbitrage_system::oms::OmsAccountingEngine;
+
+    let catalog = InstrumentCatalog::new();
+    let bn_spot_btc = catalog
+        .get(ExchangeId::Binance, "BTC/USDT", InstrumentType::Spot)
+        .unwrap();
+    let okx_perp_btc = catalog
+        .get(ExchangeId::Okx, "BTC/USDT", InstrumentType::Perp)
+        .unwrap();
+
+    // Binance Spot step = 0.00001 BTC; OKX Swap = 1 contract * 0.01 BTC/contract => common step MUST be 0.01 BTC!
+    assert_eq!(
+        common_base_step(
+            bn_spot_btc.effective_base_step(),
+            okx_perp_btc.effective_base_step()
+        ),
+        dec!(0.01)
+    );
+
+    // With Spot Buy fee deducted in Base Asset (0.1% = 0.001, no BNB discount), buy leg MUST gross up above 0.02 BTC!
+    let plan = quantize_dual_leg(
+        &bn_spot_btc,
+        &okx_perp_btc,
+        dec!(2500),
+        dec!(95000),
+        dec!(95100),
+        dec!(2.0),
+        Some(dec!(0.001)),
+    )
+    .expect("valid quantized dual-leg plan");
+
+    assert_eq!(plan.matched_net_base_qty, dec!(0.02));
+    assert_eq!(plan.sell_order_base_qty, dec!(0.02));
+    assert!(plan.buy_order_base_qty > plan.sell_order_base_qty);
+    // Net received after 0.1% base fee >= 0.02 BTC sell leg (zero naked short delta!)
+    assert!(plan.buy_order_base_qty * dec!(0.999) >= plan.sell_order_base_qty);
+
+    // Verify OMS Dust Sweeper converts accumulated dust (>= $5) back into USDT
+    let store = MarketStore::new();
+    let now = Utc::now().timestamp_millis();
+    store.update_book(make_book(
+        ExchangeId::Okx,
+        "ETH/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(3400), dec!(5))],
+        vec![(dec!(3401), dec!(5))],
+        now,
+    ));
+    let cfg = SystemConfig::default();
+    let portfolio = AccountPortfolio::new_paper(&cfg.paper, &[ExchangeId::Okx]);
+    let before_usdt = portfolio.spot_balance(ExchangeId::Okx, "USDT");
+
+    let oms = OmsAccountingEngine::new();
+    oms.record_dust(ExchangeId::Okx, "ETH", dec!(0.0025)); // ~$8.50 >= $5 min_notional
+    let (swept, recovered) = oms.sweep_ready_dust(&store, &portfolio);
+    assert_eq!(swept, 1);
+    assert!(recovered > dec!(8.0));
+    assert!(portfolio.spot_balance(ExchangeId::Okx, "USDT") > before_usdt);
+}
+
+#[tokio::test]
+async fn test_dynamic_subscription_governor_topic_pruning_and_ws_sharding() {
+    let engine = ArbitrageEngine::new(SystemConfig::default());
+    let initial_sub = engine.sub_governor.snapshot();
+    // XRP/USDT & DOGE/USDT are disabled by default -> pruned_idle_topics_count > 0!
+    assert!(initial_sub.pruned_idle_topics_count > 0);
+    assert!(initial_sub.bandwidth_saved_pct > 20);
+
+    let app = build_router(engine.clone());
+
+    // Enable XRP/USDT rule with L2Top20 override -> SubscriptionGovernor adds topics dynamically!
+    let mut xrp_rule = engine.rule_engine.get_rule("XRP/USDT").unwrap();
+    xrp_rule.enabled = true;
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/admin/rules")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_string(&xrp_rule).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(engine.sub_governor.snapshot().active_topics_count > initial_sub.active_topics_count);
+
+    // Lower max_streams_per_ws_shard to 5 -> forces multi-connection WS sharding across exchanges!
+    let mut gov_cfg = engine.sub_governor.config();
+    gov_cfg.max_streams_per_ws_shard = 5;
+    let shard_res = app
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/admin/subscriptions/config")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_string(&gov_cfg).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(shard_res.status(), StatusCode::OK);
+    assert!(engine.sub_governor.snapshot().total_ws_shards >= 4);
+}
+
+#[test]
+fn test_auto_graph_triangular_cycle_discovery() {
+    use cex_arbitrage_system::rules::discover_triangular_cycles;
+
+    let pairs = vec![
+        "BTC/USDT".to_string(),
+        "ETH/USDT".to_string(),
+        "SOL/USDT".to_string(),
+        "ETH/BTC".to_string(),
+        "SOL/BTC".to_string(),
+        "SOL/ETH".to_string(),
+    ];
+    let cycles = discover_triangular_cycles(&pairs, &["USDT"]);
+    assert_eq!(cycles.len(), 3);
+    let names: Vec<String> = cycles.into_iter().map(|c| c.name).collect();
+    assert!(names.contains(&"USDT-BTC-ETH".to_string()));
+    assert!(names.contains(&"USDT-BTC-SOL".to_string()));
+    assert!(names.contains(&"USDT-ETH-SOL".to_string()));
+}
+
+#[test]
+fn test_black_swan_shields_frozen_wallet_trap_depeg_and_venue_isolation() {
+    let engine = ArbitrageEngine::new(SystemConfig::default());
+    let now = Utc::now().timestamp_millis();
+
+    // 1. Seed a 240 bps Suspicious Spread Trap on ETH/USDT (> 150 bps rational cap) -> Blocked!
+    engine.store.update_book(make_book(
+        ExchangeId::Binance,
+        "ETH/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(3399), dec!(20))],
+        vec![(dec!(3400), dec!(20))],
+        now,
+    ));
+    engine.store.update_book(make_book(
+        ExchangeId::Okx,
+        "ETH/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(3482), dec!(20))],
+        vec![(dec!(3485), dec!(20))],
+        now,
+    ));
+    let trap_opp = engine
+        .strategy_engine
+        .scan_all(&engine.store, now)
+        .remove(0);
+    let err_trap = engine
+        .risk_engine
+        .validate_opportunity(&trap_opp, &engine.store, &engine.portfolio, now)
+        .unwrap_err();
+    assert!(matches!(
+        err_trap,
+        RiskRejectionReason::SuspiciousSpreadTrap { .. }
+    ));
+
+    // 2. Normal 25 bps spread, but OKX suspends ETH deposits/withdrawals -> Blocked by Frozen-Wallet Shield!
+    engine.store.update_book(make_book(
+        ExchangeId::Okx,
+        "ETH/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(3411), dec!(20))],
+        vec![(dec!(3412), dec!(20))],
+        now,
+    ));
+    engine
+        .catalog
+        .set_wallet_transfer_status(ExchangeId::Okx, "ETH", false, false);
+    let normal_opp = engine
+        .strategy_engine
+        .scan_all(&engine.store, now)
+        .remove(0);
+    let err_wallet = engine
+        .risk_engine
+        .validate_opportunity(&normal_opp, &engine.store, &engine.portfolio, now)
+        .unwrap_err();
+    assert!(matches!(
+        err_wallet,
+        RiskRejectionReason::SuspiciousSpreadTrap { .. }
+    ));
+    engine
+        .catalog
+        .set_wallet_transfer_status(ExchangeId::Okx, "ETH", true, true);
+
+    // 3. Stablecoin Depeg Shield: USDC/USDT drops to 0.9910 (90 bps > 35 bps limit) -> Blocked!
+    engine.store.update_book(make_book(
+        ExchangeId::Binance,
+        "USDC/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(0.9909), dec!(50000))],
+        vec![(dec!(0.9911), dec!(50000))],
+        now,
+    ));
+    let err_depeg = engine
+        .risk_engine
+        .validate_opportunity(&normal_opp, &engine.store, &engine.portfolio, now)
+        .unwrap_err();
+    assert!(matches!(
+        err_depeg,
+        RiskRejectionReason::StablecoinDepegDetected { .. }
+    ));
+
+    // Restore USDC peg, then test Per-Venue Isolation on OKX
+    engine.store.update_book(make_book(
+        ExchangeId::Binance,
+        "USDC/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(0.9999), dec!(50000))],
+        vec![(dec!(1.0001), dec!(50000))],
+        now,
+    ));
+    engine.risk_engine.set_venue_isolated(ExchangeId::Okx, true);
+    let err_iso = engine
+        .risk_engine
+        .validate_opportunity(&normal_opp, &engine.store, &engine.portfolio, now)
+        .unwrap_err();
+    assert!(matches!(err_iso, RiskRejectionReason::VenueIsolated(_)));
+}
+
+#[test]
+fn test_protected_nav_in_flight_transfer_and_macro_base_inventory_beta_hedge() {
+    let engine = ArbitrageEngine::new(SystemConfig::default());
+    let now = Utc::now().timestamp_millis();
+    for ex in ExchangeId::ALL {
+        engine.store.update_book(make_book(
+            ex,
+            "BTC/USDT",
+            InstrumentType::Spot,
+            vec![(dec!(95000), dec!(5))],
+            vec![(dec!(95010), dec!(5))],
+            now,
+        ));
+    }
+
+    // Record baseline Protected NAV before withdrawal
+    let baseline_dd = engine.evaluate_protected_nav_drawdown_usd();
+    assert_eq!(baseline_dd, Decimal::ZERO);
+
+    // Initiate $25,000 USDT transfer from OKX -> Bybit:
+    // Solana is closed on Bybit, so router MUST select Arbitrum One ($0.10 fee < TRC20 $1.00)!
+    let tx = engine
+        .treasury
+        .initiate_cross_chain_transfer(
+            &engine.portfolio,
+            &engine.catalog,
+            &engine.store,
+            ExchangeId::Okx,
+            ExchangeId::Bybit,
+            "USDT",
+            dec!(25000),
+        )
+        .expect("optimal chain selected");
+    assert_eq!(tx.chain, "Arbitrum One");
+    assert_eq!(tx.chain_fee, dec!(0.10));
+
+    // Wallet equity dropped by $25,000, yet Protected NAV drawdown is ONLY $0.10 (the chain fee) — ZERO false drawdown stop!
+    let protected_dd = engine.evaluate_protected_nav_drawdown_usd();
+    assert_eq!(protected_dd, dec!(0.10));
+    assert!(!engine.risk_engine.is_circuit_breaker_active());
+
+    // Settle transfer arrival and sync 100% Macro Base-Inventory Perp Hedge
+    engine
+        .treasury
+        .settle_transfer(tx.transfer_id, &engine.portfolio)
+        .unwrap();
+    assert_eq!(engine.treasury.in_flight_usd(&engine.store), Decimal::ZERO);
+
+    let macro_snap = engine
+        .treasury
+        .sync_macro_base_inventory_hedge(&engine.portfolio, &engine.store);
+    assert_eq!(macro_snap.overall_coverage_pct, dec!(100.0));
+    assert_eq!(macro_snap.net_unhedged_beta_usd, Decimal::ZERO);
+}
+
+#[tokio::test]
+async fn test_event_driven_backtester_config_version_rollback_and_prometheus_metrics() {
+    let cfg = SystemConfig::default();
+    let orig_spread = cfg.strategies.spatial.min_net_spread_bps;
+    let engine = ArbitrageEngine::new(cfg.clone());
+    let app = build_router(engine.clone());
+
+    // 1. Run Event-Driven Latency Backtest via REST API
+    let bt_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/backtest/run")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "symbol": "ETH/USDT",
+                        "archetype": "spatial_maker_taker",
+                        "initial_capital_usd": "50000",
+                        "order_notional_usd": "1500",
+                        "min_net_spread_bps": "3.0",
+                        "network_latency_ms": 14,
+                        "fee_bps_per_leg": "7.5",
+                        "ticks_count": 1200
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bt_res.status(), StatusCode::OK);
+    let bt_bytes = to_bytes(bt_res.into_body(), 65536).await.unwrap();
+    let bt_json: Value = serde_json::from_slice(&bt_bytes).unwrap();
+    assert!(bt_json["report"]["executed_trades"].as_u64().unwrap() > 0);
+
+    // 2. Mutate strategy spread to 33.0 bps (v2), then 1-Click Rollback to v1 -> becomes v3 with orig_spread!
+    let mut s2 = cfg.strategies.clone();
+    s2.spatial.min_net_spread_bps = dec!(33.0);
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/admin/config/strategies")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_string(&s2).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        engine
+            .config_mgr
+            .get()
+            .strategies
+            .spatial
+            .min_net_spread_bps,
+        dec!(33.0)
+    );
+
+    let rb_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/config/rollback/1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rb_res.status(), StatusCode::OK);
+    assert_eq!(engine.config_mgr.version(), 3);
+    assert_eq!(
+        engine
+            .config_mgr
+            .get()
+            .strategies
+            .spatial
+            .min_net_spread_bps,
+        orig_spread
+    );
+
+    // 3. Scrape Prometheus OpenMetrics endpoint GET /metrics
+    let prom_res = app
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prom_res.status(), StatusCode::OK);
+    let prom_bytes = to_bytes(prom_res.into_body(), 32768).await.unwrap();
+    let prom_text = String::from_utf8(prom_bytes.to_vec()).unwrap();
+    assert!(prom_text.contains("arbitrage_protected_nav_usd"));
+    assert!(prom_text.contains("arbitrage_active_ws_topics"));
+}

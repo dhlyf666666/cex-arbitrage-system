@@ -14,8 +14,11 @@ use tokio::task::JoinHandle;
 use tracing::info;
 use uuid::Uuid;
 
+use crate::accounts::{AccountRegistry, ExchangeAccount};
 use crate::alerts::{AlertManager, AlertSeverity, SystemAlert};
-use crate::config::{ExecutionMode, FeedMode, SystemConfig};
+use crate::backtest::{AlphaDecaySummary, BacktestAndDecayLab};
+use crate::catalog::{quantize_dual_leg, InstrumentCatalog};
+use crate::config::{ExecutionMode, FeedMode, SystemConfig, TriangularCycleConfig};
 use crate::execution::coordinator::ExecutionCoordinator;
 use crate::execution::live::{CredentialVault, LiveRestExecutor};
 use crate::execution::paper::PaperExecutor;
@@ -23,13 +26,22 @@ use crate::execution::portfolio::{AccountPortfolio, ExchangeWalletView};
 use crate::execution::{DynamicModeExecutor, ExchangeExecutor};
 use crate::market::simulator::{InjectedScenario, SimulationController};
 use crate::market::store::{MarketStore, VenueHealthSnapshot};
+use crate::oms::{DustItemView, OmsAccountingEngine, PnlWaterfallSnapshot};
 use crate::persistence::{AuditStore, ConfigManager, SqliteStore};
 use crate::positions::{HedgedPosition, InventoryRebalancer, InventorySkewReport, PositionManager};
 use crate::risk::{RiskEngine, RiskStatusSnapshot};
+use crate::rules::{
+    discover_triangular_cycles, InstanceLifecycleStage, RuleAndInstanceEngine, StrategyArchetype,
+    StrategyInstance, SymbolRoutingRule,
+};
+use crate::security::{RbacManager, SecretCipher};
+use crate::strategy::spatial::SpatialArbitrageStrategy;
 use crate::strategy::StrategyEngine;
+use crate::subscription::{SubscriptionGovernor, SubscriptionPlanSnapshot, SubscriptionTopic};
+use crate::treasury::{TreasuryEngine, TreasurySnapshot};
 use crate::types::{
     ArbitrageOpportunity, ExchangeId, ExecutionReport, ExecutionStatus, FundingRateTick,
-    OrderBookSnapshot, StrategyKind,
+    InstrumentType, OrderBookSnapshot, StrategyKind,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,6 +91,16 @@ pub struct DashboardStatePayload {
     pub recent_opportunities: Vec<ArbitrageOpportunity>,
     pub recent_executions: Vec<ExecutionReport>,
     pub pnl_curve: Vec<PnlPoint>,
+    // v1.0 Enterprise Domain Snapshots
+    pub accounts: Vec<ExchangeAccount>,
+    pub rules: Vec<SymbolRoutingRule>,
+    pub instances: Vec<StrategyInstance>,
+    pub subscriptions: SubscriptionPlanSnapshot,
+    pub waterfall: PnlWaterfallSnapshot,
+    pub dust: Vec<DustItemView>,
+    pub treasury: TreasurySnapshot,
+    pub alpha_decay: AlphaDecaySummary,
+    pub discovered_triangles: Vec<TriangularCycleConfig>,
 }
 
 struct TelemetryInner {
@@ -93,6 +115,7 @@ struct TelemetryInner {
     cumulative_fees_usd: Decimal,
     peak_pnl_usd: Decimal,
     max_drawdown_usd: Decimal,
+    peak_protected_nav_usd: Decimal,
     last_latency_us: u64,
     total_latency_us: u64,
     recent_opportunities: VecDeque<ArbitrageOpportunity>,
@@ -108,6 +131,14 @@ pub struct ArbitrageEngine {
     pub alert_mgr: AlertManager,
     pub position_mgr: PositionManager,
     pub credential_vault: CredentialVault,
+    pub rbac: RbacManager,
+    pub account_registry: AccountRegistry,
+    pub catalog: InstrumentCatalog,
+    pub sub_governor: SubscriptionGovernor,
+    pub rule_engine: RuleAndInstanceEngine,
+    pub oms: OmsAccountingEngine,
+    pub treasury: TreasuryEngine,
+    pub backtest_lab: BacktestAndDecayLab,
     pub store: MarketStore,
     pub sim_controller: SimulationController,
     pub strategy_engine: StrategyEngine,
@@ -126,21 +157,38 @@ impl ArbitrageEngine {
         Self::new_with_persistence(ConfigManager::new(config, None), None)
     }
 
-    pub fn new_with_persistence(config_mgr: ConfigManager, data_dir: Option<&Path>) -> Self {
+    pub fn new_with_persistence(mut config_mgr: ConfigManager, data_dir: Option<&Path>) -> Self {
         let initial_cfg = config_mgr.get();
         let db = SqliteStore::open(data_dir).unwrap_or_default();
+        config_mgr.attach_sqlite(db.clone());
+
         let audit_store = AuditStore::new_with_db(db.clone());
         let alert_mgr = AlertManager::new(config_mgr.clone(), db.clone());
         let position_mgr = PositionManager::new(db.clone());
         let credential_vault = CredentialVault::from_env();
+        let cipher = SecretCipher::from_env();
+        let rbac = RbacManager::new_from_env();
+        let account_registry = AccountRegistry::new(cipher);
+        let catalog = InstrumentCatalog::new();
+        let sub_governor = SubscriptionGovernor::default();
+        let rule_engine = RuleAndInstanceEngine::new();
+        let oms = OmsAccountingEngine::new();
+        let treasury = TreasuryEngine::new();
+        let backtest_lab = BacktestAndDecayLab::new();
+
         let store = MarketStore::new();
         let sim_controller = SimulationController::new();
         let strategy_engine = StrategyEngine::new(config_mgr.clone());
-        let risk_engine = RiskEngine::new_with_manager(config_mgr.clone());
+        let risk_engine =
+            RiskEngine::new_with_manager_and_catalog(config_mgr.clone(), Some(catalog.clone()));
         let portfolio = AccountPortfolio::new_paper(
             &initial_cfg.paper,
             &initial_cfg.exchanges.enabled_exchanges(),
         );
+        // Seed working altcoin balances for ARB/USDT paper execution
+        for ex in initial_cfg.exchanges.enabled_exchanges() {
+            portfolio.set_spot_balance(ex, "ARB", dec!(3000));
+        }
 
         let paper_executor =
             PaperExecutor::new_with_manager(store.clone(), config_mgr.clone(), portfolio.clone());
@@ -177,13 +225,21 @@ impl ArbitrageEngine {
             drawdown_usd: Decimal::ZERO,
         });
 
-        Self {
+        let engine = Self {
             config_mgr,
             db,
             audit_store,
             alert_mgr,
             position_mgr,
             credential_vault,
+            rbac,
+            account_registry,
+            catalog,
+            sub_governor,
+            rule_engine,
+            oms,
+            treasury,
+            backtest_lab,
             store,
             sim_controller,
             strategy_engine,
@@ -206,13 +262,47 @@ impl ArbitrageEngine {
                 cumulative_fees_usd: Decimal::ZERO,
                 peak_pnl_usd: Decimal::ZERO,
                 max_drawdown_usd: Decimal::ZERO,
+                peak_protected_nav_usd: Decimal::ZERO,
                 last_latency_us: 0,
                 total_latency_us: 0,
                 recent_opportunities: VecDeque::with_capacity(40),
                 recent_executions: recent_execs,
                 pnl_curve: initial_curve,
             })),
+        };
+
+        let _ = engine.reconcile_subscriptions();
+        engine
+    }
+
+    /// Recomputes dynamic WebSocket topic subscriptions & connection shards whenever rules, instances,
+    /// accounts, or subscription governor settings change.
+    pub fn reconcile_subscriptions(&self) -> (Vec<SubscriptionTopic>, Vec<SubscriptionTopic>) {
+        let sub_cfg = self.sub_governor.config();
+        let desired = self.rule_engine.build_desired_subscription_set(
+            &self.account_registry,
+            sub_cfg.default_depth_tier,
+            sub_cfg.default_push_speed,
+        );
+        let total_catalog = self.catalog.list_specs().len();
+        self.sub_governor
+            .reconcile_desired_topics(desired, total_catalog)
+    }
+
+    /// Evaluates total portfolio NAV drawdown using `total_protected_nav_usd` (`wallet_equity + in_flight_usd`)
+    /// so cross-chain rebalance withdrawals NEVER trigger a false Daily Drawdown Kill-Switch.
+    pub fn evaluate_protected_nav_drawdown_usd(&self) -> Decimal {
+        let snap = self.treasury.snapshot(&self.portfolio, &self.store);
+        if snap.total_protected_nav_usd <= Decimal::ZERO {
+            return Decimal::ZERO;
         }
+        let mut guard = self.telemetry.write();
+        if snap.total_protected_nav_usd > guard.peak_protected_nav_usd {
+            guard.peak_protected_nav_usd = snap.total_protected_nav_usd;
+        }
+        (guard.peak_protected_nav_usd - snap.total_protected_nav_usd)
+            .max(Decimal::ZERO)
+            .round_dp(2)
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -249,10 +339,22 @@ impl ArbitrageEngine {
     }
 
     pub fn settle_open_funding(&self) -> Decimal {
+        let open_before = self.position_mgr.all_positions();
         let collected = self
             .position_mgr
             .settle_funding_interval(&self.store, &self.portfolio);
         if !collected.is_zero() {
+            let first_open = open_before
+                .into_iter()
+                .find(|p| p.status == crate::positions::PositionStatus::Open);
+            if let Some(p) = first_open {
+                self.oms
+                    .record_funding_settlement(p.exchange, &p.symbol, collected);
+            } else {
+                self.oms
+                    .record_funding_settlement(ExchangeId::Okx, "ETH/USDT", collected);
+            }
+
             let mut guard = self.telemetry.write();
             guard.cumulative_pnl_usd = (guard.cumulative_pnl_usd + collected).round_dp(4);
             if guard.cumulative_pnl_usd > guard.peak_pnl_usd {
@@ -284,6 +386,7 @@ impl ArbitrageEngine {
     }
 
     pub fn clear_telemetry_history(&self) {
+        self.oms.reset();
         let mut guard = self.telemetry.write();
         guard.opportunities_detected = 0;
         guard.trades_filled = 0;
@@ -332,6 +435,49 @@ impl ArbitrageEngine {
         out
     }
 
+    /// Exports Prometheus OpenMetrics text format for institutional Grafana scraping (`GET /metrics`).
+    pub fn export_prometheus_metrics(&self) -> String {
+        let snap = self.dashboard_snapshot();
+        format!(
+            "# HELP arbitrage_net_pnl_usd Cumulative realized net PnL in USD\n\
+             # TYPE arbitrage_net_pnl_usd gauge\n\
+             arbitrage_net_pnl_usd {}\n\
+             # HELP arbitrage_trades_filled_total Total atomic multi-leg executions filled\n\
+             # TYPE arbitrage_trades_filled_total counter\n\
+             arbitrage_trades_filled_total {}\n\
+             # HELP arbitrage_rollbacks_total Total single-leg emergency rollbacks executed\n\
+             # TYPE arbitrage_rollbacks_total counter\n\
+             arbitrage_rollbacks_total {}\n\
+             # HELP arbitrage_opportunities_detected_total Total net-positive arbitrage signals detected\n\
+             # TYPE arbitrage_opportunities_detected_total counter\n\
+             arbitrage_opportunities_detected_total {}\n\
+             # HELP arbitrage_protected_nav_usd Total portfolio NAV including in-flight cross-chain transfers\n\
+             # TYPE arbitrage_protected_nav_usd gauge\n\
+             arbitrage_protected_nav_usd {}\n\
+             # HELP arbitrage_in_flight_usd Value of assets currently in cross-chain transit\n\
+             # TYPE arbitrage_in_flight_usd gauge\n\
+             arbitrage_in_flight_usd {}\n\
+             # HELP arbitrage_active_ws_topics Active market data WebSocket topics subscribed\n\
+             # TYPE arbitrage_active_ws_topics gauge\n\
+             arbitrage_active_ws_topics {}\n\
+             # HELP arbitrage_pruned_ws_topics_total Idle market data topics pruned to save bandwidth\n\
+             # TYPE arbitrage_pruned_ws_topics_total gauge\n\
+             arbitrage_pruned_ws_topics_total {}\n\
+             # HELP arbitrage_circuit_breaker_active 1 if risk circuit breaker is tripped, else 0\n\
+             # TYPE arbitrage_circuit_breaker_active gauge\n\
+             arbitrage_circuit_breaker_active {}\n",
+            snap.stats.cumulative_pnl_usd,
+            snap.stats.trades_filled,
+            snap.stats.trades_rolled_back,
+            snap.stats.opportunities_detected,
+            snap.treasury.total_protected_nav_usd,
+            snap.treasury.in_flight_usd,
+            snap.subscriptions.active_topics_count,
+            snap.subscriptions.pruned_idle_topics_count,
+            if snap.risk.circuit_breaker_active { 1 } else { 0 }
+        )
+    }
+
     pub fn spawn_loop(&self, mut shutdown: watch::Receiver<bool>) -> JoinHandle<()> {
         let engine = self.clone();
         tokio::spawn(async move {
@@ -339,13 +485,12 @@ impl ArbitrageEngine {
             let mut fallback_tick = tokio::time::interval(Duration::from_millis(150));
             let mut funding_timer = tokio::time::interval(Duration::from_secs(45));
             funding_timer.tick().await;
-            info!("Enterprise arbitrage evaluation, MTM & risk loop started");
+            info!("Enterprise ArbitrageOS v1.0 evaluation, MTM, lifecycle & risk loop started");
 
             loop {
                 tokio::select! {
                     _ = shutdown.changed() => break,
                     _ = funding_timer.tick() => {
-                        // Periodic funding accrual simulation in Paper mode when hedged positions are open
                         if engine.config_mgr.get().execution_mode == ExecutionMode::Paper
                             && engine.position_mgr.open_count() > 0
                         {
@@ -368,7 +513,7 @@ impl ArbitrageEngine {
         let now_ms = Utc::now().timestamp_millis();
         let sys_cfg = self.config_mgr.get();
 
-        // 1. Mark-to-market open Spot-Perp positions & execute auto-exits if funding APR collapsed
+        // 1. Mark-to-market open Spot-Perp positions & execute auto-exits (yield collapse OR <15% liquidation distance!)
         let auto_exit_ids = self.position_mgr.mark_to_market(
             &self.store,
             sys_cfg.strategies.funding.auto_exit_annualized_yield_pct,
@@ -377,17 +522,72 @@ impl ArbitrageEngine {
             let _ = self
                 .close_hedged_position(
                     pos_id,
-                    "Auto-exit: annualized funding APR fell below threshold",
+                    "Auto-lifecycle unwind: funding APR below threshold or Perp Liquidation Shield (<15% dist)",
                 )
                 .await;
         }
 
-        // 2. Scan all active strategies with inventory-skew awareness
-        let opportunities = self.strategy_engine.scan_all_with_portfolio(
+        // 2. Scan active strategies + any extra enabled SymbolRoutingRule symbols (e.g. ARB/USDT)
+        let mut opportunities = self.strategy_engine.scan_all_with_portfolio(
             &self.store,
             Some(&self.portfolio),
             now_ms,
         );
+
+        if sys_cfg.strategies.spatial.enabled {
+            let extra_rule_symbols: Vec<String> = self
+                .rule_engine
+                .list_rules()
+                .into_iter()
+                .filter(|r| {
+                    r.enabled
+                        && r.symbol.ends_with("/USDT")
+                        && !sys_cfg.strategies.spatial.symbols.contains(&r.symbol)
+                })
+                .map(|r| r.symbol)
+                .collect();
+
+            if !extra_rule_symbols.is_empty() {
+                let mut ext_spatial = sys_cfg.strategies.spatial.clone();
+                ext_spatial.symbols = extra_rule_symbols;
+                let extra_opps = SpatialArbitrageStrategy::evaluate_with_config(
+                    &ext_spatial,
+                    &self.store,
+                    &sys_cfg.exchanges,
+                    Some(&self.portfolio),
+                    now_ms,
+                );
+                opportunities.extend(extra_opps);
+                opportunities.sort_by_key(|a| std::cmp::Reverse(a.net_edge_bps));
+            }
+        }
+
+        // 3. Filter through granular SymbolRoutingRule Matrix (account mapping, directional blocks, spread overrides)
+        opportunities.retain(|opp| {
+            let Some(first_leg) = opp.legs.first() else {
+                return false;
+            };
+            if let Some(rule) = self.rule_engine.get_rule(&first_leg.symbol) {
+                if !rule.enabled {
+                    return false;
+                }
+                if opp.strategy == StrategyKind::Spatial && opp.legs.len() >= 2 {
+                    if !rule.allows_direction(
+                        opp.legs[0].exchange,
+                        opp.legs[1].exchange,
+                        &self.account_registry,
+                    ) {
+                        return false;
+                    }
+                    if let Some(min_override) = rule.min_net_spread_bps_override {
+                        if opp.net_edge_bps < min_override {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        });
 
         if opportunities.is_empty() {
             return;
@@ -413,12 +613,132 @@ impl ArbitrageEngine {
             return;
         }
 
-        for opp in opportunities.into_iter().take(3) {
-            // Skip opening new funding position if max_open_positions reached
+        let active_instances = self.rule_engine.list_instances();
+
+        for mut opp in opportunities.into_iter().take(3) {
             if opp.strategy == StrategyKind::FundingRate
                 && self.position_mgr.open_count() >= sys_cfg.strategies.funding.max_open_positions
             {
                 continue;
+            }
+
+            let primary_sym = opp
+                .legs
+                .first()
+                .map(|l| l.symbol.clone())
+                .unwrap_or_default();
+
+            // Match StrategyInstance lifecycle stage (ShadowPaper vs CanaryLive vs ProductionLive)
+            let matching_insts: Vec<&StrategyInstance> = active_instances
+                .iter()
+                .filter(|inst| {
+                    inst.enabled
+                        && inst.symbols.contains(&primary_sym)
+                        && match opp.strategy {
+                            StrategyKind::Spatial => matches!(
+                                inst.archetype,
+                                StrategyArchetype::SpatialTakerTaker
+                                    | StrategyArchetype::SpatialMakerTaker
+                                    | StrategyArchetype::VipVolumeRebalanceAssist
+                            ),
+                            StrategyKind::FundingRate => matches!(
+                                inst.archetype,
+                                StrategyArchetype::DerivativesFundingLifecycle
+                            ),
+                            StrategyKind::Triangular => {
+                                matches!(inst.archetype, StrategyArchetype::AutoGraphTriangular)
+                            }
+                        }
+                })
+                .collect();
+
+            let mut matched_live_instance_id: Option<String> = None;
+            if !matching_insts.is_empty() {
+                let live_inst = matching_insts.iter().find(|i| {
+                    matches!(
+                        i.stage,
+                        InstanceLifecycleStage::CanaryLive | InstanceLifecycleStage::ProductionLive
+                    )
+                });
+                if let Some(inst) = live_inst {
+                    matched_live_instance_id = Some(inst.instance_id.clone());
+                    // CanaryLive caps notional to $250 for safe canary verification
+                    if inst.stage == InstanceLifecycleStage::CanaryLive
+                        && opp.notional_usd > dec!(250)
+                        && opp.notional_usd > Decimal::ZERO
+                    {
+                        let scale = dec!(250) / opp.notional_usd;
+                        opp.notional_usd = dec!(250);
+                        opp.expected_profit_usd = (opp.expected_profit_usd * scale).round_dp(4);
+                        for leg in &mut opp.legs {
+                            leg.quantity = (leg.quantity * scale).round_dp(6);
+                        }
+                    }
+                } else {
+                    // Only ShadowPaper / Backtest instances matched: run live 50ms/150ms Alpha Decay probe without sending orders!
+                    for s_inst in matching_insts
+                        .iter()
+                        .filter(|i| i.stage == InstanceLifecycleStage::ShadowPaper)
+                    {
+                        self.rule_engine.record_instance_pnl(
+                            &s_inst.instance_id,
+                            Decimal::ZERO,
+                            true,
+                        );
+                    }
+                    self.backtest_lab
+                        .spawn_post_signal_decay_probe(opp, self.store.clone());
+                    continue;
+                }
+            }
+
+            // Apply Cross-Venue LCM Lot Quantizer & Spot Fee-in-Base Gross-Up for 2-leg routes
+            let mut pending_dust: Option<(ExchangeId, String, Decimal)> = None;
+            if opp.legs.len() == 2 {
+                let leg0 = opp.legs[0].clone();
+                let leg1 = opp.legs[1].clone();
+                if let (Some(spec0), Some(spec1)) = (
+                    self.catalog
+                        .get(leg0.exchange, &leg0.symbol, leg0.instrument),
+                    self.catalog
+                        .get(leg1.exchange, &leg1.symbol, leg1.instrument),
+                ) {
+                    let buy_fee_in_base = if leg0.instrument == InstrumentType::Spot {
+                        self.account_registry
+                            .primary_for_exchange(leg0.exchange)
+                            .and_then(|acc| {
+                                if acc.platform_token_fee_discount {
+                                    None
+                                } else {
+                                    Some((acc.spot_taker_bps / dec!(10000)).max(Decimal::ZERO))
+                                }
+                            })
+                    } else {
+                        None
+                    };
+
+                    if let Some(plan) = quantize_dual_leg(
+                        &spec0,
+                        &spec1,
+                        opp.notional_usd,
+                        leg0.expected_price,
+                        leg1.expected_price,
+                        sys_cfg.strategies.spatial.slippage_buffer_bps,
+                        buy_fee_in_base,
+                    ) {
+                        opp.legs[0].quantity = plan.buy_order_base_qty;
+                        opp.legs[1].quantity = plan.sell_order_base_qty;
+                        opp.notional_usd =
+                            (plan.matched_net_base_qty * leg0.expected_price).round_dp(2);
+                        if plan.expected_base_dust > Decimal::ZERO {
+                            pending_dust = Some((
+                                leg0.exchange,
+                                spec0.base_asset.clone(),
+                                plan.expected_base_dust,
+                            ));
+                        }
+                    }
+                }
             }
 
             if self
@@ -426,12 +746,31 @@ impl ArbitrageEngine {
                 .validate_opportunity(&opp, &self.store, &self.portfolio, now_ms)
                 .is_ok()
             {
+                if opp.strategy == StrategyKind::Spatial {
+                    self.backtest_lab
+                        .spawn_post_signal_decay_probe(opp.clone(), self.store.clone());
+                }
+
                 let apr_opt = opp.annualized_yield_pct.unwrap_or(Decimal::ZERO);
+                let f_hours = self
+                    .catalog
+                    .get(opp.legs[0].exchange, &primary_sym, InstrumentType::Perp)
+                    .map(|s| s.funding_interval_hours)
+                    .unwrap_or(8);
+
                 let report = self.coordinator.execute_opportunity(&opp).await;
-                if report.status == ExecutionStatus::Filled
-                    && report.strategy == StrategyKind::FundingRate
-                {
-                    self.position_mgr.record_funding_entry(&report, apr_opt);
+                if report.status == ExecutionStatus::Filled {
+                    if let Some((d_ex, d_asset, d_qty)) = pending_dust {
+                        self.oms.record_dust(d_ex, &d_asset, d_qty);
+                    }
+                    if report.strategy == StrategyKind::FundingRate {
+                        self.position_mgr
+                            .record_funding_entry_with_interval(&report, apr_opt, f_hours);
+                    }
+                }
+                if let Some(inst_id) = matched_live_instance_id {
+                    self.rule_engine
+                        .record_instance_pnl(&inst_id, report.realized_pnl_usd, false);
                 }
                 self.record_execution(report);
                 break;
@@ -441,6 +780,8 @@ impl ArbitrageEngine {
 
     pub fn record_execution(&self, report: ExecutionReport) {
         self.audit_store.persist_execution(&report);
+        self.oms.record_execution_attribution(&report);
+        let _ = self.evaluate_protected_nav_drawdown_usd();
         let sys_cfg = self.config_mgr.get();
 
         let (tripped_dd, current_dd) = {
@@ -497,10 +838,15 @@ impl ArbitrageEngine {
             }
             guard.recent_executions.push_front(report.clone());
 
-            (drawdown >= sys_cfg.risk.max_daily_drawdown_usd, drawdown)
+            let effective_dd_limit = sys_cfg.risk.max_daily_drawdown_usd.min(
+                self.risk_engine
+                    .master_ceiling()
+                    .ceiling_max_daily_drawdown_usd,
+            );
+
+            (drawdown >= effective_dd_limit, drawdown)
         };
 
-        // Emit structured alerts on Rollback or Circuit Breaker or Daily Drawdown Stop
         if matches!(
             report.status,
             ExecutionStatus::RolledBack | ExecutionStatus::RollbackFailed
@@ -519,7 +865,7 @@ impl ArbitrageEngine {
 
         if tripped_dd && !self.risk_engine.is_circuit_breaker_active() {
             let msg = format!(
-                "Session drawdown ${:.2} exceeded max_daily_drawdown_usd limit ${:.2}",
+                "Session trading drawdown ${:.2} exceeded max_daily_drawdown_usd limit ${:.2}",
                 current_dd, sys_cfg.risk.max_daily_drawdown_usd
             );
             self.risk_engine.trip_circuit_breaker(msg.clone());
@@ -587,6 +933,15 @@ impl ArbitrageEngine {
             cfg.risk.max_inventory_skew_pct,
         );
 
+        let active_rule_syms: Vec<String> = self
+            .rule_engine
+            .list_rules()
+            .into_iter()
+            .filter(|r| r.enabled)
+            .map(|r| r.symbol)
+            .collect();
+        let discovered_triangles = discover_triangular_cycles(&active_rule_syms, &["USDT"]);
+
         let stats = EngineStatsSnapshot {
             execution_mode: cfg.execution_mode,
             feed_mode: cfg.feed_mode,
@@ -614,7 +969,9 @@ impl ArbitrageEngine {
 
         DashboardStatePayload {
             stats,
-            risk: self.risk_engine.status_snapshot(),
+            risk: self
+                .risk_engine
+                .status_snapshot_with_store(Some(&self.store)),
             venue_health: self.store.venue_health(&enabled_exchanges),
             inventory_skew,
             positions: self.position_mgr.all_positions(),
@@ -625,6 +982,15 @@ impl ArbitrageEngine {
             recent_opportunities: guard.recent_opportunities.iter().cloned().collect(),
             recent_executions: guard.recent_executions.iter().cloned().collect(),
             pnl_curve: guard.pnl_curve.iter().cloned().collect(),
+            accounts: self.account_registry.list(),
+            rules: self.rule_engine.list_rules(),
+            instances: self.rule_engine.list_instances(),
+            subscriptions: self.sub_governor.snapshot(),
+            waterfall: self.oms.waterfall_snapshot(),
+            dust: self.oms.list_dust(&self.store),
+            treasury: self.treasury.snapshot(&self.portfolio, &self.store),
+            alpha_decay: self.backtest_lab.decay_summary(),
+            discovered_triangles,
         }
     }
 }
