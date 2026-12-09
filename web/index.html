@@ -349,7 +349,7 @@
                                 <span class="panel-title">运行中的套利策略看板</span>
                                 <button class="btn btn-xs" onclick="switchPortal('admin');switchView('adm-instances');">管理策略 →</button>
                             </div>
-                            <div class="panel-body flush table-scroll" style="max-height:235px;">
+                            <div class="panel-body flush table-scroll">
                                 <table>
                                     <thead><tr><th>策略名称与覆盖币对</th><th>运行阶段</th><th class="num">成交 / 试跑</th><th class="num">累计净盈亏</th></tr></thead>
                                     <tbody id="desk-instances-tbody"></tbody>
@@ -530,7 +530,7 @@
                                 <span class="panel-title">零散碎币余额归集（满 $5 可一键换回 USDT）</span>
                                 <button class="btn btn-xs btn-success" onclick="sweepDust()">一键把碎币换成 USDT</button>
                             </div>
-                            <div class="panel-body flush table-scroll" style="max-height:240px;">
+                            <div class="panel-body flush table-scroll">
                                 <table>
                                     <thead><tr><th>交易所</th><th>币种</th><th class="num">碎币数量</th><th class="num">折合美元</th><th>归集状态</th></tr></thead>
                                     <tbody id="dust-tbody"></tbody>
@@ -539,7 +539,7 @@
                         </div>
                         <div class="panel">
                             <div class="panel-header"><span class="panel-title">自动识别的单所三角套利闭环</span></div>
-                            <div class="panel-body flush table-scroll" style="max-height:240px;">
+                            <div class="panel-body flush table-scroll">
                                 <table>
                                     <thead><tr><th>闭环编号</th><th>计价本金</th><th>第 1 步换币</th><th>第 2 步过渡</th><th>第 3 步回本金</th></tr></thead>
                                     <tbody id="triangles-tbody"></tbody>
@@ -1118,7 +1118,7 @@
                             <span class="panel-title">配置修改历史备份（改错参数可随时点「恢复此版本」一键还原）</span>
                             <button class="btn btn-xs btn-danger" onclick="resetFactoryDefaults()">恢复出厂默认配置</button>
                         </div>
-                        <div class="panel-body flush table-scroll" style="max-height:240px;">
+                        <div class="panel-body flush table-scroll">
                             <table>
                                 <thead><tr><th>版本号</th><th>保存时间</th><th>修改人</th><th>修改内容说明</th><th>操作</th></tr></thead>
                                 <tbody id="versions-tbody"></tbody>

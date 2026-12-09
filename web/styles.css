@@ -39,7 +39,7 @@
     --warning: #994300;
     --warning-soft: rgba(255, 149, 0, 0.15);
 
-    --modal-scrim: rgba(29, 29, 31, 0.32);
+    --modal-scrim: rgba(29, 29, 31, 0.42);
     --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.04), 0 1px 2px rgba(0, 0, 0, 0.02);
     --shadow-modal: 0 24px 60px rgba(0, 0, 0, 0.18), 0 0 1px rgba(0, 0, 0, 0.15);
     --shadow-segment: 0 1px 3px rgba(0, 0, 0, 0.12), 0 0.5px 1px rgba(0, 0, 0, 0.08);
@@ -209,7 +209,7 @@ h3,
     border-radius: 7px;
     cursor: pointer;
     text-align: center;
-    transition: all 0.16s ease;
+    transition: background-color 0.16s ease, color 0.16s ease;
 }
 
 .portal-tab:hover {
@@ -335,9 +335,7 @@ h3,
     flex-wrap: wrap;
     gap: 10px;
     padding: 10px 24px;
-    background-color: var(--bg-topbar);
-    backdrop-filter: saturate(180%) blur(16px);
-    -webkit-backdrop-filter: saturate(180%) blur(16px);
+    background-color: var(--bg-surface);
     border-bottom: 1px solid var(--border-hairline);
     position: sticky;
     top: 0;
@@ -467,7 +465,7 @@ h3,
     cursor: pointer;
     text-decoration: none;
     white-space: nowrap;
-    transition: all 0.14s ease;
+    transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
 }
 
 .btn:hover {
@@ -644,7 +642,7 @@ h3,
     padding: 4px 11px;
     border-radius: 6px;
     cursor: pointer;
-    transition: all 0.14s ease;
+    transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
     white-space: nowrap;
 }
 
@@ -768,11 +766,9 @@ h3,
     box-shadow: 0 0 0 3px var(--apple-blue-ring);
 }
 
-/* High-Clarity Apple Data Tables */
+/* High-Clarity Apple Data Tables (Single Native Page Scroll — Zero Nested Scroll Traps) */
 .table-scroll {
     overflow-x: auto;
-    max-height: 460px;
-    overflow-y: auto;
 }
 
 table {
@@ -783,9 +779,6 @@ table {
 }
 
 th {
-    position: sticky;
-    top: 0;
-    z-index: 2;
     background-color: var(--bg-elevated);
     color: var(--text-secondary);
     font-size: 12px;
@@ -875,7 +868,7 @@ tbody tr:hover { background-color: var(--bg-hover); }
     border-radius: var(--radius-md);
     padding: 14px 16px;
     cursor: pointer;
-    transition: all 0.14s ease;
+    transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
 }
 
 .depth-option:hover {
@@ -1023,8 +1016,6 @@ tbody tr:hover { background-color: var(--bg-hover); }
     position: fixed;
     inset: 0;
     background-color: var(--modal-scrim);
-    backdrop-filter: blur(8px);
-    -webkit-backdrop-filter: blur(8px);
     z-index: 90;
     display: none;
     align-items: center;
@@ -1090,7 +1081,7 @@ tbody tr:hover { background-color: var(--bg-hover); }
     font-size: 12px;
     font-weight: 500;
     cursor: pointer;
-    transition: all 0.14s ease;
+    transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
     white-space: nowrap;
 }
 
