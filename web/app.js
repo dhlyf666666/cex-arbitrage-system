@@ -319,7 +319,7 @@ function buildStrategyGuideHtml(archKey) {
     return `
         <div class="guide-hero">
             <div class="guide-hero-title">${g.title}</div>
-            <div class="guide-hero-summary"><strong>一句话说白了：</strong>${g.oneLiner}</div>
+            <div class="guide-hero-summary"><strong>说明：</strong>${g.oneLiner}</div>
         </div>
         <div class="guide-card">
             <div class="guide-card-title">💡 举个真实例子：钱到底是怎么赚到手的？</div>
