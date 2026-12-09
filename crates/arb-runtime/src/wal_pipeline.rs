@@ -125,15 +125,11 @@ impl<T: Send + 'static> AsyncBatchWriter<T> {
         })
         .await;
         let elapsed_us = started.elapsed().as_micros() as u64;
-        let mut cur = tel.pending_depth.load(Ordering::Relaxed);
-        while let Err(actual) = tel.pending_depth.compare_exchange_weak(
-            cur,
-            cur.saturating_sub(count),
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            cur = actual;
-        }
+        tel.pending_depth
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(count))
+            })
+            .ok();
         tel.flushed_records_total
             .fetch_add(count as u64, Ordering::Relaxed);
         tel.flushed_batches_total.fetch_add(1, Ordering::Relaxed);
