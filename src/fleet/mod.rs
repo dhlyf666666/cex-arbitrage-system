@@ -121,19 +121,45 @@ impl ClusterFleetCoordinator {
     }
 
     pub fn enqueue_sim_scenario(&self, scenario: &str) {
-        let target_opt = self
-            .nodes
-            .iter()
-            .find(|e| {
-                e.value().status == WorkerNodeStatus::Online
-                    && !e.value().assigned_instance_ids.is_empty()
+        let wanted_prefix = match scenario {
+            "funding" => "derivatives_funding_lifecycle",
+            "triangular" => "auto_graph_triangular",
+            "wick_sniper" => "dislocation_wick_sniper",
+            _ => "spatial_",
+        };
+
+        let lease_matched_node = self
+            .assignments
+            .read()
+            .values()
+            .find(|l| {
+                l.enabled
+                    && l.archetype_key.starts_with(wanted_prefix)
+                    && l.assigned_node_id
+                        .as_deref()
+                        .and_then(|nid| self.nodes.get(nid))
+                        .map(|n| n.status == WorkerNodeStatus::Online)
+                        .unwrap_or(false)
+            })
+            .and_then(|l| l.assigned_node_id.clone());
+
+        let target_opt = lease_matched_node
+            .or_else(|| {
+                self.nodes
+                    .iter()
+                    .find(|e| {
+                        e.value().status == WorkerNodeStatus::Online
+                            && !e.value().assigned_instance_ids.is_empty()
+                    })
+                    .map(|e| e.key().clone())
             })
             .or_else(|| {
                 self.nodes
                     .iter()
                     .find(|e| e.value().status == WorkerNodeStatus::Online)
-            })
-            .map(|e| e.key().clone());
+                    .map(|e| e.key().clone())
+            });
+
         if let Some(nid) = target_opt {
             self.pending_scenarios
                 .entry(nid)
