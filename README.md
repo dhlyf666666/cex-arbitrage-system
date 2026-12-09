@@ -4,7 +4,7 @@
 
 An institutional-grade, commercial-ready **Centralized Exchange (CEX) Arbitrage Trading Desk & Independent Admin Control Plane** written from scratch in **Rust** (`Tokio` + native WebSockets + `rust_decimal` + `aes-gcm` AES-256-GCM Vault + `rusqlite` SQLite WAL + `Axum` + Prometheus `/metrics`).
 
-Engineered for real-world multi-account quantitative operations across **Binance**, **OKX**, and **Bybit**, featuring strict separation between **Portal A: Real-Time Trading Desk (`/desk`, 6 views)** and **Portal B: Dedicated System & Risk Admin Console (`/admin`, 9 views)**, **4-Role RBAC (`SuperAdmin`, `RiskOfficer`, `QuantOperator`, `Viewer`)**, **Granular Symbol × Account × Direction × Depth Routing Rules**, **Dynamic WebSocket Connection Sharding & Bandwidth Pruning**, and **12 Enterprise Quantitative Safeguards**.
+Engineered for real-world multi-account quantitative operations across **Binance**, **OKX**, and **Bybit**, featuring strict separation between **Portal A: Real-Time Observation Desk (`/desk`, 8 Apple HIG views)** and **Portal B: Dedicated System & Risk Admin Console (`/admin`, 13 enterprise views)**, **4-Role RBAC (`SuperAdmin`, `RiskOfficer`, `QuantOperator`, `Viewer`)**, **Granular Symbol × Account × Direction × Depth Routing Rules**, **Dynamic WebSocket Connection Sharding & Bandwidth Pruning**, and **12 Enterprise Quantitative Safeguards**.
 
 ---
 
@@ -19,11 +19,30 @@ Engineered for real-world multi-account quantitative operations across **Binance
 
 ---
 
+## UI Screenshots (Apple HIG Dual-Portal Console)
+
+### 1. Real-Time Observation Desk (`/desk`) — Live PnL Overview & Active Strategies
+![Observation Desk — Live PnL Overview](./docs/assets/desk-overview.png)
+
+### 2. Real-Time Observation Desk (`/desk`) — Multi-Exchange Orderbooks & Funding Rate Ranking
+![Observation Desk — Orderbooks & Funding Rates](./docs/assets/desk-market-orderbooks.png)
+
+### 3. System Admin Backend (`/admin`) — Granular Trading Pair × Account × Depth Rule Matrix
+![Admin Backend — Trading Pair Routing Rules](./docs/assets/admin-routing-rules.png)
+
+### 4. System Admin Backend (`/admin`) — 4-Tier Market Depth (`BBO` / `L2-5` / `L2-20` / `L2-50`) & WS Sharding
+![Admin Backend — Market Depth & WS Subscriptions](./docs/assets/admin-ws-subscriptions.png)
+
+### 5. System Admin Backend (`/admin`) — Strategy Lifecycle Management & Strategy Details Modal
+![Admin Backend — Strategy Management & Guide Modal](./docs/assets/admin-strategy-guide.png)
+
+---
+
 ## What Makes ArbitrageOS v1.0 Commercial-Grade
 
 ### 1. Dual-Portal Architecture & 4-Tier RBAC (`中文 / EN`)
-- **Portal A — Real-Time Trading Desk (`/desk`, 6 Views)**: Live Desk Overview (Protected NAV, Net PnL, 50ms Alpha Survival), L2/BBO Matrix & Live WS Shard Topology, Derivatives Liquidation & ADL Monitor, OMS Blotter & Residual Dust Sweeper, PnL Waterfall Attribution & Alpha Decay Analyzer, and 5 Black-Swan Active Defense Shields.
-- **Portal B — Dedicated Admin Control Console (`/admin`, 9 Views)**: 3-Step Guided Onboarding Wizard & 1-Click Preset Marketplace, Multi-Account & Sub-Account Encrypted Vault, Instrument Precision & Wallet Health Catalog, Granular Symbol × Account × Direction × Depth Rule Matrix, Market Data Subscription & WS Sharding Governor, Strategy Factory & 4-Stage Canary Lifecycle (`Backtest -> ShadowPaper -> CanaryLive -> ProductionLive`), Treasury Protected NAV & Macro Base-Inventory Beta Hedger, Event-Driven Latency Backtester & RiskOfficer Master Ceilings, and RBAC Users & Config Version Rollback.
+- **Portal A — Real-Time Observation Desk (`/desk`, 8 Apple HIG Views)**: Live Desk Overview (Protected NAV, Net PnL, 50ms Alpha Survival), Dedicated Filterable Arbitrage Opportunities Center, L2/BBO Orderbook & Funding Matrix, Live WS Shard Topology & Bandwidth Governor, Derivatives Liquidation & ADL Monitor, OMS Blotter & Residual Dust Sweeper, PnL Waterfall Attribution & Alpha Decay Analyzer, and Black-Swan Active Defense Shields.
+- **Portal B — Dedicated Admin Control Console (`/admin`, 13 Enterprise Views)**: 3-Step Guided Onboarding Wizard & 1-Click Preset Marketplace, Multi-Account & Sub-Account Encrypted Vault, Market Data Depth & WS Sharding Governor, Instrument Precision & Wallet Health Catalog, Granular Symbol × Account × Direction × Depth Rule Matrix, Strategy Factory & 4-Stage Canary Lifecycle (`Backtest -> ShadowPaper -> CanaryLive -> ProductionLive`) with built-in plain-language Strategy Details modals, Event-Driven Latency Backtester, Cross-Exchange Protected NAV Transfers, Macro Base-Inventory Beta Hedger, RiskOfficer Master Ceilings, Multi-Channel Webhook Alerts, and RBAC Users & Config Version Rollback.
 - **4-Role RBAC Separation**:
   - `SuperAdmin`: Full system control including AES-256-GCM encrypted API credentials and RBAC users.
   - `RiskOfficer`: Exclusively governs `MasterRiskCeiling` (hard order/exposure/drawdown caps & Black-Swan thresholds).
@@ -59,8 +78,8 @@ Engineered for real-world multi-account quantitative operations across **Binance
 ```mermaid
 flowchart TB
     subgraph Portals["Dual-Portal Web Application (中文 / EN + 4-Role RBAC)"]
-        Desk["Portal A: Trading Desk (/desk · 6 Live Views)"]
-        Admin["Portal B: Admin Control Console (/admin · 9 Config Views)"]
+        Desk["Portal A: Observation Desk (/desk · 8 Apple HIG Views)"]
+        Admin["Portal B: Admin Control Console (/admin · 13 Config Views)"]
     end
 
     subgraph ControlPlane["Axum Enterprise Control Plane & Observability"]
