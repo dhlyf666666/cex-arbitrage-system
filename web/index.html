@@ -17,7 +17,7 @@
                 <div class="sidebar-brand">
                     <div class="brand-title">
                         <span>ArbitrageOS</span>
-                        <span style="font-size:11px;padding:1px 6px;border-radius:4px;background:#1e293b;color:#38bdf8;">v1.0</span>
+                        <span class="brand-version">v1.0</span>
                     </div>
                     <div class="brand-sub" data-i18n="brand_sub">多交易所量化套利系统</div>
                 </div>
@@ -160,9 +160,9 @@
             </div>
 
             <div class="sidebar-footer">
-                <div>配置版本: <span id="side-cfg-ver" style="color:#4ade80;">v1</span> · SQLite</div>
-                <div>行情省流: <span id="side-ws-saved" style="color:#38bdf8;">0%</span></div>
-                <div>运行时间: <span id="side-uptime">0s</span> · <a href="/metrics" target="_blank" style="color:#38bdf8;text-decoration:none;">/metrics</a></div>
+                <div>配置版本: <span id="side-cfg-ver" class="pos">v1</span> · SQLite</div>
+                <div>行情省流: <span id="side-ws-saved" class="cyan-text">0%</span></div>
+                <div>运行时间: <span id="side-uptime">0s</span> · <a href="/metrics" target="_blank">/metrics</a></div>
             </div>
         </aside>
 
@@ -182,7 +182,7 @@
                         <option value="quant_operator">当前身份: 交易操作员 (管币对/策略)</option>
                         <option value="viewer">当前身份: 只读观察员 (仅可查看)</option>
                     </select>
-                    <button id="btn-admin-theme" class="btn hidden" onclick="toggleAdminTheme()">切换深浅色</button>
+                    <button id="btn-admin-theme" class="btn" onclick="toggleAdminTheme()">深色外观</button>
                     <button id="btn-pause" class="btn" onclick="togglePause()">暂停自动下单</button>
                     <button id="btn-kill" class="btn btn-danger" onclick="tripCircuitBreaker()">紧急停机</button>
                     <button id="btn-lang" class="btn" onclick="toggleLanguage()">EN / 中文</button>
@@ -265,9 +265,9 @@
                             <div class="panel-body">
                                 <div class="chart-box">
                                     <svg id="pnl-svg" viewBox="0 0 640 175" preserveAspectRatio="none" style="width:100%;height:100%;">
-                                        <line x1="0" y1="88" x2="640" y2="88" stroke="hsl(218, 15%, 18%)" stroke-dasharray="4 4" />
-                                        <path id="pnl-area" d="" fill="hsla(199, 84%, 54%, 0.12)" />
-                                        <path id="pnl-line" d="" fill="none" stroke="hsl(199, 84%, 54%)" stroke-width="2" />
+                                        <line x1="0" y1="88" x2="640" y2="88" stroke="var(--chart-grid)" stroke-dasharray="4 4" />
+                                        <path id="pnl-area" d="" fill="var(--apple-blue-soft)" />
+                                        <path id="pnl-line" d="" fill="none" stroke="var(--apple-blue)" stroke-width="2" />
                                     </svg>
                                 </div>
                             </div>

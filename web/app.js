@@ -189,10 +189,38 @@ function toggleMenuGroup(groupId) {
     if (el) el.classList.toggle('hidden');
 }
 
+const BUILTIN_ZH_NAMES = {
+    'Majors High-Freq Spatial (IOC)': '主流币跨所极速搬砖策略',
+    'Altcoin Lead-Lag Maker-Taker': '山寨币一挂一吃返佣策略',
+    'UTA Delta-Neutral Funding Carry (TWAP)': '统一账户期现吃资金费率策略',
+    'Binance Auto-Graph Triangular': '币安单所三角循环套利策略',
+    'Conservative UTA Cash & Carry Yield': '稳健期现吃资金费率策略',
+    'Majors BBO Ultra-Low-Latency Spatial': '主流币一档极速跨所吃单策略',
+    'VIP Volume Farming & Zero-Fee Rebalancer': 'VIP 晋升刷量与零费率搬仓策略',
+    'Binance Master (Classic)': '币安主账户 (普通分仓)',
+    'OKX Institutional UTA': '欧易统一保证金账户 (UTA)',
+    'Bybit Prop Sub-01 (UTA)': 'Bybit 做市子账户 (UTA)'
+};
+
+function localizeName(raw) {
+    if (currentLang === 'zh' && BUILTIN_ZH_NAMES[raw]) {
+        return BUILTIN_ZH_NAMES[raw];
+    }
+    return raw;
+}
+
+function applyAppearance() {
+    document.documentElement.dataset.theme = adminDarkTheme ? 'dark' : 'light';
+    const btn = document.getElementById('btn-admin-theme');
+    if (btn) {
+        btn.textContent = adminDarkTheme ? '浅色外观' : '深色外观';
+    }
+}
+
 function toggleAdminTheme() {
     adminDarkTheme = !adminDarkTheme;
     localStorage.setItem('arb_admin_dark', String(adminDarkTheme));
-    document.getElementById('app-shell').classList.toggle('admin-dark', adminDarkTheme);
+    applyAppearance();
 }
 
 function switchPortal(portal) {
@@ -203,15 +231,12 @@ function switchPortal(portal) {
     const bDesk = document.getElementById('btn-portal-desk');
     const bAdm = document.getElementById('btn-portal-admin');
     const breadBar = document.getElementById('admin-breadcrumb-bar');
-    const themeBtn = document.getElementById('btn-admin-theme');
 
     if (portal === 'admin') {
         shell.classList.add('admin-mode');
-        shell.classList.toggle('admin-dark', adminDarkTheme);
         deskNav.classList.add('hidden');
         admNav.classList.remove('hidden');
         breadBar.classList.remove('hidden');
-        themeBtn.classList.remove('hidden');
         bDesk.className = 'portal-tab';
         bAdm.className = 'portal-tab active-admin';
         if (!currentView.startsWith('adm-')) switchView('adm-wizard');
@@ -221,11 +246,10 @@ function switchPortal(portal) {
         }
         refreshAdminExtras();
     } else {
-        shell.classList.remove('admin-mode', 'admin-dark');
+        shell.classList.remove('admin-mode');
         admNav.classList.add('hidden');
         deskNav.classList.remove('hidden');
         breadBar.classList.add('hidden');
-        themeBtn.classList.add('hidden');
         bAdm.className = 'portal-tab';
         bDesk.className = 'portal-tab active-desk';
         if (!currentView.startsWith('desk-')) switchView('desk-overview');
@@ -444,7 +468,7 @@ function renderDeskInstances(instances) {
         const stCls = i.stage === 'production_live' ? 'tag-positive' : (i.stage === 'shadow_paper' ? 'tag-cyan' : 'tag-warning');
         const pnl = Number(i.realized_pnl_usd);
         return `<tr>
-            <td><strong>${i.name}</strong><div class="muted">${DEPTH_LABELS[i.depth_tier] || i.depth_tier} · ${i.symbols.join(', ')}</div></td>
+            <td><strong>${localizeName(i.name)}</strong><div class="muted">${DEPTH_LABELS[i.depth_tier] || i.depth_tier} · ${i.symbols.join(', ')}</div></td>
             <td><span class="tag ${stCls}">${STAGE_LABELS[i.stage] || i.stage}</span></td>
             <td class="num">${i.trades_count} / ${i.shadow_signals_count}</td>
             <td class="num ${pnl >= 0 ? 'pos' : 'neg'}">${pnl >= 0 ? '+' : ''}$${fmtNum(pnl, 4)}</td>
@@ -668,7 +692,7 @@ function renderAccountsTable(accounts) {
 
     document.getElementById('accounts-tbody').innerHTML = filtered.map(a => `<tr>
         <td class="mono"><strong>${a.account_id}</strong></td>
-        <td><strong>${a.label}</strong> <span class="tag tag-cyan">${a.exchange.toUpperCase()}</span></td>
+        <td><strong>${localizeName(a.label)}</strong> <span class="tag tag-cyan">${a.exchange.toUpperCase()}</span></td>
         <td><span class="tag ${a.environment === 'mainnet' ? 'tag-warning' : 'tag-positive'}">${envNames[a.environment] || a.environment}</span></td>
         <td>${a.margin_mode === 'unified_trading_account' ? '<span class="tag tag-cyan">统一账户 UTA</span>' : '<span class="tag">普通分仓</span>'}</td>
         <td>${a.vip_tier} · ${a.platform_token_fee_discount ? '<span class="pos">平台币抵扣</span>' : '<span class="warn-text">扣币自动多买补齐</span>'}</td>
@@ -751,7 +775,7 @@ function renderAdminInstances(instances) {
         const btnTxt = i.stage === 'shadow_paper' ? '升级为小额实盘' : (i.stage === 'canary_live' ? '升级为正式运行' : '切回模拟试跑');
         const stCls = i.stage === 'production_live' ? 'tag-positive' : (i.stage === 'shadow_paper' ? 'tag-cyan' : 'tag-warning');
         return `<tr>
-            <td><strong>${i.name}</strong><div class="mono muted">${i.instance_id}</div></td>
+            <td><strong>${localizeName(i.name)}</strong><div class="mono muted">${i.instance_id}</div></td>
             <td>${ARCH_LABELS[i.archetype] || i.archetype}</td>
             <td><span class="tag ${stCls}">${STAGE_LABELS[i.stage] || i.stage}</span></td>
             <td class="mono">${i.symbols.join(', ')}</td>
@@ -914,14 +938,14 @@ function openRuleModal(symbolOrNull) {
     document.getElementById('rule-spot-checkboxes').innerHTML = accounts.map(a => `
         <label class="check-pill">
             <input type="checkbox" name="rule-spot-acc" value="${a.account_id}" ${selSpot.has(a.account_id) ? 'checked' : ''} />
-            <span>${a.label} (${a.exchange.toUpperCase()})</span>
+            <span>${localizeName(a.label)} (${a.exchange.toUpperCase()})</span>
         </label>
     `).join('');
 
     document.getElementById('rule-perp-checkboxes').innerHTML = accounts.map(a => `
         <label class="check-pill">
             <input type="checkbox" name="rule-perp-acc" value="${a.account_id}" ${selPerp.has(a.account_id) ? 'checked' : ''} />
-            <span>${a.label} (${a.exchange.toUpperCase()})</span>
+            <span>${localizeName(a.label)} (${a.exchange.toUpperCase()})</span>
         </label>
     `).join('');
 
@@ -966,9 +990,9 @@ async function deleteRule(symbol) {
 
 function openAccountModal(accountIdOrNull) {
     const existing = accountIdOrNull ? (latestState?.accounts || []).find(a => a.account_id === accountIdOrNull) : null;
-    document.getElementById('modal-acc-title').textContent = existing ? `编辑账户：${existing.label}` : '新增交易所账户';
+    document.getElementById('modal-acc-title').textContent = existing ? `编辑账户：${localizeName(existing.label)}` : '新增交易所账户';
     document.getElementById('acc-id').value = existing ? existing.account_id : 'bn-sub-02';
-    document.getElementById('acc-label').value = existing ? existing.label : '币安子账户 02';
+    document.getElementById('acc-label').value = existing ? localizeName(existing.label) : '币安子账户 02';
     document.getElementById('acc-ex').value = existing ? existing.exchange : 'binance';
     document.getElementById('acc-env').value = existing ? existing.environment : 'local_paper';
     document.getElementById('acc-margin').value = existing ? existing.margin_mode : 'unified_trading_account';
@@ -1015,7 +1039,7 @@ function openInstanceModal(instanceId) {
     const inst = (latestState?.instances || []).find(i => i.instance_id === instanceId);
     if (!inst) return;
     document.getElementById('inst-id').value = inst.instance_id;
-    document.getElementById('inst-name').value = inst.name;
+    document.getElementById('inst-name').value = localizeName(inst.name);
     document.getElementById('inst-stage').value = inst.stage;
     document.getElementById('inst-notional').value = inst.order_notional_usd;
     document.getElementById('inst-spread').value = inst.min_net_spread_bps;
@@ -1137,7 +1161,7 @@ async function instantiatePreset(tplId) {
             method: 'POST',
             body: JSON.stringify({ stage: 'shadow_paper' })
         });
-        showToast(`已成功添加策略【${r.instance.name}】，当前处于「模拟试跑」模式！`);
+        showToast(`已成功添加策略【${localizeName(r.instance.name)}】，当前处于「模拟试跑」模式！`);
         switchView('adm-instances');
     } catch (e) { showToast(e.message, true); }
 }
@@ -1199,7 +1223,7 @@ async function promoteInstance(instanceId, nextStage) {
     try {
         const updated = Object.assign({}, existing, { stage: nextStage });
         await apiFetch('/api/admin/instances', { method: 'PUT', body: JSON.stringify(updated) });
-        showToast(`策略【${existing.name}】已切换为：${STAGE_LABELS[nextStage] || nextStage}`);
+        showToast(`策略【${localizeName(existing.name)}】已切换为：${STAGE_LABELS[nextStage] || nextStage}`);
     } catch (e) { showToast(e.message, true); }
 }
 
@@ -1365,6 +1389,7 @@ function connectWebSocket() {
 window.addEventListener('DOMContentLoaded', async () => {
     const roleSel = document.getElementById('rbac-role-select');
     if (roleSel) roleSel.value = simulatedRole;
+    applyAppearance();
     applyLanguage();
     switchPortal(currentPortal);
 
