@@ -220,69 +220,97 @@ const ARCH_LABELS = {
 
 const STRATEGY_GUIDES = {
     spatial_taker_taker: {
-        title: '跨所现货双边同时吃单套利（跨所极速搬砖）',
-        badge: '高频主流 · 无敞口瞬时锁利',
-        badgeCls: 'tag-cyan',
-        shortTip: '两家交易所出现差价时毫秒级一买一卖同时吃单，无需等待链上提币，瞬间赚取扣费净差价。',
-        overview: '当同一个币在 A 交易所卖一价显著低于 B 交易所买一价，且差价足以覆盖「双边吃单手续费 + 盘口深度滑点 + 您的最低净利门槛」时，系统在 1 毫秒内向两家交易所并发发出 IOC 立即成交单（低价所买入、高价所同时卖出等量底仓），总持币数量不变，账户里的 USDT 直接变多。',
-        mechanism: '<strong>并发双腿吃单（Taker + Taker）：</strong> 不走缓慢的区块链提币搬砖（链上提币动辄几分钟，价格早就变了），而是靠预先在两边放好的底仓<strong>同一瞬间低买高卖</strong>。系统会根据您选的 5档/20档深度自动算出整笔订单吃下去的真实均价（VWAP），只有扣完双边手续费还净赚才会开火。',
-        mathExample: '<strong>真实算账实例：</strong> 假设某秒 ETH 在币安卖价为 <strong>$3,418.00</strong>，同时在 Bybit 买价冲到 <strong>$3,424.80</strong>（毛差价 $6.80，约 <strong>19.9 bps</strong> / 0.199%）。按单笔 $2,000 下单：币安吃单费 7.5 bps ($1.50) + Bybit 吃单费 8.0 bps ($1.60) + 预估滑点 1.0 bps ($0.20) = 总成本 $3.30。双边瞬间成交后，<strong>单笔落袋净赚 +$0.68</strong>，全程耗时不到 10 毫秒。',
-        preparation: '<strong>开启前账户必须准备什么？</strong><br/>1. 必须在参与套利的两个交易所都放有<strong>「一半 USDT + 一半对应现货底仓（如 BTC/ETH/SOL）」</strong>，否则高价所没币可卖；<br/>2. 如果担心手里的现货底仓随大盘下跌亏钱，请到左侧<strong>【现货底仓保值对冲】</strong>一键开出等量 1 倍合约空单锁死底仓美元价值；<br/>3. 若未开启 BNB/OKB 抵扣手续费，系统会自动在买入端多买千分之一补齐扣币，防止仓位失衡。',
-        bestMarket: '<strong>最佳赚钱行情与深度建议：</strong><br/>• <strong>最赚钱时段</strong>：非农/CPI 数据发布、大盘急拉急跌插针、市场剧烈波动导致各所价格不同步时；<br/>• <strong>推荐币对与深度</strong>：BTC、ETH、SOL 等盘口极厚的主流币选 <strong>一档极速 (BBO)</strong> 或 <strong>5 档深度</strong> 抢速度；挂单较薄的山寨币务必选 <strong>20 档深度</strong> 防吃穿盘口。',
-        riskShield: '<strong>潜在风险与系统自动兜底机制：</strong><br/>• <strong>单边踏空（A 买到了、B 没卖掉）</strong>：系统内置毫秒级<strong>单边失败自动平仓回滚</strong>，立刻把已买到的币原所平掉，绝不让您裸持仓位扛暴跌；<br/>• <strong>暂停充提假差价陷阱</strong>：某所停止充提会导致价格虚高/虚低，系统检测到差价异常（如 >3.5%）或钱包维护时自动拒单拦截；<br/>• <strong>单边币卖光</strong>：两边余额失衡后系统会自动调高反向套利优先级把币搬回来，也可在【跨所资金与划转】走低费链调拨。',
-        paramAdvice: '<strong>参数填写建议：</strong><br/>• <strong>最低净利要求</strong>：建议填 <strong>3.5 ~ 6.0 bps</strong>（注意：系统已自动减掉手续费，这里填的是扣完手续费后还必须净赚的万分比）；<br/>• <strong>单笔下单金额</strong>：主流币建议 <strong>$1,000 ~ $5,000</strong>，山寨币建议 <strong>$300 ~ $1,200</strong>。'
+        title: '跨所现货搬砖（两边同时一买一卖）',
+        oneLiner: '同一个币，哪家交易所便宜就在哪家买，同一秒在贵的那家卖掉，赚中间的差价。',
+        example: `比如现在 <strong>ETH</strong> 在币安卖 <strong>3400 刀</strong>，在欧易能卖到 <strong>3408 刀</strong>，两边差了 8 刀。<br/>
+如果你从币安买了再提币去欧易卖，路上等好几分钟，差价早没了。所以正确做法是<strong>提前在币安放好 U，在欧易放好 1 个 ETH</strong>：<br/>
+• <strong>第 1 步（同一秒）</strong>：币安花 3400 U <strong>买进 1 个 ETH</strong>；<br/>
+• <strong>第 2 步（同一秒）</strong>：欧易<strong>卖出 1 个 ETH</strong> 拿到 3408 U。<br/>
+<strong>最终结果：</strong>你手里的 ETH 总数还是 1 个没少（只是从欧易挪到了币安），扣掉两边大约 5 刀手续费，你的 U <strong>当场白多了 3 刀</strong>！`,
+        prepAndParams: `<strong>1. 开跑前要放什么钱？</strong><br/>
+两边交易所<strong>都要放一半 U、一半币</strong>（比如各放 2000 U + 0.5 个 ETH）。只放 U 没币是卖不出去的！<br/>
+<span class="muted">（怕手里拿的币跌价？去左边菜单【现货底仓保值对冲】开个等量 1 倍空单锁住，币价怎么跌都不亏本金。）</span><br/><br/>
+<strong>2. 参数怎么填？</strong><br/>
+• <strong>最低净利要求</strong>：填 <strong>4 ~ 6</strong> 就行（系统已经自动把手续费扣掉了，这里填 5 的意思就是每 1000 刀扣完手续费至少净赚 0.5 刀才动手）；<br/>
+• <strong>行情深度</strong>：BTC、ETH 这种大币选<strong>一档</strong>或 <strong>5 档</strong>；挂单少的小币选 <strong>20 档</strong>防止买贵。`,
+        pitfalls: `• <strong>一边买成了、另一边没卖掉怎么办？</strong><br/>
+偶尔另一边被人抢先买走了，系统会在几毫秒内自动把刚买进来的币原价卖掉（最多亏几美分手续费），绝不会让你单边套住。<br/><br/>
+• <strong>一边的币卖光了怎么办？</strong><br/>
+跑久了可能欧易的币卖完了、全变成币安的币了。你可以等反向差价出来让它自己搬回去，或者去【跨所资金与划转】挑条便宜的链提过去。<br/><br/>
+• <strong>差价大得离谱敢做吗？</strong><br/>
+有时候某家交易所暂停充提，价格会差出好几个点（假差价）。系统发现差价太大或充提暂停会自动不买，防你买进提不出来。`
     },
     spatial_maker_taker: {
-        title: '跨所一挂一吃返佣套利（低费率做市对冲搬砖）',
-        badge: '高胜率 · 省一半手续费或拿返佣',
-        badgeCls: 'tag-positive',
-        shortTip: '先在低费率/负费率交易所挂限价单（享返佣或低费），成交瞬间立即去另一所吃单对冲锁利。',
-        overview: '普通双边吃单要付两份较贵的吃单手续费（合计约 15 bps），导致日常大量 8~14 bps 的小差价吃不到。本策略改为「一所贴盘口挂限价单（Maker）+ 被市场吃掉成交的瞬间立刻去另一所市价吃单对冲（Taker）」，手续费成本直接砍半甚至拿交易所负费率返佣，每天可捕捉的机会数量通常是双吃策略的 3~5 倍！',
-        mechanism: '<strong>被动挂单（Post-Only Maker）+ 毫秒级主动对冲（IOC Taker）：</strong> 系统实时盯住深度最深的主导交易所（如币安）价格，在跟随交易所（如 Bybit / OKX）自动挂出带有目标价差的只做 Maker 限价单。若主导所价格反向移动则毫秒级撤单重挂；一旦挂单被别人吃掉成交，立即在主导所发出反向吃单把敞口平掉。',
-        mathExample: '<strong>真实算账实例：</strong> 假设您在 Bybit 做市子号拥有 <strong>-0.5 bps 挂单负费率返佣</strong>，币安吃单费为 7.5 bps，两边总手续费成本仅 <strong>7.0 bps</strong>（比双吃省下一半以上！）。当两所之间出现常见的 <strong>11.5 bps</strong> 日常微差价时，挂单成交并完成币安对冲，每 $1,000 本金即可稳赚 <strong>4.5 bps (+$0.45)</strong>，积少成多极其可观。',
-        preparation: '<strong>开启前账户必须准备什么？</strong><br/>1. 两个交易所同样需要备有 USDT 与对应币种底仓（或开通<strong>统一保证金账户 UTA</strong> 共享跨币种保证金）；<br/>2. 强烈建议将挂单端放在<strong>挂单费率最低（Maker 费率低或负费率返佣）</strong>的交易所账户，对冲端放在盘口最厚的币安或欧易。',
-        bestMarket: '<strong>最佳赚钱行情与深度建议：</strong><br/>• <strong>最赚钱时段</strong>：24 小时日常横盘震荡市、温和波动行情（双吃策略没机会时，一挂一吃依然在高频成交）；<br/>• <strong>推荐币对与深度</strong>：SOL、ARB、XRP、DOGE 等波动活跃币种；行情深度推荐 <strong>20 档盘口深度 (L2-20档)</strong>，确保对冲端盘口足够厚。',
-        riskShield: '<strong>潜在风险与系统自动兜底机制：</strong><br/>• <strong>挂单成交瞬间大盘单边暴冲</strong>：若突发大瀑布打穿挂单，去另一所对冲可能滑点。系统通过实时监控主导所盘口，价格异动先一步撤单；一旦成交则 100% 强制立即对冲绝不留过夜敞口。',
-        paramAdvice: '<strong>参数填写建议：</strong><br/>• <strong>最低净利要求</strong>：建议填 <strong>4.0 ~ 8.0 bps</strong>（留出 1~2 bps 应对对冲腿微滑点的安全垫）；<br/>• <strong>单笔下单金额</strong>：建议设小而高频，单笔 <strong>$300 ~ $1,500</strong> 最易瞬间全额对冲。'
+        title: '跨所挂单搬砖（先挂单省手续费，成交再去另一家补货）',
+        oneLiner: '不急着两边直接硬买，先在一家挂个单等着别人来买（省一半手续费），一旦成交立刻去另一家补回来。',
+        example: `上面第 1 种策略虽然快，但两边都是直接吃现成的单子，<strong>要交两份最贵的手续费</strong>，平时常见的小差价根本不够交手续费。<br/>
+这个策略换了个聪明打法：<br/>
+• 比如现在币安 SOL 卖 <strong>100 刀</strong>，你就在 Bybit <strong>挂一个 100.12 刀的卖单</strong>等着（挂单手续费极低，有的平台甚至倒贴你返佣）；<br/>
+• 只要有人把你 Bybit 100.12 刀的单子买走了，系统<strong>立马去币安花 100 刀买回来补上</strong>。<br/>
+<strong>最终结果：</strong>省掉了一半手续费，别人做不了的小差价你全能做，一天能成交的次数比第 1 种多好几倍！`,
+        prepAndParams: `<strong>1. 开跑前要放什么钱？</strong><br/>
+和第 1 种一样，两边交易所都要放好 <strong>U 和对应的币</strong>。最好把挂单放在你手续费最便宜的那个交易所账号上。<br/><br/>
+<strong>2. 参数怎么填？</strong><br/>
+• <strong>最低净利要求</strong>：填 <strong>4 ~ 8</strong>（留一点余量，防止去另一家补货时价格跳了一丁点）；<br/>
+• <strong>单笔下单金额</strong>：别设太大，<strong>300 ~ 1500 刀</strong>最好，单子小去另一家补货一秒就能补完；<br/>
+• <strong>行情深度</strong>：建议选 <strong>20 档深度</strong>，看得更准。`,
+        pitfalls: `• <strong>挂在那里的单子一直没成交要紧吗？</strong><br/>
+不要紧，没成交一分钱手续费都不收；一旦另一家参考价格变了，系统会自动帮你撤单重新挂。<br/><br/>
+• <strong>什么时候容易吃亏？</strong><br/>
+如果刚好遇到大盘突然一根大针暴跌，别人把你的买单砸成交了，你去另一家卖的时候价格可能也掉了一点。所以单笔金额别填太大，震荡行情开它最舒服。`
     },
     derivatives_funding_lifecycle: {
-        title: '期现对冲吃资金费率策略（买现货 + 空合约稳健收息）',
-        badge: '稳健大资金 · 不怕币价涨跌稳收息',
-        badgeCls: 'tag-positive',
-        shortTip: '买入现货同时做空等量 1~3 倍永续合约，币价涨跌盈亏完全相抵，每 8 小时稳收多头支付的资金费利息。',
-        overview: '这是量化机构最核心的大资金稳健生息策略（俗称 Cash & Carry 期现套利）。当市场看多情绪浓厚时，永续合约多头每 8 小时（部分币种每 4 小时）都要向空头支付一笔资金费利息（折合年化常达 15%~80%+）。系统买入现货的同时开出完全等量的永续合约空单：币涨时现货赚的钱刚好等于空单亏的钱；币跌时空单赚的钱刚好补上现货跌的钱——本金纹丝不动，每 8 小时白拿利息！',
-        mechanism: '<strong>同账户 Delta 中性建仓 + 自动收息 + 费率转负自动平仓：</strong> 系统实时扫描全市场资金费率年化收益，并且计算「赚回建仓双边手续费需要几天（回本天数）」。只有年化足够高且回本天数短（如 < 3 天）才分批建仓；持仓期间持续收息，一旦资金费率连续转负（变成空头倒贴钱），系统自动同步卖出现货 + 平掉合约空单落袋离场。',
-        mathExample: '<strong>真实算账实例：</strong> 投入 <strong>$10,000 USDT</strong> 在欧易统一账户做 SOL 期现套利：买 $6,700 SOL 现货 + 2 倍杠杆做空等量 $6,700 SOL 永续合约（建仓双边总手续费约 $9.30）。若当时 SOL 每 8 小时资金费率为 <strong>+0.05%</strong>（一天收 3 次即每日 0.15%，折合年化 <strong>54.7%</strong>），每天可净收利息 <strong>+$10.05</strong> —— 建仓不到 1 天就赚回手续费，持仓 30 天即可无惧涨跌稳赚约 <strong>+$290</strong>！',
-        preparation: '<strong>开启前账户必须准备什么？（最省心！）</strong><br/>1. <strong>只需要在单家交易所账户里放纯 USDT 即可</strong>，不需要提前买任何现货底仓，也不需要跨交易所搬钱；<br/>2. <strong>强烈推荐使用欧易 (OKX) 或 Bybit 的「统一保证金账户 (UTA)」</strong>：买进来的现货可以直接充当合约空单的保证金，抗暴涨能力比普通分仓账户高出一倍以上！',
-        bestMarket: '<strong>最佳赚钱行情与深度建议：</strong><br/>• <strong>最赚钱时段</strong>：牛市、反弹行情或热门币种资金费率持续为正（观测端【实时盘口与费率】标有绿色「高息推荐」、年化 > 25%）的阶段；<br/>• <strong>推荐深度</strong>：对毫秒延迟不敏感，选默认的 <strong>5 档盘口深度 (L2-5档)</strong> 即可精准控制建仓均价。',
-        riskShield: '<strong>潜在风险与系统自动兜底机制：</strong><br/>• <strong>币价单日暴涨导致空单强平风险</strong>：系统内置 <strong>15% 强平安全距离红线</strong>，实时监控合约强平价；一旦距离强平不足 15%，自动双边减仓释放保证金，绝不让合约单腿爆仓；<br/>• <strong>ADL 自动减仓风险</strong>：实时监控交易所 5 格 ADL 指示灯，亮起 4 格高危灯时立即发出告警提示移仓。',
-        paramAdvice: '<strong>参数填写建议：</strong><br/>• <strong>单笔下单金额</strong>：适合中大资金配置，可设 <strong>$1,000 ~ $10,000</strong>；<br/>• <strong>最低净利要求 / 年化门槛</strong>：保持默认 5~10 bps 基差保护，优先挑选每 8h 费率 > 0.02%（年化 > 22%）的币对。'
+        title: '期现套利吃利息（买现货 + 开等量空单，不赌涨跌白拿利息）',
+        oneLiner: '买多少现货，就同时开多少 1 倍合约空单，把币价涨跌完全抵消掉，专门赚每 8 小时发一次的合约利息。',
+        example: `行情好的时候大家都爱开合约做多，交易所规定<strong>每 8 小时（一天 3 次）让做多的人给做空的人发一笔“资金费利息”</strong>，很多时候年化能有 <strong>20% ~ 60% 以上</strong>。<br/>
+假设你拿 <strong>10000 刀</strong> 出来做 ETH：<br/>
+• 拿 <strong>5000 刀买进 ETH 现货</strong>，同时拿剩下 <strong>5000 刀开等量的 1 倍 ETH 空单</strong>；<br/>
+• 如果 ETH <strong>涨了 500 刀</strong>：现货赚 500，空单亏 500 —— <strong>抵消完本金还是 10000 刀</strong>；<br/>
+• 如果 ETH <strong>跌了 500 刀</strong>：现货亏 500，空单赚 500 —— <strong>抵消完本金依然是 10000 刀</strong>！<br/>
+<strong>最终结果：</strong>币价怎么涨跌都伤不到你本金，但<strong>每过 8 小时你就白领一笔利息</strong>！一般拿 1~2 天就把手续费赚回来了，后面拿多久就纯赚多久。等哪天变成空头要倒贴钱了，系统自动帮你把现货和空单一起平掉。`,
+        prepAndParams: `<strong>1. 开跑前要放什么钱？（最省心的一种！）</strong><br/>
+<strong>只需要在一家交易所里放纯 USDT 就行！</strong>不用提前买币，也不用跨交易所转钱。<br/>
+强烈建议用欧易或 Bybit 的<strong>「统一账户 (UTA)」</strong>，买进来的现货也能算保证金，抗暴涨能力强一倍。<br/><br/>
+<strong>2. 参数怎么填？</strong><br/>
+• <strong>单笔下单金额</strong>：适合大资金稳稳收息，填 <strong>1000 ~ 10000 刀</strong>都可以；<br/>
+• <strong>行情深度</strong>：这个不拼毫秒手速，选默认的 <strong>5 档深度</strong>就够了。`,
+        pitfalls: `• <strong>唯一的坑：币价猛涨把空单爆仓了怎么办？</strong><br/>
+如果你杠杆开太高，遇到币价一天翻倍，现货虽然大赚，但合约空单可能保证金不够被强平。所以系统默认只开 1~3 倍低杠杆，而且只要离强平线不到 <strong>15%</strong>，系统会自动帮你减仓保命，绝不让它单边爆仓。<br/><br/>
+• <strong>什么时候适合开？</strong><br/>
+看观测端【实时盘口与费率】页面，哪个币标了绿色「高息推荐」（年化 > 25%）开哪个最划算。`
     },
     auto_graph_triangular: {
-        title: '单交易所自动有向图三角循环套利（单所闭环换币）',
-        badge: '单所纯 USDT 即可跑 · 零跨所风险',
-        badgeCls: 'tag-warning',
-        shortTip: '在同一家交易所内自动用 USDT → 币A → 币B → 换回 USDT，吃交叉交易对（如 ETH/BTC）的瞬间汇率定价偏差。',
-        overview: '完全不需要在多家交易所开户，只用一家交易所（如币安）里的纯 USDT 就能跑！市场暴涨暴跌时，USDT 主盘（BTC/USDT、ETH/USDT）反应极快，但币币交叉盘（如 ETH/BTC、SOL/BTC、SOL/ETH）往往慢半拍出现汇率偏离。系统内置有向图搜索算法，自动发现全所三角闭环并在几毫秒内连续完成三次换币，拿 USDT 出发、最终收回更多的 USDT！',
-        mechanism: '<strong>有向图三腿闭环（USDT → A → B → USDT）：</strong> 系统自动扫描所内所有交易对构建汇率闭环图，实时计算 `第1腿买价 × 第2腿交叉汇率 × 第3腿卖价`，并严格扣除<strong>三次交易手续费总和 + 三腿最小下单精度取整损耗</strong>。只有三步走完回到手里的 USDT 确定比出发时多，才会触发执行。',
-        mathExample: '<strong>真实算账实例：</strong> 币安账户投入 <strong>$1,000.00 USDT</strong>。某秒 BTC 急拉导致 ETH/BTC 交叉盘滞后偏离 <strong>34 bps (0.34%)</strong>：系统瞬间执行 ① 1,000 USDT 买 BTC → ② 拿 BTC 换入被低估的 ETH → ③ 把 ETH 卖回 USDT。币安开启 BNB 抵扣后单次手续费 6.75 bps，三步合计手续费 20.25 bps ($2.02)，三步走完账户收回 <strong>1,001.37 USDT</strong>，单次闭环净赚 <strong>+$1.37</strong>，手里不留任何山寨币！',
-        preparation: '<strong>开启前账户必须准备什么？（零门槛！）</strong><br/>1. <strong>只需在单家交易所（强烈推荐交叉交易对最丰富的币安 Binance）放纯 USDT 即可</strong>；<br/>2. <strong>强烈建议开启 BNB 平台币抵扣手续费或使用 VIP 账号</strong>：因为三角套利一轮要付 3 次手续费，手续费每省 0.02%，每天能吃到的三角机会数量就会翻倍！',
-        bestMarket: '<strong>最佳赚钱行情与深度建议：</strong><br/>• <strong>最赚钱时段</strong>：BTC 或 ETH 突然快速拉升/跳水，带动山寨币交叉汇率（SOL/BTC、ETH/BTC、BNB/BTC）剧烈重定价的时刻；<br/>• <strong>推荐深度</strong>：交叉盘挂单通常比 USDT 盘薄，推荐选 <strong>5 档或 20 档盘口深度</strong> 精准测算三腿最小可成交木桶短板量。',
-        riskShield: '<strong>潜在风险与系统自动兜底机制：</strong><br/>• <strong>前两步成交后第三步价格跳走</strong>：系统立即触发闭环应急回退，将中间持有的过渡币直接市价兑回 USDT，绝不长期滞留币种敞口；<br/>• <strong>换币产生的几美分碎币尾数</strong>：可在观测端【成交记录与碎币】页面点击「一键把碎币换成 USDT」随时清理干净。',
-        paramAdvice: '<strong>参数填写建议：</strong><br/>• <strong>最低净利要求</strong>：建议填 <strong>4.5 ~ 8.0 bps</strong>（系统已自动扣完 3 次手续费，此处为三步走完后的纯净利门槛）；<br/>• <strong>单笔下单金额</strong>：交叉盘流动性适中，单笔建议控制在 <strong>$500 ~ $2,500</strong> 最稳妥。'
+        title: '单所三角套利（一家交易所内 U → 币A → 币B → 换回 U）',
+        oneLiner: '只用一家交易所里的纯 USDT，趁三个币之间的兑换汇率瞬间没对齐，1 秒内倒腾三手换一圈，手里的 U 就变多了。',
+        example: `平时大家都在买 <code>BTC/USDT</code> 和 <code>ETH/USDT</code>，其实交易所里还有个直接拿比特币换以太坊的盘子叫 <strong><code>ETH/BTC</code></strong>。<br/>
+当比特币突然猛拉的一瞬间，<code>BTC/USDT</code> 已经涨上去了，但 <code>ETH/BTC</code> 还没反应过来，这时候拿 BTC 换 ETH 就等于打折买！系统 1 秒内连走三步：<br/>
+• <strong>第 1 步</strong>：拿 <strong>1000 USDT</strong> 买成 BTC；<br/>
+• <strong>第 2 步</strong>：立刻拿这些 BTC 换成便宜的 ETH；<br/>
+• <strong>第 3 步</strong>：立刻把 ETH 卖回成 USDT —— 到手变成 <strong>1001.5 USDT</strong>！<br/>
+<strong>最终结果：</strong>一圈转完不到 1 秒，<strong>手里拿的还是纯 USDT，没留任何币，白赚 1.5 刀</strong>。`,
+        prepAndParams: `<strong>1. 开跑前要放什么钱？</strong><br/>
+<strong>只在一家交易所（最推荐币安，币对最全）放纯 USDT 就行</strong>，不用去别的交易所开户，也不用提前囤币。<br/>
+<strong>重点：一定要开 BNB 抵扣手续费！</strong>因为转一圈要交 3 次手续费，手续费省一点，能做的机会就多一倍。<br/><br/>
+<strong>2. 参数怎么填？</strong><br/>
+• <strong>最低净利要求</strong>：填 <strong>5 ~ 8</strong>（系统已经扣完 3 次手续费了，这里填的是转完一圈还得净剩多少）；<br/>
+• <strong>单笔下单金额</strong>：币换币的盘子没那么厚，填 <strong>500 ~ 2000 刀</strong>最稳，太大了容易买贵。`,
+        pitfalls: `• <strong>换了前两步，第三步价格突然变了怎么办？</strong><br/>
+系统发现第三步不划算时，会直接把中间拿到的币卖回成 USDT 退出，不把币留在手里过夜。<br/><br/>
+• <strong>账户里多出几毛钱卖不掉的零头碎币？</strong><br/>
+连换三次经常会剩一点点尾数，去观测端【成交记录与碎币】点一下「一键把碎币换成 USDT」就清干净了。`
     },
     vip_volume_rebalance_assist: {
-        title: 'VIP 等级刷量与零费率平衡搬仓策略（调仓与降费辅助）',
-        badge: '进阶辅助 · 零成本搬平仓位 & 冲 VIP 降费率',
-        badgeCls: 'tag',
-        shortTip: '利用两边价格持平的不亏钱机会，零提币费把失衡的 U 和币反向搬平，或零磨损累计交易量冲刺交易所 VIP 低费率。',
-        overview: '这不是单纯用来赚大差价的主攻策略，而是成熟套利团队必不可少的「后勤降本神器」！它专门干两件事：① 当跨所搬砖导致「A 所只剩币没 U、B 所只剩 U 没币」时，不用花钱去链上提币也不用苦等确认，只要两所价格持平不亏钱就自动反向交易把仓位搬回平衡；② 在保本微利（0~1 bps）点位安全累计 30 天交易量，帮您的账号晋升交易所 VIP 等级，从而大幅降低所有主力策略的手续费！',
-        mechanism: '<strong>保本微利触发（0 磨损对倒调仓）：</strong> 系统实时检查您在各交易所的现货库存偏斜度，仅在「需要把仓位搬回平衡的方向」或「零手续费活动币对」上，当扣完手续费净利 ≥ 0.0~0.5 bps（确保不亏钱）时自动成交。',
-        mathExample: '<strong>真实算账实例：</strong> 假设您币安跑了一上午搬砖后，ETH 全卖到了币安（剩 U）、Bybit 买满了 ETH（缺 U）。传统做法要提币并暂停套利 15 分钟；开启本策略后，只要出现 Bybit 比币安贵 15.5 bps（刚好覆盖手续费打平），系统自动在币安买回 ETH、Bybit 卖出 ETH —— <strong>一分钱提币费没花、一秒钟没停机，两边库存自动恢复 50:50 满血状态</strong>，同时白赚了双向交易量！',
-        preparation: '<strong>开启前账户必须准备什么？</strong><br/>• 双所备有日常套利用的 USDT 与主流币现货库存；若专门用于冲刺 VIP 交易量，优先勾选 BTC/USDT、ETH/USDT 或交易所官方免手续费交易对。',
-        bestMarket: '<strong>最佳适用行情与深度建议：</strong><br/>• <strong>适用时段</strong>：行情平稳震荡期（严禁在极端暴跌插针时盲目刷量）；<br/>• <strong>推荐深度</strong>：选 <strong>5 档盘口深度 (L2-5档)</strong> 确保吃单零滑点。',
-        riskShield: '<strong>潜在风险与系统自动兜底机制：</strong><br/>• 受策略每日最大手续费预算与全局风控红线双重约束，一旦出现连续滑点或回撤立即自动暂停，绝不会因刷量失控亏钱。',
-        paramAdvice: '<strong>参数填写建议：</strong><br/>• <strong>最低净利要求</strong>：可设为 <strong>0.1 ~ 1.0 bps</strong>（保本微赚即可触发搬仓）；<br/>• <strong>单笔下单金额</strong>：建议 <strong>$500 ~ $2,000</strong> 小单多频平滑搬仓。'
+        title: '自动平衡仓位 & 刷 VIP 交易量（省提币费的辅助工具）',
+        oneLiner: '注意：这个不是用来赚差价的！是趁两边价格持平不亏钱时，免费帮你把两边的币和 U 重新平分好，顺便刷交易量升 VIP 的工具。',
+        example: `<strong>什么时候最需要开它？</strong><br/>
+• <strong>场景 1（不花提币费把仓位搬平）</strong>：比如你跑了一上午跨所搬砖，结果币安的 ETH 全卖光只剩 U 了，欧易的 U 全买成 ETH 了，两边卡住没法继续跑了。如果去链上提币，又要交提币费又要干等十几分钟。开了它之后，只要两边价格刚好差不多（<strong>算上手续费不亏钱</strong>），它就自动在币安买回 ETH、欧易卖掉 ETH —— <strong>一分钱不亏就把两边仓位重新平分好了</strong>！<br/><br/>
+• <strong>场景 2（刷交易量升交易所 VIP）</strong>：交易所 VIP 越高手续费越便宜。它专门挑“不亏钱打平”的机会帮你凑够 30 天交易量，等你升了 VIP，前面几个主力策略每天能省下一大笔手续费。`,
+        prepAndParams: `<strong>参数怎么填？</strong><br/>
+• <strong>最低净利要求</strong>：填 <strong>0.1 ~ 1</strong> 就行（意思是不亏钱、保本或者微赚几美分就可以动手搬仓）；<br/>
+• <strong>单笔下单金额</strong>：填 <strong>500 ~ 2000 刀</strong>分批慢慢搬；<br/>
+• 平时仓位挺平衡、也不急着刷 VIP 的时候，把它设成<strong>「已暂停」</strong>关掉就行。`,
+        pitfalls: `• <strong>会不会为了刷量一直亏手续费？</strong><br/>
+不会，系统算死了一定要覆盖掉两边手续费（不亏钱）才会动手，而且同样受全局每日最大亏损停机线保护，放心用。`
     }
 };
 
@@ -290,61 +318,24 @@ function buildStrategyGuideHtml(archKey) {
     const g = STRATEGY_GUIDES[archKey] || STRATEGY_GUIDES.spatial_taker_taker;
     return `
         <div class="guide-hero">
-            <div class="guide-hero-top">
-                <span class="guide-hero-title">${g.title}</span>
-                <span class="tag ${g.badgeCls}">${g.badge}</span>
-            </div>
-            <div class="guide-hero-summary">${g.overview}</div>
+            <div class="guide-hero-title">${g.title}</div>
+            <div class="guide-hero-summary"><strong>一句话说白了：</strong>${g.oneLiner}</div>
+        </div>
+        <div class="guide-card">
+            <div class="guide-card-title">💡 举个真实例子：钱到底是怎么赚到手的？</div>
+            <div class="guide-card-body">${g.example}</div>
         </div>
         <div class="guide-grid">
             <div class="guide-card">
-                <div class="guide-card-title">① 底层执行机制（怎么买卖的？）</div>
-                <div class="guide-card-body">${g.mechanism}</div>
+                <div class="guide-card-title">💰 开跑前准备 &amp; 参数怎么填？</div>
+                <div class="guide-card-body">${g.prepAndParams}</div>
             </div>
             <div class="guide-card">
-                <div class="guide-card-title">② 真实算账举例（一单怎么算净赚？）</div>
-                <div class="guide-card-body">${g.mathExample}</div>
-            </div>
-            <div class="guide-card">
-                <div class="guide-card-title">③ 账户与底仓准备（开启前必看！）</div>
-                <div class="guide-card-body">${g.preparation}</div>
-            </div>
-            <div class="guide-card">
-                <div class="guide-card-title">④ 最佳适用行情与深度档位建议</div>
-                <div class="guide-card-body">${g.bestMarket}</div>
-            </div>
-            <div class="guide-card">
-                <div class="guide-card-title">⑤ 潜在风险与系统自动兜底保护</div>
-                <div class="guide-card-body">${g.riskShield}</div>
-            </div>
-            <div class="guide-card">
-                <div class="guide-card-title">⑥ 核心参数填写建议（bps 与金额）</div>
-                <div class="guide-card-body">${g.paramAdvice}</div>
+                <div class="guide-card-title">⚠️ 会亏钱吗？有啥要注意的坑？</div>
+                <div class="guide-card-body">${g.pitfalls}</div>
             </div>
         </div>
     `;
-}
-
-function selectInlineStrategyGuide(archKey) {
-    document.querySelectorAll('#seg-strategy-guide .inline-seg-btn').forEach(b => {
-        b.classList.toggle('active', b.getAttribute('data-arch') === archKey);
-    });
-    const wrap = document.getElementById('inline-strategy-guide-wrap');
-    const foldBtn = document.getElementById('btn-fold-guide');
-    if (wrap && wrap.classList.contains('hidden')) {
-        wrap.classList.remove('hidden');
-        if (foldBtn) foldBtn.textContent = '收起说明书 ▴';
-    }
-    const body = document.getElementById('inline-strategy-guide-body');
-    if (body) body.innerHTML = buildStrategyGuideHtml(archKey);
-}
-
-function toggleInlineStrategyGuide() {
-    const wrap = document.getElementById('inline-strategy-guide-wrap');
-    const btn = document.getElementById('btn-fold-guide');
-    if (!wrap) return;
-    const nowHidden = wrap.classList.toggle('hidden');
-    if (btn) btn.textContent = nowHidden ? '展开策略说明书 ▾' : '收起说明书 ▴';
 }
 
 function renderModalStrategyGuide(archKey) {
@@ -359,7 +350,7 @@ function openStrategyGuideModal(archKey, customTitle) {
     const key = STRATEGY_GUIDES[archKey] ? archKey : 'spatial_taker_taker';
     const titleEl = document.getElementById('modal-guide-title');
     if (titleEl) {
-        titleEl.textContent = customTitle ? `策略详解 Tips：${customTitle}` : '套利策略原理与实操配置详解';
+        titleEl.textContent = customTitle ? `策略详解：${customTitle}` : '策略详解：这 5 种策略到底是怎么赚钱的？';
     }
     renderModalStrategyGuide(key);
     openModal('modal-strategy-guide');
@@ -1195,16 +1186,14 @@ function renderAdminInstances(instances) {
         const nextStage = i.stage === 'shadow_paper' ? 'canary_live' : (i.stage === 'canary_live' ? 'production_live' : 'shadow_paper');
         const btnTxt = i.stage === 'shadow_paper' ? '升级为小额实盘' : (i.stage === 'canary_live' ? '升级为正式运行' : '切回模拟试跑');
         const stCls = i.stage === 'production_live' ? 'tag-positive' : (i.stage === 'shadow_paper' ? 'tag-cyan' : 'tag-warning');
-        const g = STRATEGY_GUIDES[i.archetype] || STRATEGY_GUIDES.spatial_taker_taker;
         const safeName = localizeName(i.name).replace(/'/g, '');
         return `<tr>
             <td><strong>${localizeName(i.name)}</strong><div class="mono muted">${i.instance_id}</div></td>
-            <td style="max-width:300px;">
-                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:3px;">
-                    <strong>${ARCH_LABELS[i.archetype] || i.archetype}</strong>
+            <td>
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                    <span>${ARCH_LABELS[i.archetype] || i.archetype}</span>
                     <button class="tip-pill-btn" onclick="openStrategyGuideModal('${i.archetype}', '${safeName}')">ⓘ 策略详解</button>
                 </div>
-                <div class="muted" style="font-size:12px;line-height:1.45;">${g.shortTip}</div>
             </td>
             <td><span class="tag ${stCls}">${STAGE_LABELS[i.stage] || i.stage}</span></td>
             <td class="mono">${i.symbols.join(', ')}</td>
@@ -1490,20 +1479,9 @@ function openInstanceModal(instanceId) {
     document.getElementById('inst-enabled').value = String(inst.enabled);
     updateInstSpreadHint();
 
-    const g = STRATEGY_GUIDES[inst.archetype] || STRATEGY_GUIDES.spatial_taker_taker;
-    const safeName = localizeName(inst.name).replace(/'/g, '');
-    const guideBox = document.getElementById('inst-modal-guide-box');
-    if (guideBox) {
-        guideBox.innerHTML = `
-            <div class="guide-hero-top">
-                <span class="guide-hero-title">策略作用与配置 Tips：${g.title}</span>
-                <button class="tip-pill-btn" onclick="openStrategyGuideModal('${inst.archetype}', '${safeName}')">ⓘ 查看完整 6 维说明书 →</button>
-            </div>
-            <div class="guide-hero-summary">${g.overview}</div>
-            <div class="guide-card-body" style="border-top:1px solid var(--border-hairline);padding-top:8px;">
-                ${g.paramAdvice}
-            </div>
-        `;
+    const tipBtn = document.getElementById('btn-inst-modal-tip');
+    if (tipBtn) {
+        tipBtn.onclick = () => openStrategyGuideModal(inst.archetype, localizeName(inst.name));
     }
 
     const allSyms = Array.from(new Set([...(latestState?.rules || []).map(r => r.symbol), ...inst.symbols]));
@@ -1851,7 +1829,6 @@ window.addEventListener('DOMContentLoaded', async () => {
     if (roleSel) roleSel.value = simulatedRole;
     applyAppearance();
     applyLanguage();
-    selectInlineStrategyGuide('spatial_taker_taker');
     switchPortal(currentPortal);
 
     try {
