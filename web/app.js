@@ -6,8 +6,54 @@ let adminDarkTheme = localStorage.getItem('arb_admin_dark') === 'true';
 let latestState = null;
 let catalogSpecsCache = [];
 let presetsCache = [];
+let oppFilterType = 'all';
+let bookFilterType = 'all';
+let execFilterType = 'all';
+let attrDimFilter = 'all';
 
 const ADMIN_PAGE_META = {
+    // ================= 实时观测端 (/desk · 8 个苹果 HIG 页面) =================
+    'desk-overview': {
+        path: '实时观测端 / 总览与机会 / 实时收益总览',
+        title: '实时收益总览',
+        desc: '集中查看总资产受保护净值、扣除手续费后的累计落袋净利润、正在运行的套利策略与最新赚钱信号。'
+    },
+    'desk-opportunities': {
+        path: '实时观测端 / 总览与机会 / 实时套利机会',
+        title: '实时套利机会中心',
+        desc: '展示系统自动扣除双边手续费与盘口深度滑点后仍能净赚钱的实时信号，支持按套利类型与币种筛选。'
+    },
+    'desk-market': {
+        path: '实时观测端 / 行情与连接 / 实时盘口与费率',
+        title: '实时盘口与资金费率对比',
+        desc: '对比各交易所现货与永续合约的实时买卖盘口深度，并高亮年化超过 25% 的期现吃资金费率机会。'
+    },
+    'desk-ws': {
+        path: '实时观测端 / 行情与连接 / 行情连接与流量',
+        title: '行情连接分片与自动省流监控',
+        desc: '监控各交易所 WebSocket 实时连接负载，系统会自动退订未启用币对以节省带宽并防交易所封禁 IP。'
+    },
+    'desk-derivatives': {
+        path: '实时观测端 / 持仓与成交 / 期现对冲持仓',
+        title: '期现对冲收息持仓监控',
+        desc: '实时跟踪「买现货 + 空等量合约」仓位的强平安全距离、ADL 减仓队列灯号与已结算的资金费利息。'
+    },
+    'desk-oms': {
+        path: '实时观测端 / 持仓与成交 / 成交记录与碎币',
+        title: '历史成交对账与零散碎币归集',
+        desc: '按成交状态筛选历史交易与单边异常自动平仓明细，支持导出 CSV 对账单及一键将碎币换回 USDT。'
+    },
+    'desk-waterfall': {
+        path: '实时观测端 / 收益与安全 / 收益构成分析',
+        title: '收益与成本构成账单分析',
+        desc: '清晰拆解毛差价、资金费、挂单返佣等收入来源与手续费、滑点损耗，并统计 50 毫秒差价存活率。'
+    },
+    'desk-shields': {
+        path: '实时观测端 / 收益与安全 / 安全保护与告警',
+        title: '极端行情安全保护盾与告警中心',
+        desc: '全天候监控暂停充提假差价陷阱、稳定币暴跌脱锚与单所故障自动隔离状态，查阅风控自动拒单原因。'
+    },
+    // ================= 系统管理后台 (/admin · 13 个二级菜单页面) =================
     'adm-wizard': {
         path: '系统管理后台 / 快速开始 / 新手配置向导',
         title: '新手配置向导',
@@ -80,13 +126,18 @@ const I18N = {
         brand_sub: '多交易所量化套利系统',
         portal_desk: '实时观测端',
         portal_admin: '系统管理后台',
-        grp_desk: '实时行情与收益监控',
-        d_overview: '实时监控大盘',
-        d_market: '盘口行情与订阅状态',
-        d_deriv: '合约对冲持仓监控',
-        d_oms: '成交记录与碎股归集',
-        d_waterfall: '收益明细与衰减统计',
-        d_shields: '异常保护与告警记录',
+        dg_overview: '总览与机会',
+        d_overview: '实时收益总览',
+        d_opps: '实时套利机会',
+        dg_market: '行情与连接',
+        d_market: '实时盘口与费率',
+        d_ws: '行情连接与流量',
+        dg_trade: '持仓与成交',
+        d_deriv: '期现对冲持仓',
+        d_oms: '成交记录与碎币',
+        dg_analytics: '收益与安全',
+        d_waterfall: '收益构成分析',
+        d_shields: '安全保护与告警',
         g_start: '快速开始',
         m_wizard: '新手配置向导',
         g_ex: '交易所与行情',
@@ -111,12 +162,17 @@ const I18N = {
         brand_sub: 'Multi-CEX Arbitrage Platform',
         portal_desk: 'Observation Desk',
         portal_admin: 'Admin Backend',
-        grp_desk: 'Live Monitoring',
-        d_overview: 'Live Overview',
-        d_market: 'Orderbooks & WS Status',
+        dg_overview: 'Overview & Signals',
+        d_overview: 'PnL Overview',
+        d_opps: 'Live Opportunities',
+        dg_market: 'Market & Feeds',
+        d_market: 'Orderbooks & Funding',
+        d_ws: 'WS Connections',
+        dg_trade: 'Positions & Trades',
         d_deriv: 'Hedged Positions',
-        d_oms: 'Trade History & Dust',
-        d_waterfall: 'PnL Breakdown & Decay',
+        d_oms: 'Trade Blotter & Dust',
+        dg_analytics: 'Analytics & Safety',
+        d_waterfall: 'PnL Breakdown',
         d_shields: 'Safety Shields & Alerts',
         g_start: 'Quick Start',
         m_wizard: 'Setup Guide',
@@ -209,6 +265,47 @@ function localizeName(raw) {
     return raw;
 }
 
+function localizeStrategyLabel(raw) {
+    if (!raw) return '--';
+    const key = String(raw).toLowerCase();
+    if (currentLang !== 'zh') return raw;
+    if (key.includes('spatial')) return '跨所现货搬砖';
+    if (key.includes('funding')) return '期现吃资金费';
+    if (key.includes('triangular')) return '单所三角循环';
+    if (key.includes('maker')) return '一挂一吃返佣';
+    return localizeName(raw);
+}
+
+function strategyTagClass(raw) {
+    const key = String(raw || '').toLowerCase();
+    if (key.includes('funding')) return 'tag-positive';
+    if (key.includes('triangular')) return 'tag-warning';
+    return 'tag-cyan';
+}
+
+function localizeTradeSummary(raw) {
+    if (!raw || currentLang !== 'zh') return raw || '';
+    return String(raw)
+        .replace(/Cash & Carry/gi, '期现对冲吃息')
+        .replace(/Spot Buy/gi, '现货买入')
+        .replace(/Perp Short/gi, '永续做空')
+        .replace(/\bBuy\b/gi, '买入')
+        .replace(/\bSell\b/gi, '卖出')
+        .replace(/\bon Binance\b/gi, '于币安')
+        .replace(/\bon OKX\b/gi, '于欧易')
+        .replace(/\bon Bybit\b/gi, '于Bybit')
+        .replace(/\bAPR\b/g, '年化')
+        .replace(/\bCycle\b/gi, '三角闭环');
+}
+
+function localizeSeverity(sev) {
+    const s = String(sev || '').toLowerCase();
+    if (currentLang !== 'zh') return sev;
+    if (s === 'critical') return '严重告警';
+    if (s === 'warning') return '风险提醒';
+    return '系统通知';
+}
+
 function applyAppearance() {
     document.documentElement.dataset.theme = adminDarkTheme ? 'dark' : 'light';
     const btn = document.getElementById('btn-admin-theme');
@@ -223,6 +320,48 @@ function toggleAdminTheme() {
     applyAppearance();
 }
 
+function toggleSimDrawer() {
+    const drawer = document.getElementById('sim-drill-drawer');
+    const btn = document.getElementById('btn-toggle-drills');
+    if (!drawer) return;
+    const willOpen = drawer.classList.contains('hidden');
+    if (willOpen && currentView !== 'desk-overview') {
+        switchView('desk-overview');
+    }
+    drawer.classList.toggle('hidden', !willOpen);
+    if (btn) btn.textContent = willOpen ? '收起演练工具 ▴' : '模拟演练工具 ▾';
+}
+
+function setInlineSegActive(containerId, val) {
+    document.querySelectorAll(`#${containerId} .inline-seg-btn`).forEach(b => {
+        b.classList.toggle('active', b.getAttribute('data-val') === val);
+    });
+}
+
+function setOppFilter(val) {
+    oppFilterType = val;
+    setInlineSegActive('seg-opp-filter', val);
+    if (latestState) renderOpportunities(latestState.recent_opportunities, latestState.stats.opportunities_detected);
+}
+
+function setBookFilter(val) {
+    bookFilterType = val;
+    setInlineSegActive('seg-book-filter', val);
+    if (latestState) renderBooksAndFunding(latestState.books, latestState.funding);
+}
+
+function setExecFilter(val) {
+    execFilterType = val;
+    setInlineSegActive('seg-exec-filter', val);
+    if (latestState) renderOmsAndTriangles(latestState.dust, latestState.discovered_triangles, latestState.recent_executions);
+}
+
+function setAttrDim(val) {
+    attrDimFilter = val;
+    setInlineSegActive('seg-attr-dim', val);
+    if (latestState) renderWaterfallAndDecay(latestState.waterfall, latestState.alpha_decay);
+}
+
 function switchPortal(portal) {
     currentPortal = portal;
     const shell = document.getElementById('app-shell');
@@ -230,13 +369,15 @@ function switchPortal(portal) {
     const admNav = document.getElementById('nav-portal-admin');
     const bDesk = document.getElementById('btn-portal-desk');
     const bAdm = document.getElementById('btn-portal-admin');
-    const breadBar = document.getElementById('admin-breadcrumb-bar');
+    const deskActions = document.getElementById('desk-header-actions');
+    const rbacHint = document.getElementById('rbac-hint');
 
     if (portal === 'admin') {
         shell.classList.add('admin-mode');
         deskNav.classList.add('hidden');
         admNav.classList.remove('hidden');
-        breadBar.classList.remove('hidden');
+        if (deskActions) deskActions.classList.add('hidden');
+        if (rbacHint) rbacHint.classList.remove('hidden');
         bDesk.className = 'portal-tab';
         bAdm.className = 'portal-tab active-admin';
         if (!currentView.startsWith('adm-')) switchView('adm-wizard');
@@ -249,10 +390,12 @@ function switchPortal(portal) {
         shell.classList.remove('admin-mode');
         admNav.classList.add('hidden');
         deskNav.classList.remove('hidden');
-        breadBar.classList.add('hidden');
+        if (deskActions) deskActions.classList.remove('hidden');
+        if (rbacHint) rbacHint.classList.add('hidden');
         bAdm.className = 'portal-tab';
         bDesk.className = 'portal-tab active-desk';
         if (!currentView.startsWith('desk-')) switchView('desk-overview');
+        else updateAdminHeader(currentView);
         if (window.history && window.location.pathname !== '/desk') {
             window.history.replaceState({}, '', '/desk');
         }
@@ -277,8 +420,8 @@ function switchView(viewId) {
         b.classList.toggle('active', b.getAttribute('data-view') === viewId);
     });
 
+    updateAdminHeader(viewId);
     if (viewId.startsWith('adm-')) {
-        updateAdminHeader(viewId);
         refreshAdminExtras();
     }
 }
@@ -287,6 +430,7 @@ function toggleLanguage() {
     currentLang = currentLang === 'zh' ? 'en' : 'zh';
     localStorage.setItem('arb_lang', currentLang);
     applyLanguage();
+    if (latestState) renderDashboard(latestState);
 }
 
 function applyLanguage() {
@@ -394,7 +538,8 @@ function renderDashboard(s) {
 
     const pegEl = document.getElementById('peg-strip');
     if (pegEl) {
-        pegEl.textContent = `稳定币实时汇率 USDC: ${rk.usdc_usdt_peg} · FDUSD: ${rk.fdusd_usdt_peg} (${rk.stablecoin_peg_healthy ? '锚定正常' : '脱锚警报!'})`;
+        pegEl.textContent = `USDC: ${rk.usdc_usdt_peg} · FDUSD: ${rk.fdusd_usdt_peg} (${rk.stablecoin_peg_healthy ? '锚定正常' : '脱锚警报!'})`;
+        pegEl.className = rk.stablecoin_peg_healthy ? 'tag tag-positive' : 'tag tag-negative';
     }
 
     const cb = document.getElementById('cb-banner');
@@ -405,7 +550,7 @@ function renderDashboard(s) {
         cb.classList.remove('visible');
     }
 
-    // Desk KPIs
+    // Desk Hero KPIs & Apple Progress Bars
     document.getElementById('kpi-nav').textContent = `$${fmtNum(tr.total_protected_nav_usd, 2)}`;
     document.getElementById('kpi-inflight').textContent = `账户余额: $${fmtNum(tr.wallet_equity_usd, 0)} · 提币在途: $${fmtNum(tr.in_flight_usd, 0)}`;
 
@@ -413,19 +558,38 @@ function renderDashboard(s) {
     const pnlEl = document.getElementById('kpi-pnl');
     pnlEl.textContent = `${pnlVal >= 0 ? '+' : ''}$${fmtNum(pnlVal, 4)}`;
     pnlEl.className = `kpi-value ${pnlVal >= 0 ? 'pos' : 'neg'}`;
-    document.getElementById('kpi-fees').textContent = `累计手续费: $${fmtNum(st.cumulative_fees_usd, 4)}`;
+    document.getElementById('kpi-fees').textContent = `累计交易手续费: $${fmtNum(st.cumulative_fees_usd, 4)}`;
 
     document.getElementById('kpi-winrate').textContent = `${st.win_rate_pct}%`;
-    document.getElementById('kpi-pf').textContent = `盈亏比: ${st.profit_factor} · 捕获率: ${st.edge_capture_ratio_pct}%`;
+    document.getElementById('kpi-pf').textContent = `盈亏比: ${st.profit_factor} · 理论利润捕获率: ${st.edge_capture_ratio_pct}%`;
 
+    const survPct = Math.max(0, Math.min(100, Number(s.alpha_decay.survival_rate_50ms_pct || 0)));
     document.getElementById('kpi-decay').textContent = `${s.alpha_decay.survival_rate_50ms_pct}%`;
-    document.getElementById('kpi-decay-sub').textContent = `50ms平均衰减: ${s.alpha_decay.avg_decay_50ms_bps} bps`;
+    document.getElementById('kpi-decay-sub').textContent = `50毫秒后平均滑落: ${s.alpha_decay.avg_decay_50ms_bps} bps`;
+    const barSurv = document.getElementById('bar-survival');
+    if (barSurv) {
+        barSurv.style.width = `${survPct}%`;
+        barSurv.className = `progress-fill ${survPct >= 75 ? 'green' : (survPct >= 45 ? 'amber' : 'red')}`;
+    }
 
     document.getElementById('kpi-fills').textContent = `${st.trades_filled} / ${st.trades_rolled_back}`;
-    document.getElementById('kpi-lat').textContent = `平均耗时: ${st.avg_latency_us} 微秒`;
+    document.getElementById('kpi-lat').textContent = `平均双边执行耗时: ${st.avg_latency_us} 微秒`;
 
-    document.getElementById('kpi-dd').textContent = `$${fmtNum(st.max_drawdown_usd, 2)}`;
-    document.getElementById('kpi-dd-cap').textContent = `最高亏损红线: $${fmtNum(rk.master_ceiling.ceiling_max_daily_drawdown_usd, 0)}`;
+    const ddVal = Number(st.max_drawdown_usd || 0);
+    const ddCap = Math.max(1, Number(rk.master_ceiling.ceiling_max_daily_drawdown_usd || 500));
+    const ddPct = Math.min(100, Math.max(2, (ddVal / ddCap) * 100));
+    document.getElementById('kpi-dd').textContent = `$${fmtNum(ddVal, 2)}`;
+    document.getElementById('kpi-dd-cap').textContent = `每日最高亏损停机红线: $${fmtNum(ddCap, 0)}`;
+    const barDd = document.getElementById('bar-drawdown');
+    const tagDd = document.getElementById('tag-dd-safe');
+    if (barDd) {
+        barDd.style.width = `${ddPct.toFixed(1)}%`;
+        barDd.className = `progress-fill ${ddPct < 50 ? 'green' : (ddPct < 80 ? 'amber' : 'red')}`;
+    }
+    if (tagDd) {
+        tagDd.textContent = ddPct < 50 ? '水位安全' : (ddPct < 80 ? '接近警戒' : '濒临停机');
+        tagDd.className = `tag ${ddPct < 50 ? 'tag-positive' : (ddPct < 80 ? 'tag-warning' : 'tag-negative')}`;
+    }
 
     renderPnlSvg(s.pnl_curve);
     renderDeskInstances(s.instances);
@@ -451,11 +615,15 @@ function renderPnlSvg(curve) {
     const vals = curve.map(p => Number(p.cumulative_pnl_usd));
     const minV = Math.min(0, ...vals);
     const maxV = Math.max(0.05, ...vals);
+    const rangeMeta = document.getElementById('chart-range-meta');
+    if (rangeMeta) {
+        rangeMeta.textContent = `区间: $${fmtNum(minV, 2)} ~ +$${fmtNum(maxV, 2)}`;
+    }
     const span = (maxV - minV) || 1;
     const W = 640, H = 165;
     const pts = vals.map((v, idx) => {
         const x = curve.length === 1 ? W : (idx / (curve.length - 1)) * W;
-        const y = H - ((v - minV) / span) * (H - 18) - 8;
+        const y = H - ((v - minV) / span) * (H - 22) - 10;
         return `${x.toFixed(1)},${y.toFixed(1)}`;
     });
     document.getElementById('pnl-line').setAttribute('d', `M ${pts.join(' L ')}`);
@@ -464,6 +632,7 @@ function renderPnlSvg(curve) {
 
 function renderDeskInstances(instances) {
     const tb = document.getElementById('desk-instances-tbody');
+    if (!tb) return;
     tb.innerHTML = instances.map(i => {
         const stCls = i.stage === 'production_live' ? 'tag-positive' : (i.stage === 'shadow_paper' ? 'tag-cyan' : 'tag-warning');
         const pnl = Number(i.realized_pnl_usd);
@@ -471,57 +640,113 @@ function renderDeskInstances(instances) {
             <td><strong>${localizeName(i.name)}</strong><div class="muted">${DEPTH_LABELS[i.depth_tier] || i.depth_tier} · ${i.symbols.join(', ')}</div></td>
             <td><span class="tag ${stCls}">${STAGE_LABELS[i.stage] || i.stage}</span></td>
             <td class="num">${i.trades_count} / ${i.shadow_signals_count}</td>
-            <td class="num ${pnl >= 0 ? 'pos' : 'neg'}">${pnl >= 0 ? '+' : ''}$${fmtNum(pnl, 4)}</td>
+            <td class="num ${pnl >= 0 ? 'pos' : 'neg'}"><strong>${pnl >= 0 ? '+' : ''}$${fmtNum(pnl, 4)}</strong></td>
         </tr>`;
     }).join('');
 }
 
 function renderOpportunities(opps, total) {
-    document.getElementById('opps-meta').textContent = `累计发现 ${total} 次净赚钱机会`;
+    const metaEl = document.getElementById('opps-meta');
+    if (metaEl) metaEl.textContent = `累计捕捉 ${total} 次净赚钱机会`;
+    const ovMeta = document.getElementById('opps-overview-meta');
+    if (ovMeta) ovMeta.textContent = `累计捕捉 ${total} 次净赚钱信号（已扣双边手续费与深度滑点）`;
+
+    // Overview compact preview (top 6)
+    const previewTb = document.getElementById('opps-preview-tbody');
+    if (previewTb) {
+        previewTb.innerHTML = opps.length ? opps.slice(0, 6).map(o => `<tr>
+            <td class="mono muted">${fmtTime(o.detected_at_ms)}</td>
+            <td><span class="tag ${strategyTagClass(o.strategy)}">${localizeStrategyLabel(o.strategy)}</span></td>
+            <td class="mono">${localizeTradeSummary(o.summary)}</td>
+            <td class="num">${bpsToPctText(o.gross_edge_bps)}</td>
+            <td class="num pos"><strong>+${bpsToPctText(o.net_edge_bps)}</strong></td>
+            <td class="num">$${fmtNum(o.notional_usd, 2)}</td>
+            <td class="num pos"><strong>+$${fmtNum(o.expected_profit_usd, 4)}</strong></td>
+        </tr>`).join('') : `<tr><td colspan="7" class="muted">正在实时扫描各交易所盘口差价与永续合约资金费率...</td></tr>`;
+    }
+
+    // Dedicated filterable opportunities page
     const tb = document.getElementById('opps-tbody');
-    if (!opps.length) {
-        tb.innerHTML = `<tr><td colspan="8" class="muted">正在实时监控各交易所买卖盘差价与合约资金费率...</td></tr>`;
+    if (!tb) return;
+    const q = (document.getElementById('filter-opp-sym')?.value || '').trim().toUpperCase();
+    const filtered = opps.filter(o => {
+        const sKey = String(o.strategy || '').toLowerCase();
+        const typeOk = oppFilterType === 'all' || sKey.includes(oppFilterType);
+        const symOk = !q || String(o.summary || '').toUpperCase().includes(q) || String(o.route_key || '').toUpperCase().includes(q);
+        return typeOk && symOk;
+    });
+
+    if (!filtered.length) {
+        tb.innerHTML = `<tr><td colspan="8" class="muted">当前筛选条件下暂无套利信号，可切换筛选标签或点击右上角「模拟触发一条差价信号」。</td></tr>`;
         return;
     }
-    tb.innerHTML = opps.slice(0, 15).map(o => `<tr>
+    tb.innerHTML = filtered.slice(0, 30).map(o => `<tr>
         <td class="mono muted">${fmtTime(o.detected_at_ms)}</td>
-        <td><span class="tag tag-cyan">${o.strategy}</span></td>
-        <td class="mono">${o.summary}</td>
+        <td><span class="tag ${strategyTagClass(o.strategy)}">${localizeStrategyLabel(o.strategy)}</span></td>
+        <td class="mono">${localizeTradeSummary(o.summary)}</td>
         <td class="num">${bpsToPctText(o.gross_edge_bps)}</td>
         <td class="num muted">${o.estimated_fees_bps} bps</td>
-        <td class="num pos">+${bpsToPctText(o.net_edge_bps)}</td>
+        <td class="num pos"><strong>+${bpsToPctText(o.net_edge_bps)}</strong></td>
         <td class="num">$${fmtNum(o.notional_usd, 2)}</td>
-        <td class="num pos">+$${fmtNum(o.expected_profit_usd, 4)}</td>
+        <td class="num pos"><strong>+$${fmtNum(o.expected_profit_usd, 4)}</strong></td>
     </tr>`).join('');
 }
 
 function renderWsShards(sub) {
-    document.getElementById('ws-gov-meta').textContent =
-        `已订阅 ${sub.active_topics_count} 个频道 · 自动退订闲置 ${sub.pruned_idle_topics_count} 个 · 节省带宽 ${sub.bandwidth_saved_pct}%`;
-    document.getElementById('ws-shards-tbody').innerHTML = sub.shards.map(sh => `<tr>
-        <td class="mono cyan-text">${sh.shard_id}</td>
-        <td>${sh.exchange.toUpperCase()}</td>
-        <td class="num">${sh.stream_count} / 上限${sh.max_capacity}</td>
-        <td class="num">${sh.estimated_kbps} kbps</td>
-        <td class="mono muted">${sh.topics.slice(0, 3).join(', ')}${sh.topics.length > 3 ? '...' : ''}</td>
-    </tr>`).join('');
+    const kAct = document.getElementById('ws-kpi-active');
+    const kPru = document.getElementById('ws-kpi-pruned');
+    const kSav = document.getElementById('ws-kpi-saved');
+    const barSav = document.getElementById('bar-ws-saved');
+    if (kAct) kAct.textContent = `${sub.active_topics_count} 个频道`;
+    if (kPru) kPru.textContent = `${sub.pruned_idle_topics_count} 个频道`;
+    if (kSav) kSav.textContent = `${sub.bandwidth_saved_pct}%`;
+    if (barSav) barSav.style.width = `${Math.min(100, Number(sub.bandwidth_saved_pct || 0))}%`;
+
+    const meta = document.getElementById('ws-gov-meta');
+    if (meta) {
+        meta.textContent = `共运行 ${sub.shards.length} 个 WebSocket 连接分片 · 自动限制单连接流数防断线`;
+    }
+
+    const tb = document.getElementById('ws-shards-tbody');
+    if (!tb) return;
+    tb.innerHTML = sub.shards.map(sh => {
+        const pct = Math.min(100, Math.round((sh.stream_count / Math.max(1, sh.max_capacity)) * 100));
+        return `<tr>
+            <td class="mono cyan-text"><strong>${sh.shard_id}</strong></td>
+            <td><span class="tag">${sh.exchange.toUpperCase()}</span></td>
+            <td style="min-width:130px;">
+                <div class="progress-track"><div class="progress-fill ${pct > 80 ? 'amber' : 'green'}" style="width:${pct}%;"></div></div>
+            </td>
+            <td class="num">${sh.stream_count} / ${sh.max_capacity} (${pct}%)</td>
+            <td class="num">${sh.estimated_kbps} kbps</td>
+            <td class="mono muted">${sh.topics.slice(0, 3).join(', ')}${sh.topics.length > 3 ? ' ...' : ''}</td>
+        </tr>`;
+    }).join('');
 }
 
 function renderBooksAndFunding(books, funding) {
-    document.getElementById('funding-tbody').innerHTML = funding.map(f => {
+    const sortedFunding = [...funding].sort((a, b) => Number(b.funding_rate) - Number(a.funding_rate));
+    document.getElementById('funding-tbody').innerHTML = sortedFunding.map(f => {
         const bps = (Number(f.funding_rate) * 10000).toFixed(2);
         const apr = (Number(f.funding_rate) * 3 * 365 * 100).toFixed(1);
         return `<tr>
             <td class="mono"><strong>${f.symbol}</strong></td>
-            <td>${f.exchange.toUpperCase()}</td>
-            <td class="num ${bps >= 0 ? 'pos' : 'neg'}">${bps} bps</td>
-            <td class="num ${apr >= 25 ? 'pos' : ''}">${apr}%</td>
+            <td><span class="tag">${f.exchange.toUpperCase()}</span></td>
+            <td class="num ${bps >= 0 ? 'pos' : 'neg'}">${bps >= 0 ? '+' : ''}${bps} bps</td>
+            <td class="num ${apr >= 25 ? 'pos' : ''}"><strong>${apr}%</strong> ${apr >= 25 ? '<span class="tag tag-positive">高息推荐</span>' : ''}</td>
             <td class="num">$${fmtNum(f.mark_price, 2)}</td>
-            <td><span class="tag ${f.source === 'live_ws' ? 'tag-positive' : ''}">${f.source === 'live_ws' ? '实盘WS' : '模拟'}</span></td>
+            <td><span class="tag ${f.source === 'live_ws' ? 'tag-positive' : ''}">${f.source === 'live_ws' ? '实盘WS' : '模拟行情'}</span></td>
         </tr>`;
     }).join('');
 
-    document.getElementById('books-tbody').innerHTML = books.slice(0, 28).map(b => {
+    const q = (document.getElementById('filter-book-sym')?.value || '').trim().toUpperCase();
+    const filteredBooks = books.filter(b => {
+        const instOk = bookFilterType === 'all' || b.instrument === bookFilterType;
+        const symOk = !q || b.symbol.toUpperCase().includes(q) || b.exchange.toUpperCase().includes(q);
+        return instOk && symOk;
+    });
+
+    document.getElementById('books-tbody').innerHTML = filteredBooks.slice(0, 32).map(b => {
         const bid = b.bids[0]?.price || 0;
         const ask = b.asks[0]?.price || 0;
         const spreadBps = bid > 0 ? (((ask - bid) / bid) * 10000).toFixed(2) : '0.00';
@@ -529,40 +754,44 @@ function renderBooksAndFunding(books, funding) {
         const askDepth = b.asks.reduce((acc, l) => acc + Number(l.price) * Number(l.quantity), 0);
         return `<tr>
             <td class="mono"><strong>${b.symbol}</strong></td>
-            <td><span class="tag">${b.instrument === 'spot' ? '现货' : '永续合约'}</span></td>
-            <td>${b.exchange.toUpperCase()}</td>
+            <td><span class="tag ${b.instrument === 'spot' ? 'tag-cyan' : ''}">${b.instrument === 'spot' ? '现货' : '永续合约'}</span></td>
+            <td><strong>${b.exchange.toUpperCase()}</strong></td>
             <td class="num pos">${bid}</td>
             <td class="num neg">${ask}</td>
             <td class="num">${spreadBps} bps</td>
             <td class="num muted">$${fmtNum(bidDepth, 0)}</td>
             <td class="num muted">$${fmtNum(askDepth, 0)}</td>
-            <td><span class="tag ${b.source === 'live_ws' ? 'tag-positive' : ''}">${b.source === 'live_ws' ? '实盘WS' : '模拟'}</span></td>
+            <td><span class="tag ${b.source === 'live_ws' ? 'tag-positive' : ''}">${b.source === 'live_ws' ? '实盘WS' : '模拟行情'}</span></td>
         </tr>`;
-    }).join('');
+    }).join('') || `<tr><td colspan="9" class="muted">没有匹配的盘口数据</td></tr>`;
 }
 
 function renderPositions(positions) {
     const tb = document.getElementById('positions-tbody');
     if (!positions.length) {
-        tb.innerHTML = `<tr><td colspan="11" class="muted">当前没有持仓中的合约对冲单；可在【实时监控大盘】点「模拟高资金费率机会」自动建仓体验。</td></tr>`;
+        tb.innerHTML = `<tr><td colspan="11" class="muted">当前暂无持仓中的期现对冲仓位；可点击右上角「模拟新建一笔期现仓位」体验收息与风控监控。</td></tr>`;
         return;
     }
     tb.innerHTML = positions.map(p => {
         const dist = Number(p.distance_to_liq_pct);
         const distCls = dist < 18 ? 'neg' : (dist < 25 ? 'warn-text' : 'pos');
+        const barCls = dist < 18 ? 'red' : (dist < 25 ? 'amber' : 'green');
         const pnl = Number(p.net_pnl_usd);
         return `<tr>
-            <td class="mono"><strong>${p.exchange.toUpperCase()} ${p.symbol}</strong> (每${p.funding_interval_hours}小时收息)</td>
+            <td class="mono"><strong>${p.exchange.toUpperCase()} · ${p.symbol}</strong><div class="muted">每 ${p.funding_interval_hours} 小时结算收息</div></td>
             <td><span class="tag ${p.status === 'open' ? 'tag-positive' : ''}">${p.status === 'open' ? '持仓收息中' : '已平仓'}</span></td>
             <td class="num">${p.base_qty} ($${fmtNum(p.notional_usd, 0)})</td>
             <td class="num">${p.leverage}倍 / ${p.margin_ratio_pct}%</td>
-            <td class="num ${distCls}">${p.distance_to_liq_pct}%</td>
+            <td style="min-width:125px;">
+                <div class="mono ${distCls}"><strong>${p.distance_to_liq_pct}%</strong></div>
+                <div class="progress-track"><div class="progress-fill ${barCls}" style="width:${Math.min(100, dist * 2)}%;"></div></div>
+            </td>
             <td>${renderAdlLights(p.adl_lights || 2)}</td>
             <td class="num">${p.breakeven_days} 天</td>
-            <td class="num pos">${p.current_apr_pct}%</td>
+            <td class="num pos"><strong>${p.current_apr_pct}%</strong></td>
             <td class="num pos">+$${fmtNum(p.accrued_funding_usd, 4)}</td>
-            <td class="num ${pnl >= 0 ? 'pos' : 'neg'}">${pnl >= 0 ? '+' : ''}$${fmtNum(pnl, 4)}</td>
-            <td>${p.status === 'open' ? `<button class="btn btn-xs btn-danger" onclick="closePosition('${p.id}')">一键双边平仓</button>` : '<span class="muted">已结束</span>'}</td>
+            <td class="num ${pnl >= 0 ? 'pos' : 'neg'}"><strong>${pnl >= 0 ? '+' : ''}$${fmtNum(pnl, 4)}</strong></td>
+            <td>${p.status === 'open' ? `<button class="btn btn-xs btn-danger" onclick="closePosition('${p.id}')">双边平仓</button>` : '<span class="muted">已结束</span>'}</td>
         </tr>`;
     }).join('');
 }
@@ -570,94 +799,132 @@ function renderPositions(positions) {
 function renderOmsAndTriangles(dust, triangles, execs) {
     const dtb = document.getElementById('dust-tbody');
     dtb.innerHTML = dust.length ? dust.map(d => `<tr>
-        <td>${d.exchange.toUpperCase()}</td>
+        <td><strong>${d.exchange.toUpperCase()}</strong></td>
         <td class="mono">${d.asset}</td>
         <td class="num">${d.dust_qty}</td>
         <td class="num">$${d.estimated_usd}</td>
         <td><span class="tag ${d.sweepable ? 'tag-positive' : ''}">${d.sweepable ? '满$5可换回USDT' : '未满$5累计中'}</span></td>
-    </tr>`).join('') : `<tr><td colspan="5" class="muted">当前没有零散碎币残余</td></tr>`;
+    </tr>`).join('') : `<tr><td colspan="5" class="muted">账户干净，当前没有零散碎币残余</td></tr>`;
 
     document.getElementById('triangles-tbody').innerHTML = triangles.map(t => `<tr>
-        <td class="mono cyan-text">${t.name}</td>
-        <td>${t.quote_asset}</td>
+        <td class="mono cyan-text"><strong>${t.name}</strong></td>
+        <td><span class="tag">${t.quote_asset}</span></td>
         <td class="mono">${t.leg1_symbol}</td>
         <td class="mono">${t.leg2_symbol}</td>
         <td class="mono">${t.leg3_symbol}</td>
     </tr>`).join('');
 
-    document.getElementById('execs-tbody').innerHTML = execs.slice(0, 25).map(e => {
+    const filteredExecs = execs.filter(e => execFilterType === 'all' || e.status === execFilterType);
+    document.getElementById('execs-tbody').innerHTML = filteredExecs.length ? filteredExecs.slice(0, 30).map(e => {
         const pnl = Number(e.realized_pnl_usd);
         const stCls = e.status === 'filled' ? 'tag-positive' : 'tag-warning';
         const stText = e.status === 'filled' ? '双边成功' : '单边失败已自动平仓';
         return `<tr>
             <td class="mono muted">${fmtTime(e.timestamp_ms)}</td>
-            <td><span class="tag">${e.strategy}</span></td>
+            <td><span class="tag ${strategyTagClass(e.strategy)}">${localizeStrategyLabel(e.strategy)}</span></td>
             <td><span class="tag ${stCls}">${stText}</span></td>
-            <td class="mono">${e.summary}</td>
+            <td class="mono">${localizeTradeSummary(e.summary)}</td>
             <td class="num">$${fmtNum(e.notional_usd, 2)}</td>
             <td class="num muted">$${fmtNum(e.total_fees_usd, 4)}</td>
-            <td class="num ${pnl >= 0 ? 'pos' : 'neg'}">${pnl >= 0 ? '+' : ''}$${fmtNum(pnl, 4)}</td>
-            <td class="num muted">${e.total_latency_us} us</td>
+            <td class="num ${pnl >= 0 ? 'pos' : 'neg'}"><strong>${pnl >= 0 ? '+' : ''}$${fmtNum(pnl, 4)}</strong></td>
+            <td class="num muted">${e.total_latency_us} 微秒</td>
         </tr>`;
-    }).join('');
+    }).join('') : `<tr><td colspan="8" class="muted">当前筛选状态下暂无成交记录</td></tr>`;
 }
 
 function renderWaterfallAndDecay(wf, decay) {
-    const items = [
-        { label: '➕ 搬砖与三角毛差价收入', val: wf.gross_spread_usd, cls: 'pos' },
-        { label: '➕ 永续合约资金费利息收入', val: wf.funding_income_usd, cls: 'pos' },
-        { label: '➕ 挂单做市负费率返佣收入', val: wf.maker_rebates_usd, cls: 'pos' },
-        { label: '➕ 期现基差回归盈亏', val: wf.basis_convergence_usd, cls: 'cyan-text' },
-        { label: '➖ 交易手续费总支出', val: -Math.abs(Number(wf.taker_fees_usd)), cls: 'neg' },
-        { label: '➖ 盘口滑点损耗成本', val: -Math.abs(Number(wf.slippage_cost_usd)), cls: 'neg' },
-        { label: '➖ 单边失败应急平仓磨损', val: -Math.abs(Number(wf.rollback_friction_usd)), cls: 'warn-text' },
-        { label: '〓 最终落袋净利润', val: wf.net_realized_pnl_usd, cls: Number(wf.net_realized_pnl_usd) >= 0 ? 'pos' : 'neg' }
+    const netVal = Number(wf.net_realized_pnl_usd || 0);
+    const netBanner = document.getElementById('wf-net-banner');
+    if (netBanner) {
+        netBanner.textContent = `最终落袋净利润: ${netVal >= 0 ? '+' : ''}$${fmtNum(netVal, 4)}`;
+        netBanner.className = `tag ${netVal >= 0 ? 'tag-positive' : 'tag-negative'}`;
+    }
+
+    const incomes = [
+        { label: '➕ 跨所搬砖与三角毛差价收入', val: Number(wf.gross_spread_usd || 0) },
+        { label: '➕ 永续合约资金费利息收入', val: Number(wf.funding_income_usd || 0) },
+        { label: '➕ 挂单做市负费率返佣收入', val: Number(wf.maker_rebates_usd || 0) },
+        { label: '➕ 期现基差回归贡献', val: Number(wf.basis_convergence_usd || 0) }
     ];
-    document.getElementById('waterfall-cards').innerHTML = items.map(it => {
-        const v = Number(it.val || 0);
-        return `<div class="wf-item">
-            <div class="kpi-label">${it.label}</div>
-            <div class="kpi-value ${it.cls}">${v >= 0 ? '+' : ''}$${fmtNum(v, 4)}</div>
+    const costs = [
+        { label: '➖ 交易所吃单手续费支出', val: Math.abs(Number(wf.taker_fees_usd || 0)) },
+        { label: '➖ 盘口深度滑点损耗', val: Math.abs(Number(wf.slippage_cost_usd || 0)) },
+        { label: '➖ 单边失败应急平仓磨损', val: Math.abs(Number(wf.rollback_friction_usd || 0)) }
+    ];
+    const maxScale = Math.max(0.01, ...incomes.map(i => Math.abs(i.val)), ...costs.map(c => c.val));
+
+    const incCol = document.getElementById('wf-income-col');
+    if (incCol) {
+        incCol.innerHTML = incomes.map(it => {
+            const pct = Math.min(100, Math.round((Math.abs(it.val) / maxScale) * 100));
+            return `<div class="wf-bar-row">
+                <div class="wf-bar-top">
+                    <span class="kpi-label">${it.label}</span>
+                    <strong class="mono pos">+${fmtNum(it.val, 4)} USD</strong>
+                </div>
+                <div class="progress-track"><div class="progress-fill green" style="width:${pct}%;"></div></div>
+            </div>`;
+        }).join('');
+    }
+
+    const costCol = document.getElementById('wf-cost-col');
+    if (costCol) {
+        costCol.innerHTML = costs.map(it => {
+            const pct = Math.min(100, Math.round((it.val / maxScale) * 100));
+            return `<div class="wf-bar-row">
+                <div class="wf-bar-top">
+                    <span class="kpi-label">${it.label}</span>
+                    <strong class="mono neg">-${fmtNum(it.val, 4)} USD</strong>
+                </div>
+                <div class="progress-track"><div class="progress-fill red" style="width:${pct}%;"></div></div>
+            </div>`;
+        }).join('') + `<div class="wf-bar-row" style="border-color:var(--apple-blue);">
+            <div class="wf-bar-top">
+                <span class="kpi-label"><strong>〓 扣除全部成本后最终落袋净赚</strong></span>
+                <strong class="mono ${netVal >= 0 ? 'pos' : 'neg'}" style="font-size:16px;">${netVal >= 0 ? '+' : ''}$${fmtNum(netVal, 4)}</strong>
+            </div>
         </div>`;
-    }).join('');
+    }
 
     const rows = [];
-    Object.entries(wf.by_strategy || {}).forEach(([k, v]) => rows.push(['按套利策略', k, v]));
+    Object.entries(wf.by_strategy || {}).forEach(([k, v]) => rows.push(['按套利策略', localizeStrategyLabel(k), v]));
     Object.entries(wf.by_symbol || {}).forEach(([k, v]) => rows.push(['按交易币对', k, v]));
-    Object.entries(wf.by_exchange || {}).forEach(([k, v]) => rows.push(['按交易所', k, v]));
-    document.getElementById('attribution-tbody').innerHTML = rows.length ? rows.map(([dim, name, v]) => {
+    Object.entries(wf.by_exchange || {}).forEach(([k, v]) => rows.push(['按交易所', k.toUpperCase(), v]));
+    const filteredRows = rows.filter(r => attrDimFilter === 'all' || r[0] === attrDimFilter);
+
+    document.getElementById('attribution-tbody').innerHTML = filteredRows.length ? filteredRows.map(([dim, name, v]) => {
         const n = Number(v);
-        return `<tr><td>${dim}</td><td class="mono"><strong>${name}</strong></td><td class="num ${n >= 0 ? 'pos' : 'neg'}">${n >= 0 ? '+' : ''}$${fmtNum(n, 4)}</td></tr>`;
-    }).join('') : `<tr><td colspan="3" class="muted">等待成交后自动生成分项统计...</td></tr>`;
+        return `<tr><td><span class="tag">${dim}</span></td><td class="mono"><strong>${name}</strong></td><td class="num ${n >= 0 ? 'pos' : 'neg'}"><strong>${n >= 0 ? '+' : ''}$${fmtNum(n, 4)}</strong></td></tr>`;
+    }).join('') : `<tr><td colspan="3" class="muted">等待成交后自动生成多维收益贡献榜...</td></tr>`;
 
     document.getElementById('decay-tbody').innerHTML = (decay.recent_samples || []).map(s => `<tr>
-        <td class="mono">${s.route_key}</td>
+        <td class="mono"><strong>${s.route_key}</strong></td>
         <td class="num pos">+${s.initial_net_edge_bps} bps</td>
         <td class="num">${s.edge_after_50ms_bps} bps</td>
         <td class="num muted">${s.edge_after_150ms_bps} bps</td>
-        <td><span class="tag ${s.survived_50ms ? 'tag-positive' : 'tag-negative'}">${s.survived_50ms ? '来得及成交' : '已消失'}</span></td>
-    </tr>`).join('') || `<tr><td colspan="5" class="muted">触发信号后系统会自动测试 50 毫秒与 150 毫秒后的残余利润...</td></tr>`;
+        <td><span class="tag ${s.survived_50ms ? 'tag-positive' : 'tag-negative'}">${s.survived_50ms ? '来得及吃单' : '差价已消失'}</span></td>
+    </tr>`).join('') || `<tr><td colspan="5" class="muted">触发信号后系统会自动实测 50 毫秒与 150 毫秒后的残余利润...</td></tr>`;
 }
 
 function renderShieldsAndAlerts(rk, alerts) {
     const shields = [
         {
             title: '1. 防暂停充提假差价保护',
-            status: '保护中',
+            status: '实时保护中',
             cls: 'tag-positive',
-            desc: `当跨所差价异常超过 ${(rk.master_ceiling.max_rational_spread_bps / 100).toFixed(2)}% (${rk.master_ceiling.max_rational_spread_bps} bps) 或检测到充提暂停时自动拒单，防买进提不出来。`
+            desc: `当跨所差价异常超过 ${(rk.master_ceiling.max_rational_spread_bps / 100).toFixed(2)}% (${rk.master_ceiling.max_rational_spread_bps} bps) 或检测到充提维护时自动拒单，防低买后提不出币。`
         },
         {
             title: '2. 防稳定币暴跌脱锚保护',
-            status: rk.stablecoin_peg_healthy ? '汇率正常' : '已停机保护',
+            status: rk.stablecoin_peg_healthy ? '锚定正常' : '已停机保护',
             cls: rk.stablecoin_peg_healthy ? 'tag-positive' : 'tag-negative',
-            desc: `实时监控 USDC (${rk.usdc_usdt_peg}) 与 FDUSD (${rk.fdusd_usdt_peg})，偏离 1 美元超过 ${(rk.master_ceiling.max_stablecoin_depeg_bps / 100).toFixed(2)}% 立即停机。`
+            desc: `实时监控 USDC (${rk.usdc_usdt_peg}) 与 FDUSD (${rk.fdusd_usdt_peg})，偏离 $1.00 超过 ${(rk.master_ceiling.max_stablecoin_depeg_bps / 100).toFixed(2)}% 立即熔断。`
         },
         {
             title: '3. 单交易所故障独立隔离',
-            status: (rk.isolated_venues || []).length ? `已隔离: ${rk.isolated_venues.join(',')}` : '三所全部正常',
+            status: (rk.isolated_venues || []).length ? `已隔离: ${rk.isolated_venues.join(',')}` : '三所全部健康',
             cls: (rk.isolated_venues || []).length ? 'tag-warning' : 'tag-positive',
-            desc: '某一家交易所接口卡顿或维护时，只暂停该交易所，另外两家正常的交易所继续赚钱。'
+            desc: '某一家交易所接口卡顿或维护时，仅临时隔离该交易所，其余两家正常交易所继续运行套利。'
         }
     ];
     document.getElementById('shields-grid').innerHTML = shields.map(sh => `<div class="step-card">
@@ -670,14 +937,14 @@ function renderShieldsAndAlerts(rk, alerts) {
 
     document.getElementById('risk-rejects-tbody').innerHTML = (rk.recent_rejections || []).slice(0, 15).map(r => `<tr>
         <td class="mono muted">${fmtTime(r.timestamp_ms)}</td>
-        <td><span class="tag">${r.strategy}</span></td>
+        <td><span class="tag ${strategyTagClass(r.strategy)}">${localizeStrategyLabel(r.strategy)}</span></td>
         <td class="mono">${r.route_key}</td>
         <td class="neg">${r.reason}</td>
-    </tr>`).join('') || `<tr><td colspan="4" class="muted">目前没有被风控拦截的订单</td></tr>`;
+    </tr>`).join('') || `<tr><td colspan="4" class="muted">当前运行平稳，没有被风控拦截的异常订单</td></tr>`;
 
     document.getElementById('alerts-tbody').innerHTML = (alerts || []).slice(0, 15).map(a => `<tr>
         <td class="mono muted">${fmtTime(a.timestamp_ms)}</td>
-        <td><span class="tag ${a.severity === 'critical' ? 'tag-negative' : 'tag-warning'}">${a.severity}</span></td>
+        <td><span class="tag ${a.severity === 'critical' ? 'tag-negative' : (a.severity === 'warning' ? 'tag-warning' : 'tag-cyan')}">${localizeSeverity(a.severity)}</span></td>
         <td><strong>${a.title}</strong></td>
         <td class="muted">${a.message}</td>
     </tr>`).join('') || `<tr><td colspan="4" class="muted">暂无告警通知</td></tr>`;

@@ -275,10 +275,6 @@ h3,
     transition: background-color 0.12s ease, color 0.12s ease;
 }
 
-#nav-portal-desk .side-btn {
-    padding-left: 12px;
-}
-
 .side-btn:hover {
     background-color: var(--bg-hover);
 }
@@ -559,11 +555,11 @@ h3,
 .view-pane.active { display: flex; }
 .hidden { display: none !important; }
 
-/* Apple Metric Cards */
+/* Apple Stocks Hero Metric Cards (Spacious 3-Column Layout) */
 .kpi-strip {
     display: grid;
-    grid-template-columns: repeat(6, minmax(0, 1fr));
-    gap: 12px;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
 }
 
 .kpi-card {
@@ -571,11 +567,22 @@ h3,
     border: 1px solid var(--border-hairline);
     border-radius: var(--radius-md);
     box-shadow: var(--shadow-card);
-    padding: 13px 15px;
+    padding: 16px 18px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 6px;
+}
+
+.kpi-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
 }
 
 .kpi-label {
-    font-size: 12px;
+    font-size: 12.5px;
     font-weight: 500;
     color: var(--text-secondary);
 }
@@ -583,23 +590,112 @@ h3,
 .kpi-value {
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;
-    font-size: 19px;
+    font-size: 22px;
     font-weight: 600;
     letter-spacing: -0.02em;
     color: var(--text-primary);
-    margin-top: 4px;
+    margin-top: 2px;
 }
 
 .kpi-sub {
-    font-size: 11.5px;
+    font-size: 12px;
     color: var(--text-muted);
-    margin-top: 3px;
+}
+
+/* Apple Rounded Micro Progress Bars */
+.progress-track {
+    width: 100%;
+    height: 6px;
+    border-radius: 999px;
+    background-color: var(--bg-segmented);
+    overflow: hidden;
+    margin-top: 4px;
+}
+
+.progress-fill {
+    height: 100%;
+    border-radius: 999px;
+    background-color: var(--apple-blue);
+    transition: width 0.25s ease;
+}
+.progress-fill.green { background-color: var(--positive-switch); }
+.progress-fill.amber { background-color: var(--warning); }
+.progress-fill.red { background-color: var(--negative); }
+
+/* Apple Inline Segmented Filter Controls */
+.inline-seg {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2.5px;
+    background-color: var(--bg-segmented);
+    border-radius: 8px;
+    flex-wrap: wrap;
+}
+
+.inline-seg-btn {
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-family: var(--font-sans);
+    font-size: 12px;
+    font-weight: 500;
+    padding: 4px 11px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: all 0.14s ease;
+    white-space: nowrap;
+}
+
+.inline-seg-btn:hover {
+    color: var(--text-primary);
+}
+
+.inline-seg-btn.active {
+    background-color: var(--bg-segmented-active);
+    color: var(--text-primary);
+    font-weight: 600;
+    box-shadow: var(--shadow-segment);
+}
+
+/* Collapsible Apple Simulation Drill Toolbar */
+.drill-drawer {
+    background-color: var(--bg-surface);
+    border: 1px solid var(--border-hairline);
+    border-left: 3.5px solid var(--apple-blue);
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-card);
+    padding: 12px 18px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+}
+
+/* Apple Financial Statement Waterfall Rows */
+.wf-bar-row {
+    background-color: var(--bg-elevated);
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-sm);
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.wf-bar-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
 }
 
 .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
 .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
 .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
-.grid-chart { display: grid; grid-template-columns: 1.5fr 1fr; gap: 16px; }
+.grid-chart { display: grid; grid-template-columns: 1.45fr 1fr; gap: 16px; }
 
 /* Apple Grouped Content Panels */
 .panel {
