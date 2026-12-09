@@ -1,4 +1,4 @@
-name: Rust CI
+name: ArbitrageOS Control-Plane CI
 
 on:
   push:
@@ -10,26 +10,18 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check-and-test:
-    name: Format, Clippy & Test Suite
+  rust-control-plane:
+    name: Format, Clippy (-D warnings) & Integration Suite
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-
-      - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Verify formatting
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
         run: cargo fmt --all -- --check
-
-      - name: Run Clippy lints
-        run: cargo clippy --all-targets -- -D warnings
-
-      - name: Execute unit & integration test suite
-        run: cargo test --all-targets --verbose
+      - name: Run Clippy strict lints
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run Control-Plane & Core Engine integration tests
+        run: cargo test --workspace

@@ -12,11 +12,11 @@ Production proprietary trading desks and institutional quant platforms must sati
 
 | Service | Directory / Crate | Default Port | Security Zone & Responsibility |
 |---------|-------------------|--------------|--------------------------------|
-| **1. Standalone Admin Web** | `apps/admin-web/` | `:3000` | **Private Operator Zone**: Pure admin & fleet console (zero observation views, zero portal switchers, zero role dropdowns). `Viewer` accounts are denied login (`HTTP 403`). |
-| **2. Standalone Observation Desk Web** | `apps/desk-web/` | `:3001` | **Observer / Audit DMZ**: Pure read-only PnL, market, position & fleet UI (zero admin HTML/JS, zero mutation buttons). Talks exclusively to `arb-desk-api (:8081)`. |
+| **1. Standalone Admin Web** | `cex-arbitrage-admin-web` | `:3000` | **Private Operator Zone**: Pure admin & fleet console (zero observation views, zero portal switchers, zero role dropdowns). `Viewer` accounts are denied login (`HTTP 403`). |
+| **2. Standalone Observation Desk Web** | `cex-arbitrage-desk-web` | `:3001` | **Observer / Audit DMZ**: Pure read-only PnL, market, position & fleet UI (zero admin HTML/JS, zero mutation buttons). Talks exclusively to `arb-desk-api (:8081)`. |
 | **3. Standalone Admin-API** | `crates/arb-admin-api` | `:8080` | **Private Operator Zone**: Salted PBKDF2 auth, SQLite user directory, `AES-256-GCM` vault, `MasterRiskCeiling`, `ClusterFleetCoordinator`, and worker internal RPCs. |
-| **4. Standalone Read-Only Desk-API** | `crates/arb-desk-api` | `:8081` | **Observer / Audit DMZ**: **Independent Rust binary & OS process** with zero admin, vault, or order code; syncs sanitized snapshots (`accounts` and `rules` stripped) and streams RCU WebSocket frames. |
-| **5. Autonomous Execution Workers** | `crates/arb-worker` | `:9091..` | **Exchange-Adjacent Regions (Tokyo / HK / SG)**: Samples real OS RSS/CPU & exchange RTTs, enforces monotonic fencing leases (`lease_epoch`), and runs `0.1 µs` multi-shard execution internally. |
+| **4. Standalone Read-Only Desk-API** | `cex-arbitrage-desk-api` | `:8081` | **Observer / Audit DMZ**: **Independent Rust binary & OS process** with zero admin, vault, or order code; syncs sanitized snapshots (`accounts` and `rules` stripped) and streams RCU WebSocket frames. |
+| **5. Autonomous Execution Workers** | `cex-arbitrage-worker` | `:9091..` | **Exchange-Adjacent Regions (Tokyo / HK / SG)**: Samples real OS RSS/CPU & exchange RTTs, enforces monotonic fencing leases (`lease_epoch`), and runs `0.1 µs` multi-shard execution internally. |
 
 ---
 

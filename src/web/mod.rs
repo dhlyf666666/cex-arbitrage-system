@@ -56,33 +56,25 @@ pub struct ControlAck {
     pub message: String,
 }
 
-/// Builds a physically isolated **Read-Only Observation `Desk-API` Router**.
-/// Zero admin, secret, or order-mutation endpoints exist on this router, and all observation
-/// data endpoints enforce authenticated Bearer sessions.
-pub fn build_desk_readonly_router(engine: ArbitrageEngine) -> Router {
-    Router::new()
-        .route("/", get(api_desk_discovery))
-        .route("/ws", get(ws_handler))
-        .route("/metrics", get(enterprise::prometheus_metrics))
-        .route("/api/health", get(api_health))
-        .route(
-            "/api/desk/auth/login",
-            post(enterprise::api_desk_login_direct),
-        )
-        .route("/api/desk/auth/me", get(admin::api_auth_status))
-        .route("/api/desk/auth/logout", post(enterprise::api_logout))
-        .route(
-            "/api/desk/auth/change-password",
-            post(enterprise::api_change_password),
-        )
-        .route("/api/desk/state", get(api_desk_sanitized_state))
-        .route("/api/desk/fleet", get(enterprise::get_desk_fleet_readonly))
-        .route(
-            "/api/desk/export/executions.csv",
-            get(admin::export_executions_csv),
-        )
-        .layer(CorsLayer::permissive())
-        .with_state(engine)
+async fn security_headers_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    headers.insert(
+        "x-content-type-options",
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        "x-frame-options",
+        axum::http::HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        "referrer-policy",
+        axum::http::HeaderValue::from_static("no-referrer"),
+    );
+    res
 }
 
 /// Builds the **Enterprise `Admin-API` & Cluster Fleet Coordinator Router** (`arb-admin-api` `:8080`).
@@ -340,6 +332,7 @@ pub fn build_router(engine: ArbitrageEngine) -> Router {
             get(admin::export_executions_csv),
         )
         .route("/api/admin/audit-logs", get(admin::get_audit_logs))
+        .layer(axum::middleware::from_fn(security_headers_middleware))
         .layer(CorsLayer::permissive())
         .with_state(engine)
 }
@@ -348,10 +341,18 @@ async fn api_control_discovery(State(engine): State<ArbitrageEngine>) -> impl In
     let fleet = engine.fleet.snapshot(&engine);
     Json(json!({
         "service": "arb-admin-api",
+        "repository": "cex-arbitrage-system",
         "version": "4.0.0",
-        "architecture": "5-service-physically-separated-enterprise-cluster",
+        "architecture": "5-repository-physically-separated-enterprise-suite",
         "auth_required": true,
         "online_workers": fleet.online_workers_count,
+        "independent_repositories": {
+            "admin_api": "https://github.com/dhlyf666666/cex-arbitrage-system",
+            "worker_node": "https://github.com/dhlyf666666/cex-arbitrage-worker",
+            "desk_api": "https://github.com/dhlyf666666/cex-arbitrage-desk-api",
+            "admin_web": "https://github.com/dhlyf666666/cex-arbitrage-admin-web",
+            "desk_web": "https://github.com/dhlyf666666/cex-arbitrage-desk-web"
+        },
         "independent_services": {
             "admin_web": "http://127.0.0.1:3000",
             "desk_web": "http://127.0.0.1:3001",
@@ -359,28 +360,6 @@ async fn api_control_discovery(State(engine): State<ArbitrageEngine>) -> impl In
             "desk_api": fleet.desk_api_origin,
             "worker_internal_rpc": "/api/v1/cluster/internal/*"
         }
-    }))
-}
-
-async fn api_desk_discovery(State(engine): State<ArbitrageEngine>) -> impl IntoResponse {
-    Json(json!({
-        "service": "arb-desk-api",
-        "version": "4.0.0",
-        "read_only": true,
-        "auth_required": true,
-        "surface": "strictly-read-only-observation-service",
-        "online_workers": engine.fleet.online_worker_count(),
-        "endpoints": [
-            "/api/health",
-            "/api/desk/auth/login",
-            "/api/desk/auth/me",
-            "/api/desk/auth/logout",
-            "/api/desk/state",
-            "/api/desk/fleet",
-            "/api/desk/export/executions.csv",
-            "/ws?token=<session_token>",
-            "/metrics"
-        ]
     }))
 }
 
@@ -404,16 +383,6 @@ async fn api_state(headers: HeaderMap, State(engine): State<ArbitrageEngine>) ->
         return err.into_response();
     }
     Json(engine.dashboard_snapshot()).into_response()
-}
-
-async fn api_desk_sanitized_state(
-    headers: HeaderMap,
-    State(engine): State<ArbitrageEngine>,
-) -> impl IntoResponse {
-    if let Err(err) = resolve_request_session(&headers, &engine) {
-        return err.into_response();
-    }
-    Json(enterprise::build_sanitized_desk_snapshot_json(&engine)).into_response()
 }
 
 async fn api_pause(

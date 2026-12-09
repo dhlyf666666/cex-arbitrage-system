@@ -13,7 +13,6 @@ COPY crates/arb-types/Cargo.toml ./crates/arb-types/Cargo.toml
 COPY crates/arb-runtime/Cargo.toml ./crates/arb-runtime/Cargo.toml
 COPY crates/arb-admin-api/Cargo.toml ./crates/arb-admin-api/Cargo.toml
 RUN mkdir -p src crates/arb-types/src crates/arb-runtime/src crates/arb-admin-api/src \
-    && echo "fn main() {}" > src/main.rs \
     && echo "" > src/lib.rs \
     && echo "" > crates/arb-types/src/lib.rs \
     && echo "" > crates/arb-runtime/src/lib.rs \
@@ -25,7 +24,7 @@ COPY crates ./crates
 COPY config ./config
 COPY src ./src
 RUN touch crates/arb-types/src/lib.rs crates/arb-runtime/src/lib.rs \
-          crates/arb-admin-api/src/main.rs src/lib.rs src/main.rs \
+          crates/arb-admin-api/src/main.rs src/lib.rs \
     && cargo build --release -p arb-admin-api --bin arb-admin-api
 
 FROM debian:bookworm-slim

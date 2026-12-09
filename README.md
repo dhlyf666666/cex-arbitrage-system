@@ -29,19 +29,19 @@
 
 ## UI Screenshots (Apple HIG Separated Web Services)
 
-### 1. Standalone Observation Desk (`apps/desk-web :3001`) — Live PnL Overview & Active Strategies
+### 1. Standalone Observation Desk (`cex-arbitrage-desk-web :3001`) — Live PnL Overview & Active Strategies
 ![Observation Desk — Live PnL Overview](./docs/assets/en/desk-overview.png)
 
-### 2. Standalone Observation Desk (`apps/desk-web :3001`) — Multi-Exchange Orderbooks & Funding Rate Ranking
+### 2. Standalone Observation Desk (`cex-arbitrage-desk-web :3001`) — Multi-Exchange Orderbooks & Funding Rate Ranking
 ![Observation Desk — Orderbooks & Funding Rates](./docs/assets/en/desk-market-orderbooks.png)
 
-### 3. Standalone Admin Console (`apps/admin-web :3000`) — Granular Trading Pair × Account × Depth Rule Matrix
+### 3. Standalone Admin Console (`cex-arbitrage-admin-web :3000`) — Granular Trading Pair × Account × Depth Rule Matrix
 ![Admin Backend — Trading Pair Routing Rules](./docs/assets/en/admin-routing-rules.png)
 
-### 4. Standalone Admin Console (`apps/admin-web :3000`) — 4-Tier Market Depth (`BBO` / `L2-5` / `L2-20` / `L2-50`) & WS Sharding
+### 4. Standalone Admin Console (`cex-arbitrage-admin-web :3000`) — 4-Tier Market Depth (`BBO` / `L2-5` / `L2-20` / `L2-50`) & WS Sharding
 ![Admin Backend — Market Depth & WS Subscriptions](./docs/assets/en/admin-ws-subscriptions.png)
 
-### 5. Standalone Admin Console (`apps/admin-web :3000`) — Strategy Lifecycle Management & Strategy Details Modal
+### 5. Standalone Admin Console (`cex-arbitrage-admin-web :3000`) — Strategy Lifecycle Management & Strategy Details Modal
 ![Admin Backend — Strategy Management & Guide Modal](./docs/assets/en/admin-strategy-guide.png)
 
 ---
@@ -51,14 +51,14 @@
 ```mermaid
 flowchart TB
     subgraph ZoneAdmin["Private Control Network (Operators Only · Viewer Login Rejected HTTP 403)"]
-        AdminWeb["Standalone Admin Web Process\napps/admin-web (:3000)"]
+        AdminWeb["Standalone Admin Web Process\ncex-arbitrage-admin-web (:3000)"]
         AdminAPI["Standalone Admin-API Process\ncrates/arb-admin-api (:8080)\nPBKDF2 Auth · AES-256 Vault · Fleet Scheduler"]
         AdminWeb -->|"Bearer Token REST & WS"| AdminAPI
     end
 
     subgraph ZoneDesk["Observer / Audit DMZ Network (Physically Read-Only · Zero Vault or Mutation Routes)"]
-        DeskWeb["Standalone Desk Web Process\napps/desk-web (:3001)"]
-        DeskAPI["Standalone Read-Only Desk-API Process\ncrates/arb-desk-api (:8081)\nSanitized Telemetry Sync · Zero Write Code · RCU WS"]
+        DeskWeb["Standalone Desk Web Process\ncex-arbitrage-desk-web (:3001)"]
+        DeskAPI["Standalone Read-Only Desk-API Process\ncex-arbitrage-desk-api (:8081)\nSanitized Telemetry Sync · Zero Write Code · RCU WS"]
         DeskWeb <-->|"Read-Only Bearer Session & RCU WS"| DeskAPI
     end
 
@@ -95,8 +95,8 @@ cd cex-arbitrage-system
 # [1] arb-admin-api      (:8080 Standalone Admin & Fleet Control-Plane API)
 # [2] arb-desk-api       (:8081 Standalone Read-Only Observation Desk API)
 # [3..5] arb-worker x 3  (:9091 Tokyo / :9092 Hong Kong / :9093 Singapore Headless Workers)
-# [6] apps/admin-web     (:3000 Standalone Admin Console Web Server)
-# [7] apps/desk-web      (:3001 Standalone Read-Only Observation Desk Web Server)
+# [6] cex-arbitrage-admin-web     (:3000 Standalone Admin Console Web Server)
+# [7] cex-arbitrage-desk-web      (:3001 Standalone Read-Only Observation Desk Web Server)
 ./scripts/start-cluster.sh
 
 # Cleanly stop all 7 cluster processes
@@ -106,15 +106,15 @@ cd cex-arbitrage-system
 ### Option 2: Multi-Host / Multi-Zone Production Deployment
 
 ```bash
-# 1. [Private Control Host] Launch standalone arb-admin-api (:8080) & apps/admin-web (:3000)
+# 1. [Private Control Host] Launch standalone arb-admin-api (:8080) & cex-arbitrage-admin-web (:3000)
 ARB_CLUSTER_SECRET="your-prod-cluster-secret" \
 cargo run --release --bin arb-admin-api -- --host 0.0.0.0 --port 8080
-ARB_ADMIN_API_URL="http://<ADMIN_API_IP>:8080" node apps/admin-web/server.mjs
+ARB_ADMIN_API_URL="http://<ADMIN_API_IP>:8080" node ../cex-arbitrage-admin-web/server.mjs
 
-# 2. [Observer DMZ Host] Launch standalone read-only arb-desk-api (:8081) & apps/desk-web (:3001)
+# 2. [Observer DMZ Host] Launch standalone read-only arb-desk-api (:8081) & cex-arbitrage-desk-web (:3001)
 ARB_CLUSTER_SECRET="your-prod-cluster-secret" \
 cargo run --release --bin arb-desk-api -- --host 0.0.0.0 --port 8081 --admin-upstream http://<ADMIN_API_IP>:8080
-ARB_DESK_API_URL="http://<DESK_API_IP>:8081" node apps/desk-web/server.mjs
+ARB_DESK_API_URL="http://<DESK_API_IP>:8081" node ../cex-arbitrage-desk-web/server.mjs
 
 # 3. [Tokyo / HK / SG Execution Hosts] Launch headless arb-worker binaries
 ARB_CLUSTER_SECRET="your-prod-cluster-secret" \
@@ -135,7 +135,7 @@ docker compose up --build -d
 ### Automated Quality & 6-Crate Integration Suite (25 End-to-End Tests)
 
 ```bash
-node --check apps/admin-web/admin.js && node --check apps/desk-web/desk.js
+node --check ../cex-arbitrage-admin-web/admin.js && node --check ../cex-arbitrage-desk-web/desk.js
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --all-targets

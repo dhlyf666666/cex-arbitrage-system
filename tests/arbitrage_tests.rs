@@ -1544,50 +1544,67 @@ async fn test_strategy_sandbox_catch_unwind_panic_isolation_and_recovery() {
 }
 
 #[tokio::test]
-async fn test_v3_readonly_desk_api_surface_blocks_admin_mutations() {
+async fn test_v4_control_plane_sanitized_desk_rpc_and_runtime_config_sync() {
     let engine = ArbitrageEngine::new(SystemConfig::default());
-    let desk_app = cex_arbitrage_system::web::build_desk_readonly_router(engine);
+    let token = engine.fleet.cluster_secret().to_string();
+    let app = build_router(engine.clone());
 
-    // 1. Root discovery returns 200 JSON (`read_only: true`, `auth_required: true`)
-    let root_res = desk_app
-        .clone()
-        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    assert_eq!(root_res.status(), StatusCode::OK);
-    let root_bytes = to_bytes(root_res.into_body(), 16384).await.unwrap();
-    let root_json: Value = serde_json::from_slice(&root_bytes).unwrap();
-    assert_eq!(root_json["read_only"].as_bool(), Some(true));
-
-    // Unauthenticated /api/desk/state MUST return 401 Unauthorized
-    let unauth_desk = desk_app
+    // 1. Internal sanitized Desk snapshot MUST reject missing/wrong X-Cluster-Node-Token with 401
+    let unauth_snap = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/api/desk/state")
+                .uri("/api/v1/cluster/internal/desk-snapshot")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(unauth_desk.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(unauth_snap.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        unauth_snap
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
 
-    // Viewer (`auditor / auditor123`) logs into Desk-API -> 200 OK & receives sanitized state (zero accounts/rules)!
-    let auditor_auth =
-        login_bearer(&desk_app, "/api/desk/auth/login", "auditor", "auditor123").await;
-    let state_res = desk_app
+    // 2. Viewer (`auditor / auditor123`) verifies cleanly over `/api/v1/cluster/internal/auth-verify`
+    let verify_res = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/api/desk/state")
-                .header("authorization", &auditor_auth)
+                .method("POST")
+                .uri("/api/v1/cluster/internal/auth-verify")
+                .header("content-type", "application/json")
+                .header("x-cluster-node-token", &token)
+                .body(Body::from(
+                    json!({
+                        "username": "auditor",
+                        "password": "auditor123"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(verify_res.status(), StatusCode::OK);
+
+    // 3. Authenticated Desk snapshot strips `accounts` vault entries and internal `rules`
+    let snap_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/cluster/internal/desk-snapshot")
+                .header("x-cluster-node-token", &token)
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(state_res.status(), StatusCode::OK);
-    let state_bytes = to_bytes(state_res.into_body(), 131072).await.unwrap();
+    assert_eq!(snap_res.status(), StatusCode::OK);
+    let state_bytes = to_bytes(snap_res.into_body(), 262144).await.unwrap();
     let state_json: Value = serde_json::from_slice(&state_bytes).unwrap();
     assert!(
         state_json.get("accounts").is_none(),
@@ -1598,45 +1615,28 @@ async fn test_v3_readonly_desk_api_surface_blocks_admin_mutations() {
         "Sanitized Desk-API snapshot must strip internal admin routing rules"
     );
 
-    let fleet_res = desk_app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/desk/fleet")
-                .header("authorization", &auditor_auth)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(fleet_res.status(), StatusCode::OK);
-
-    // 2. Admin / Vault / Scheduler mutation endpoints are physically unmounted (404 Not Found) on Desk-API
-    let blocked_admin = desk_app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("GET")
-                .uri("/api/admin/accounts")
-                .header("authorization", &auditor_auth)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(blocked_admin.status(), StatusCode::NOT_FOUND);
-
-    let blocked_assign = desk_app
+    // 4. Registering an arb-worker pushes full `runtime_config` (execution_mode, strategy thresholds, isolated venues)
+    engine
+        .risk_engine
+        .set_venue_isolated(ExchangeId::Bybit, true);
+    let reg_res = app
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/api/admin/fleet/assign")
+                .uri("/api/v1/cluster/internal/register")
                 .header("content-type", "application/json")
-                .header("authorization", &auditor_auth)
+                .header("x-cluster-node-token", &token)
                 .body(Body::from(
                     json!({
-                        "instance_id": "inst-triangular-bn",
-                        "placement_policy": "latency_affinity"
+                        "node_id": "worker-tokyo-test",
+                        "hostname": "tokyo-hft-01",
+                        "region": "ap-northeast-1",
+                        "zone": "apne1-az4",
+                        "listen_addr": "127.0.0.1:9091",
+                        "worker_shards": 4,
+                        "venue_latencies": [{"exchange": "binance", "rtt_ms": 2}],
+                        "tags": ["spot", "perp"],
+                        "binary_version": "4.0.0"
                     })
                     .to_string(),
                 ))
@@ -1644,7 +1644,16 @@ async fn test_v3_readonly_desk_api_surface_blocks_admin_mutations() {
         )
         .await
         .unwrap();
-    assert_eq!(blocked_assign.status(), StatusCode::NOT_FOUND);
+    assert_eq!(reg_res.status(), StatusCode::OK);
+    let reg_bytes = to_bytes(reg_res.into_body(), 65536).await.unwrap();
+    let reg_json: Value = serde_json::from_slice(&reg_bytes).unwrap();
+    assert_eq!(reg_json["runtime_config"]["execution_mode"], "paper");
+    assert_eq!(
+        reg_json["runtime_config"]["isolated_venues"],
+        json!(["bybit"])
+    );
+    // Once a worker is online and cluster is not paused, dashboard_snapshot reports engine_paused = false!
+    assert!(!engine.dashboard_snapshot().stats.engine_paused);
 }
 
 #[tokio::test]

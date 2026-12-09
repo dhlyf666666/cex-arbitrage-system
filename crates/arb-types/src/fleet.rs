@@ -3,6 +3,7 @@ use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::cluster::ClusterRuntimeSnapshot;
 use crate::market::ExchangeId;
 use crate::order::ExecutionReport;
 use crate::strategy::ArbitrageOpportunity;
@@ -143,6 +144,45 @@ pub struct WorkerRegisterRequest {
     pub binary_version: String,
 }
 
+/// Hot-synced runtime parameters & internal execution credentials pushed from `arb-admin-api`
+/// to leased `arb-worker` nodes over the authenticated `X-Cluster-Node-Token` control channel.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct WorkerRuntimeConfigSync {
+    pub execution_mode: String,
+    pub feed_mode: String,
+    pub spatial_min_net_spread_bps: Decimal,
+    pub spatial_target_notional_usd: Decimal,
+    pub spatial_slippage_buffer_bps: Decimal,
+    pub enable_maker_taker: bool,
+    pub enable_perp_basis: bool,
+    pub funding_min_rate_bps: Decimal,
+    pub funding_min_apr_pct: Decimal,
+    pub funding_target_notional_usd: Decimal,
+    pub triangular_min_net_profit_bps: Decimal,
+    pub triangular_target_notional_usd: Decimal,
+    pub dislocation_min_bps: Decimal,
+    pub dislocation_target_notional_usd: Decimal,
+    pub binance_spot_taker_bps: Decimal,
+    pub okx_spot_taker_bps: Decimal,
+    pub bybit_spot_taker_bps: Decimal,
+    #[serde(default)]
+    pub isolated_venues: Vec<ExchangeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binance_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binance_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub okx_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub okx_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub okx_passphrase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bybit_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bybit_secret: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerHeartbeatRequest {
     pub node_id: String,
@@ -158,6 +198,8 @@ pub struct WorkerHeartbeatRequest {
     pub current_exposure_usd: Decimal,
     pub outbox_buffered: usize,
     pub in_flight_legs: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard_runtime: Option<ClusterRuntimeSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,6 +215,8 @@ pub struct WorkerCommandSyncResponse {
     pub assigned_leases: Vec<StrategyAssignmentLease>,
     #[serde(default)]
     pub pending_sim_scenarios: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_config: Option<WorkerRuntimeConfigSync>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

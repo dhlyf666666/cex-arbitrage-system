@@ -1307,13 +1307,20 @@ impl ArbitrageEngine {
             .collect();
         let discovered_triangles = discover_triangular_cycles(&active_rule_syms, &["USDT"]);
 
+        let online_workers = self.fleet.online_worker_count();
+        let effective_paused = if online_workers > 0 {
+            self.fleet.is_cluster_paused()
+        } else {
+            self.is_paused()
+        };
+
         let stats = EngineStatsSnapshot {
             execution_mode: cfg.execution_mode,
             feed_mode: cfg.feed_mode,
             config_version: self.config_mgr.version(),
-            engine_paused: self.is_paused(),
+            engine_paused: effective_paused,
             uptime_secs: ((now_ms - self.started_at_ms) / 1000).max(0),
-            market_updates_total: self.store.total_updates(),
+            market_updates_total: self.store.total_updates() + self.fleet.total_worker_ticks(),
             opportunities_detected: guard.opportunities_detected,
             trades_filled: guard.trades_filled,
             trades_rolled_back: guard.trades_rolled_back,
@@ -1362,7 +1369,9 @@ impl ArbitrageEngine {
             treasury: self.treasury.snapshot(&self.portfolio, &self.store),
             alpha_decay: self.backtest_lab.decay_summary(),
             discovered_triangles,
-            cluster: self.cluster.snapshot(),
+            cluster: self
+                .fleet
+                .aggregated_cluster_runtime(self.cluster.snapshot()),
             fleet: self.fleet.snapshot(self),
         }
     }

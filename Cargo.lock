@@ -352,7 +352,6 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "chrono",
- "clap",
  "dashmap",
  "dotenvy",
  "futures-util",
@@ -374,7 +373,6 @@ dependencies = [
  "tower",
  "tower-http 0.5.2",
  "tracing",
- "tracing-subscriber",
  "uuid",
 ]
 

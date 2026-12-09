@@ -83,35 +83,6 @@ pub async fn api_login(
     }
 }
 
-pub async fn api_desk_login_direct(
-    State(engine): State<ArbitrageEngine>,
-    Json(req): Json<LoginRequest>,
-) -> impl IntoResponse {
-    match engine
-        .rbac
-        .login_for_portal(&req.username, &req.password, "desk")
-    {
-        Ok(session) => (
-            StatusCode::OK,
-            Json(json!({
-                "ok": true,
-                "session": session,
-                "permissions": build_role_permissions_json(session.role)
-            })),
-        )
-            .into_response(),
-        Err(err) => {
-            let msg = err.to_string();
-            let code = if msg.contains("temporarily locked") {
-                StatusCode::TOO_MANY_REQUESTS
-            } else {
-                StatusCode::UNAUTHORIZED
-            };
-            (code, Json(json!({ "ok": false, "error": msg }))).into_response()
-        }
-    }
-}
-
 pub async fn api_logout(
     headers: HeaderMap,
     State(engine): State<ArbitrageEngine>,
@@ -1611,20 +1582,6 @@ fn verify_internal_cluster_token(headers: &HeaderMap, engine: &ArbitrageEngine) 
         .get(crate::fleet::CLUSTER_TOKEN_HEADER)
         .and_then(|v| v.to_str().ok());
     engine.fleet.verify_node_token(tok)
-}
-
-pub async fn get_desk_fleet_readonly(
-    headers: HeaderMap,
-    State(engine): State<ArbitrageEngine>,
-) -> impl IntoResponse {
-    if let Err(err) = resolve_request_session(&headers, &engine) {
-        return err.into_response();
-    }
-    Json(json!({
-        "ok": true,
-        "fleet": engine.fleet.snapshot(&engine)
-    }))
-    .into_response()
 }
 
 pub async fn get_admin_fleet(

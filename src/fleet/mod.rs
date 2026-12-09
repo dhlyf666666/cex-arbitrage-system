@@ -12,22 +12,34 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tracing::{info, warn};
+use tracing::warn;
 use uuid::Uuid;
 
-use crate::config::RiskConfig;
+use crate::config::{ExecutionMode, FeedMode, RiskConfig};
 use crate::engine::ArbitrageEngine;
 use crate::rules::{StrategyArchetype, StrategyInstance};
 use crate::types::{
-    ArbitrageOpportunity, AssignStrategyNodeRequest, ExchangeId, ExecutionReport,
+    AssignStrategyNodeRequest, ClusterRuntimeSnapshot, ExchangeId, ExecutionStatus,
     FailoverAuditEvent, FleetClusterSnapshot, FleetPolicyUpdateRequest, NodeRiskQuota,
-    PlacementPolicy, StrategyAssignmentLease, VenueLatencyProbe, WorkerCommandSyncResponse,
-    WorkerHeartbeatRequest, WorkerNodeInfo, WorkerNodeStatus, WorkerRegisterRequest,
-    WorkerTelemetryAckResponse, WorkerTelemetryPushRequest,
+    PlacementPolicy, PlaneNodeHealth, ShardWorkerSnapshot, StrategyAssignmentLease, StrategyKind,
+    StrategySandboxSnapshot, WorkerCommandSyncResponse, WorkerHeartbeatRequest, WorkerNodeInfo,
+    WorkerNodeStatus, WorkerRegisterRequest, WorkerRuntimeConfigSync, WorkerTelemetryAckResponse,
+    WorkerTelemetryPushRequest,
 };
 
 pub const CLUSTER_TOKEN_HEADER: &str = "x-cluster-node-token";
 const DEFAULT_DEV_CLUSTER_SECRET: &str = "arb-cluster-hmac-v3-default";
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
 
 /// Central Control-Plane Coordinator managing distributed `arb-worker` execution nodes,
 /// fencing leases (`lease_epoch`), RTT latency-affinity placement, sliced risk budgets,
@@ -36,6 +48,7 @@ const DEFAULT_DEV_CLUSTER_SECRET: &str = "arb-cluster-hmac-v3-default";
 pub struct ClusterFleetCoordinator {
     cluster_secret: String,
     nodes: Arc<DashMap<String, WorkerNodeInfo>>,
+    worker_runtimes: Arc<DashMap<String, ClusterRuntimeSnapshot>>,
     assignments: Arc<RwLock<HashMap<String, StrategyAssignmentLease>>>,
     failover_events: Arc<RwLock<VecDeque<FailoverAuditEvent>>>,
     pending_scenarios: Arc<DashMap<String, Vec<String>>>,
@@ -55,14 +68,23 @@ impl Default for ClusterFleetCoordinator {
 
 impl ClusterFleetCoordinator {
     pub fn new() -> Self {
-        let secret = env::var("ARB_CLUSTER_SECRET")
+        let secret = match env::var("ARB_CLUSTER_SECRET")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_DEV_CLUSTER_SECRET.to_string());
+        {
+            Some(s) => s,
+            None => {
+                warn!(
+                    "ARB_CLUSTER_SECRET is not set — falling back to local development cluster secret. Always configure a strong ARB_CLUSTER_SECRET in production!"
+                );
+                DEFAULT_DEV_CLUSTER_SECRET.to_string()
+            }
+        };
 
         Self {
             cluster_secret: secret,
             nodes: Arc::new(DashMap::new()),
+            worker_runtimes: Arc::new(DashMap::new()),
             assignments: Arc::new(RwLock::new(HashMap::new())),
             failover_events: Arc::new(RwLock::new(VecDeque::with_capacity(64))),
             pending_scenarios: Arc::new(DashMap::new()),
@@ -80,7 +102,9 @@ impl ClusterFleetCoordinator {
     }
 
     pub fn verify_node_token(&self, token: Option<&str>) -> bool {
-        token.map(|t| t == self.cluster_secret).unwrap_or(false)
+        token
+            .map(|t| constant_time_eq(t.as_bytes(), self.cluster_secret.as_bytes()))
+            .unwrap_or(false)
     }
 
     pub fn set_api_origins(&self, admin_origin: String, desk_origin: String) {
@@ -433,10 +457,42 @@ impl ClusterFleetCoordinator {
         generated_events
     }
 
+    fn resolve_exchange_creds(
+        &self,
+        ex: ExchangeId,
+        engine: &ArbitrageEngine,
+    ) -> (Option<String>, Option<String>, Option<String>) {
+        // 1. Prefer AES-256-GCM AccountRegistry primary enabled subaccount if keys are stored
+        if let Some(acc) = engine.account_registry.primary_for_exchange(ex) {
+            if !acc.encrypted_api_key.is_empty() && !acc.encrypted_api_secret.is_empty() {
+                if let Ok((k, s, p)) = engine.account_registry.decrypt_credentials(&acc.account_id)
+                {
+                    let clean = |v: String| {
+                        let t = v.trim().to_string();
+                        if t.is_empty() {
+                            None
+                        } else {
+                            Some(t)
+                        }
+                    };
+                    return (clean(k), clean(s), clean(p));
+                }
+            }
+        }
+
+        // 2. Fallback to runtime CredentialVault
+        let v = engine.credential_vault.get();
+        match ex {
+            ExchangeId::Binance => (v.binance_key, v.binance_secret, None),
+            ExchangeId::Okx => (v.okx_key, v.okx_secret, v.okx_passphrase),
+            ExchangeId::Bybit => (v.bybit_key, v.bybit_secret, None),
+        }
+    }
+
     fn build_sync_response(
         &self,
         node_id: &str,
-        config_version: u64,
+        engine: &ArbitrageEngine,
     ) -> Result<WorkerCommandSyncResponse> {
         let mut node = self
             .nodes
@@ -457,11 +513,67 @@ impl ClusterFleetCoordinator {
             .map(|(_, v)| v)
             .unwrap_or_default();
 
+        let cfg = engine.config_mgr.get();
+        let rk_snap = engine.risk_engine.status_snapshot();
+        let (binance_key, binance_secret, _) =
+            self.resolve_exchange_creds(ExchangeId::Binance, engine);
+        let (okx_key, okx_secret, okx_passphrase) =
+            self.resolve_exchange_creds(ExchangeId::Okx, engine);
+        let (bybit_key, bybit_secret, _) = self.resolve_exchange_creds(ExchangeId::Bybit, engine);
+
+        let all_insts = engine.rule_engine.list_instances();
+        let enable_maker_taker = all_insts
+            .iter()
+            .any(|i| i.enabled && i.archetype == StrategyArchetype::SpatialMakerTaker);
+        let enable_perp_basis = all_insts.iter().any(|i| {
+            i.enabled
+                && matches!(
+                    i.archetype,
+                    StrategyArchetype::SpatialTakerTaker
+                        | StrategyArchetype::DerivativesFundingLifecycle
+                )
+        });
+
+        let runtime_config = WorkerRuntimeConfigSync {
+            execution_mode: match cfg.execution_mode {
+                ExecutionMode::Live => "live".to_string(),
+                ExecutionMode::Paper => "paper".to_string(),
+            },
+            feed_mode: match cfg.feed_mode {
+                FeedMode::Simulated => "simulated".to_string(),
+                FeedMode::Live => "live".to_string(),
+                FeedMode::HybridAuto => "hybrid_auto".to_string(),
+            },
+            spatial_min_net_spread_bps: cfg.strategies.spatial.min_net_spread_bps,
+            spatial_target_notional_usd: cfg.strategies.spatial.target_notional_usd,
+            spatial_slippage_buffer_bps: cfg.strategies.spatial.slippage_buffer_bps,
+            enable_maker_taker,
+            enable_perp_basis,
+            funding_min_rate_bps: cfg.strategies.funding.min_funding_rate_bps,
+            funding_min_apr_pct: cfg.strategies.funding.min_annualized_yield_pct,
+            funding_target_notional_usd: cfg.strategies.funding.target_notional_usd,
+            triangular_min_net_profit_bps: cfg.strategies.triangular.min_net_profit_bps,
+            triangular_target_notional_usd: cfg.strategies.triangular.target_notional_usd,
+            dislocation_min_bps: cfg.strategies.dislocation.min_dislocation_bps,
+            dislocation_target_notional_usd: cfg.strategies.dislocation.target_notional_usd,
+            binance_spot_taker_bps: cfg.exchanges.binance.taker_fee_bps,
+            okx_spot_taker_bps: cfg.exchanges.okx.taker_fee_bps,
+            bybit_spot_taker_bps: cfg.exchanges.bybit.taker_fee_bps,
+            isolated_venues: rk_snap.isolated_venues,
+            binance_key,
+            binance_secret,
+            okx_key,
+            okx_secret,
+            okx_passphrase,
+            bybit_key,
+            bybit_secret,
+        };
+
         Ok(WorkerCommandSyncResponse {
             ok: true,
             node_id: node.node_id,
             status: node.status,
-            config_version,
+            config_version: engine.config_mgr.version(),
             node_lease_epoch: node.lease_epoch,
             lease_expires_at_ms: node.lease_expires_at_ms,
             drain_requested: matches!(
@@ -471,6 +583,7 @@ impl ClusterFleetCoordinator {
             risk_quota: node.risk_quota,
             assigned_leases,
             pending_sim_scenarios,
+            runtime_config: Some(runtime_config),
         })
     }
 
@@ -526,7 +639,7 @@ impl ClusterFleetCoordinator {
             Some("Worker node joined cluster"),
         );
 
-        self.build_sync_response(&req.node_id, engine.config_mgr.version())
+        self.build_sync_response(&req.node_id, engine)
     }
 
     pub fn heartbeat_worker(
@@ -536,6 +649,9 @@ impl ClusterFleetCoordinator {
     ) -> Result<WorkerCommandSyncResponse> {
         let now_ms = Utc::now().timestamp_millis();
         let ttl = self.lease_ttl_ms.load(Ordering::Relaxed);
+        if let Some(rt) = req.shard_runtime {
+            self.worker_runtimes.insert(req.node_id.clone(), rt);
+        }
 
         let revived = {
             let Some(mut node) = self.nodes.get_mut(&req.node_id) else {
@@ -588,7 +704,7 @@ impl ClusterFleetCoordinator {
             },
         );
 
-        self.build_sync_response(&req.node_id, engine.config_mgr.version())
+        self.build_sync_response(&req.node_id, engine)
     }
 
     /// Enforces Split-Brain Fencing on incoming worker telemetry & trade fills.
@@ -619,6 +735,7 @@ impl ClusterFleetCoordinator {
             };
         }
 
+        let leased_inst_ids = node.assigned_instance_ids.clone();
         node.processed_ticks_total = req.processed_ticks_total;
         node.active_ws_streams = req.active_ws_streams;
         node.current_exposure_usd = req.current_exposure_usd;
@@ -627,7 +744,10 @@ impl ClusterFleetCoordinator {
         node.fills_total += req.executions.len() as u64;
         drop(node);
 
-        // Aggregate opportunities & executions into Control-Plane unified blotter & RCU state
+        let sys_cfg = engine.config_mgr.get();
+        let all_instances = engine.rule_engine.list_instances();
+
+        // Aggregate opportunities & executions into Control-Plane unified blotter, portfolio, positions & RCU state
         for opp in req.opportunities {
             engine.ingest_remote_opportunity(opp);
         }
@@ -635,12 +755,70 @@ impl ClusterFleetCoordinator {
             if !exec.notes.contains(&req.node_id) {
                 exec.notes = format!("[node:{}] {}", req.node_id, exec.notes);
             }
+
+            if sys_cfg.execution_mode == ExecutionMode::Paper {
+                for leg in exec.leg_results.iter().chain(exec.rollback_results.iter()) {
+                    if leg.success && leg.filled_qty > Decimal::ZERO {
+                        engine.portfolio.apply_fill(
+                            leg.exchange,
+                            &leg.symbol,
+                            leg.instrument,
+                            leg.side,
+                            leg.filled_qty,
+                            leg.avg_fill_price,
+                            leg.fee_usd,
+                        );
+                    }
+                }
+            }
+
+            if exec.status == ExecutionStatus::Filled && exec.strategy == StrategyKind::FundingRate
+            {
+                engine.position_mgr.record_funding_entry_with_interval(
+                    &exec,
+                    sys_cfg.strategies.funding.min_annualized_yield_pct,
+                    8,
+                );
+            }
+
+            let primary_sym = exec
+                .leg_results
+                .first()
+                .map(|l| l.symbol.as_str())
+                .unwrap_or("");
+            if let Some(matched_inst) = all_instances.iter().find(|inst| {
+                leased_inst_ids.contains(&inst.instance_id)
+                    && (primary_sym.is_empty() || inst.symbols.iter().any(|s| s == primary_sym))
+                    && match exec.strategy {
+                        StrategyKind::Spatial => matches!(
+                            inst.archetype,
+                            StrategyArchetype::SpatialTakerTaker
+                                | StrategyArchetype::SpatialMakerTaker
+                                | StrategyArchetype::VipVolumeRebalanceAssist
+                        ),
+                        StrategyKind::FundingRate => {
+                            inst.archetype == StrategyArchetype::DerivativesFundingLifecycle
+                        }
+                        StrategyKind::Triangular => {
+                            inst.archetype == StrategyArchetype::AutoGraphTriangular
+                        }
+                        StrategyKind::Dislocation => {
+                            inst.archetype == StrategyArchetype::DislocationWickSniper
+                        }
+                    }
+            }) {
+                engine.rule_engine.record_instance_pnl(
+                    &matched_inst.instance_id,
+                    exec.realized_pnl_usd,
+                    false,
+                );
+            }
+
             engine.record_execution(exec);
         }
 
         // Cluster-Wide Aggregate Exposure & Drawdown Check
         let cluster_pnl: Decimal = self.nodes.iter().map(|n| n.value().realized_pnl_usd).sum();
-        let sys_cfg = engine.config_mgr.get();
         if cluster_pnl < -sys_cfg.risk.max_daily_drawdown_usd
             && !engine.risk_engine.is_circuit_breaker_active()
         {
@@ -944,7 +1122,7 @@ impl ClusterFleetCoordinator {
 
         FleetClusterSnapshot {
             architecture_mode:
-                "ArbitrageOS v4.0 (5-Service Physically Separated Admin/Desk/Worker Architecture)"
+                "ArbitrageOS v4.0 (5-Repository Physically Separated Admin/Desk/Worker Suite)"
                     .to_string(),
             separated_frontend_ready: true,
             admin_api_origin: self.admin_api_origin.read().clone(),
@@ -964,441 +1142,118 @@ impl ClusterFleetCoordinator {
             recent_failovers: self.failover_events.read().iter().cloned().collect(),
         }
     }
-}
 
-/// Samples real operating-system RSS memory (MB) and CPU utilization (%) of the running `arb-worker` process
-/// (reads `/proc/self/statm` on Linux or `ps` on macOS/BSD, with graceful zero-panic fallback).
-fn sample_os_process_metrics() -> (Decimal, u64) {
-    // 1. Fast Linux `/proc/self/statm` path (page size = 4096 bytes)
-    if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
-        if let Some(rss_pages_str) = statm.split_whitespace().nth(1) {
-            if let Ok(pages) = rss_pages_str.parse::<u64>() {
-                let rss_mb = ((pages * 4096) / (1024 * 1024)).max(12);
-                let cpu_pct = std::fs::read_to_string("/proc/loadavg")
-                    .ok()
-                    .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
-                    .and_then(|load| Decimal::from_f64_retain((load * 10.0).clamp(1.2, 95.0)))
-                    .unwrap_or(dec!(4.8))
-                    .round_dp(1);
-                return (cpu_pct, rss_mb);
-            }
-        }
+    pub fn total_worker_ticks(&self) -> u64 {
+        self.nodes
+            .iter()
+            .map(|n| n.value().processed_ticks_total)
+            .sum()
     }
 
-    // 2. macOS / Unix fallback via `ps -o rss=,%cpu= -p <pid>`
-    let pid = std::process::id().to_string();
-    if let Ok(out) = std::process::Command::new("ps")
-        .args(["-o", "rss=,%cpu=", "-p", &pid])
-        .output()
-    {
-        if out.status.success() {
-            let txt = String::from_utf8_lossy(&out.stdout);
-            let mut parts = txt.split_whitespace();
-            if let (Some(rss_kb_s), Some(cpu_s)) = (parts.next(), parts.next()) {
-                let rss_mb = (rss_kb_s.parse::<u64>().unwrap_or(49152) / 1024).max(12);
-                let cpu_pct = cpu_s
-                    .parse::<f64>()
-                    .ok()
-                    .and_then(Decimal::from_f64_retain)
-                    .unwrap_or(dec!(3.5))
-                    .round_dp(1);
-                return (cpu_pct, rss_mb);
-            }
+    /// Aggregates live `ClusterRuntimeSnapshot` shard & sandbox metrics reported by online `arb-worker` nodes
+    /// so Control-Plane and Observation Desk display true distributed multi-core shard throughput.
+    pub fn aggregated_cluster_runtime(
+        &self,
+        mut base: ClusterRuntimeSnapshot,
+    ) -> ClusterRuntimeSnapshot {
+        let mut online_ids: Vec<String> = self
+            .nodes
+            .iter()
+            .filter(|n| n.value().status == WorkerNodeStatus::Online)
+            .map(|n| n.key().clone())
+            .collect();
+        online_ids.sort();
+
+        if online_ids.is_empty() {
+            return base;
         }
-    }
 
-    (dec!(4.2), 48)
-}
+        let mut agg_shards: Vec<ShardWorkerSnapshot> = Vec::new();
+        let mut sandbox_map: HashMap<String, StrategySandboxSnapshot> = HashMap::new();
+        let mut total_shards = 0usize;
+        let mut max_indexed_syms = 0usize;
+        let mut total_bindings = 0usize;
+        let mut planes: Vec<PlaneNodeHealth> = Vec::new();
 
-// ================= Autonomous Headless Worker Agent (`arb-worker` -> `arb-admin-api`) =================
+        for nid in &online_ids {
+            if let Some(node_info) = self.nodes.get(nid) {
+                planes.push(PlaneNodeHealth {
+                    plane_id: format!("worker:{}", nid),
+                    role: crate::types::NodeRole::StrategyShard,
+                    status: "ONLINE".to_string(),
+                    isolation_mode: format!(
+                        "{} ({} shards)",
+                        node_info.region, node_info.worker_shards
+                    ),
+                    last_heartbeat_ms: node_info.last_heartbeat_ms,
+                    detail: format!(
+                        "Epoch #{} · {} ticks · {} active WS streams",
+                        node_info.lease_epoch,
+                        node_info.processed_ticks_total,
+                        node_info.active_ws_streams
+                    ),
+                });
+            }
+            if let Some(rt) = self.worker_runtimes.get(nid) {
+                total_shards += rt.worker_shards_count;
+                max_indexed_syms = max_indexed_syms.max(rt.indexed_symbols_count);
+                total_bindings += rt.indexed_strategy_bindings;
 
-#[derive(Debug, Clone)]
-pub struct WorkerAgentConfig {
-    pub node_id: String,
-    pub hostname: String,
-    pub region: String,
-    pub zone: String,
-    pub listen_addr: String,
-    pub control_url: String,
-    pub cluster_secret: String,
-    pub worker_shards: usize,
-    pub venue_latencies: Vec<VenueLatencyProbe>,
-    pub tags: Vec<String>,
-}
+                for sh in &rt.shards {
+                    let mut cloned = sh.clone();
+                    cloned.shard_id = agg_shards.len();
+                    if let Some(first_sym) = cloned.sample_symbols.first_mut() {
+                        *first_sym = format!("[{}] {}", nid, first_sym);
+                    }
+                    agg_shards.push(cloned);
+                }
 
-/// Spawns the autonomous `arb-worker` registration, heartbeat, lease-fencing, strategy-reconciliation,
-/// and outbox-telemetry push loop against `arb-admin-api`.
-pub fn spawn_worker_agent_loop(
-    cfg: WorkerAgentConfig,
-    engine: ArbitrageEngine,
-    mut shutdown: watch::Receiver<bool>,
-) -> JoinHandle<()> {
-    engine.set_worker_lease_mode(true);
-    engine.set_paused(true); // Start fenced until initial lease is acquired from Admin-API!
-
-    tokio::spawn(async move {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_millis(2_500))
-            .build()
-            .unwrap_or_default();
-
-        let base = cfg.control_url.trim_end_matches('/').to_string();
-        let reg_url = format!("{}/api/v1/cluster/internal/register", base);
-        let hb_url = format!("{}/api/v1/cluster/internal/heartbeat", base);
-        let tel_url = format!("{}/api/v1/cluster/internal/telemetry", base);
-
-        let mut registered = false;
-        let mut active_epoch: u64 = 0;
-        let mut lease_expires_at_ms: i64 = 0;
-        let mut outbox_opps: VecDeque<ArbitrageOpportunity> = VecDeque::with_capacity(128);
-        let mut outbox_execs: VecDeque<ExecutionReport> = VecDeque::with_capacity(128);
-        let mut seen_opp_ids: HashSet<Uuid> = HashSet::new();
-        let mut seen_exec_ids: HashSet<Uuid> = HashSet::new();
-
-        let mut ticker = tokio::time::interval(Duration::from_millis(1_500));
-
-        loop {
-            tokio::select! {
-                _ = shutdown.changed() => break,
-                _ = ticker.tick() => {
-                    let now_ms = Utc::now().timestamp_millis();
-
-                    // 1. Register if not yet registered
-                    if !registered {
-                        let reg_payload = WorkerRegisterRequest {
-                            node_id: cfg.node_id.clone(),
-                            hostname: cfg.hostname.clone(),
-                            region: cfg.region.clone(),
-                            zone: cfg.zone.clone(),
-                            listen_addr: cfg.listen_addr.clone(),
-                            worker_shards: cfg.worker_shards,
-                            venue_latencies: cfg.venue_latencies.clone(),
-                            tags: cfg.tags.clone(),
-                            binary_version: env!("CARGO_PKG_VERSION").to_string(),
-                        };
-                        match client
-                            .post(&reg_url)
-                            .header(CLUSTER_TOKEN_HEADER, &cfg.cluster_secret)
-                            .json(&reg_payload)
-                            .send()
-                            .await
-                        {
-                            Ok(resp) if resp.status().is_success() => {
-                                if let Ok(sync) = resp.json::<WorkerCommandSyncResponse>().await {
-                                    registered = true;
-                                    active_epoch = sync.node_lease_epoch;
-                                    lease_expires_at_ms = sync.lease_expires_at_ms;
-                                    apply_worker_lease_sync(&engine, &sync);
-                                    info!(
-                                        node_id = %cfg.node_id,
-                                        epoch = active_epoch,
-                                        assigned = sync.assigned_leases.len(),
-                                        "Worker node registered with arb-admin-api and acquired fencing lease"
-                                    );
-                                }
-                            }
-                            Ok(resp) => {
-                                warn!(node_id = %cfg.node_id, status = %resp.status(), "Admin-API registration rejected");
-                            }
-                            Err(err) => {
-                                warn!(node_id = %cfg.node_id, error = %err, "Waiting for arb-admin-api at {}", base);
-                            }
-                        }
-                    } else {
-                        // 2. Collect delta opportunities & executions into local resilient Outbox
-                        let snap = engine.dashboard_snapshot();
-                        for opp in snap.recent_opportunities.into_iter().rev() {
-                            if seen_opp_ids.insert(opp.id) {
-                                if outbox_opps.len() >= 100 {
-                                    outbox_opps.pop_front();
-                                }
-                                outbox_opps.push_back(opp);
-                            }
-                        }
-                        for ex in snap.recent_executions.into_iter().rev() {
-                            if seen_exec_ids.insert(ex.execution_id) {
-                                if outbox_execs.len() >= 100 {
-                                    outbox_execs.pop_front();
-                                }
-                                outbox_execs.push_back(ex);
-                            }
-                        }
-
-                        // 3. Flush Outbox Telemetry if non-empty
-                        if !outbox_opps.is_empty() || !outbox_execs.is_empty() {
-                            let batch_opps: Vec<ArbitrageOpportunity> = outbox_opps.iter().cloned().collect();
-                            let batch_execs: Vec<ExecutionReport> = outbox_execs.iter().cloned().collect();
-                            let tel_req = WorkerTelemetryPushRequest {
-                                node_id: cfg.node_id.clone(),
-                                node_lease_epoch: active_epoch,
-                                opportunities: batch_opps,
-                                executions: batch_execs,
-                                realized_pnl_usd: snap.stats.cumulative_pnl_usd,
-                                current_exposure_usd: engine.portfolio.total_perp_exposure_usd(&engine.store).round_dp(2),
-                                processed_ticks_total: snap.stats.market_updates_total,
-                                active_ws_streams: snap.subscriptions.active_topics_count,
-                            };
-
-                            match client
-                                .post(&tel_url)
-                                .header(CLUSTER_TOKEN_HEADER, &cfg.cluster_secret)
-                                .json(&tel_req)
-                                .send()
-                                .await
-                            {
-                                Ok(resp) => {
-                                    if let Ok(ack) = resp.json::<WorkerTelemetryAckResponse>().await {
-                                        if ack.ok {
-                                            outbox_opps.clear();
-                                            outbox_execs.clear();
-                                        } else if ack.stale_lease_fenced {
-                                            warn!(
-                                                node_id = %cfg.node_id,
-                                                old_epoch = active_epoch,
-                                                expected = ack.expected_lease_epoch,
-                                                "FENCING TRIGGERED: Stale lease epoch rejected by Admin-API! Halting local execution and re-registering."
-                                            );
-                                            engine.set_paused(true);
-                                            outbox_opps.clear();
-                                            outbox_execs.clear();
-                                            registered = false;
-                                        }
-                                    }
-                                }
-                                Err(_) => {
-                                    // Keep buffered in Outbox for automatic retry when Admin-API recovers!
-                                }
-                            }
-                        }
-
-                        // 4. Send Heartbeat with real OS RSS/CPU metrics & Pull Desired Strategy Lease Manifest
-                        let (real_cpu_pct, real_rss_mb) = sample_os_process_metrics();
-                        let hb_req = WorkerHeartbeatRequest {
-                            node_id: cfg.node_id.clone(),
-                            cpu_usage_pct: real_cpu_pct,
-                            memory_mb: real_rss_mb,
-                            worker_shards: engine.cluster.shard_count(),
-                            active_ws_streams: snap.subscriptions.active_topics_count,
-                            venue_latencies: cfg.venue_latencies.clone(),
-                            processed_ticks_total: snap.stats.market_updates_total,
-                            opportunities_total: snap.stats.opportunities_detected,
-                            fills_total: snap.stats.trades_filled,
-                            realized_pnl_usd: snap.stats.cumulative_pnl_usd,
-                            current_exposure_usd: engine.portfolio.total_perp_exposure_usd(&engine.store).round_dp(2),
-                            outbox_buffered: outbox_opps.len() + outbox_execs.len(),
-                            in_flight_legs: 0,
-                        };
-
-                        match client
-                            .post(&hb_url)
-                            .header(CLUSTER_TOKEN_HEADER, &cfg.cluster_secret)
-                            .json(&hb_req)
-                            .send()
-                            .await
-                        {
-                            Ok(resp) if resp.status().is_success() => {
-                                if let Ok(sync) = resp.json::<WorkerCommandSyncResponse>().await {
-                                    active_epoch = sync.node_lease_epoch;
-                                    lease_expires_at_ms = sync.lease_expires_at_ms;
-                                    apply_worker_lease_sync(&engine, &sync);
-                                }
-                            }
-                            Ok(_) => {
-                                registered = false;
-                            }
-                            Err(_) => {
-                                // Autonomous Split-Brain Fencing: if Admin-API is unreachable beyond lease_expires_at_ms, pause new entry!
-                                if now_ms > lease_expires_at_ms {
-                                    if !engine.is_paused() {
-                                        warn!(
-                                            node_id = %cfg.node_id,
-                                            "Lease TTL expired while Admin-API unreachable -> engaging Autonomous Safe-Hold Fencing (pausing new entry)"
-                                        );
-                                    }
-                                    engine.set_paused(true);
-                                }
-                            }
-                        }
+                for sb in &rt.sandboxes {
+                    let entry = sandbox_map
+                        .entry(sb.strategy_id.clone())
+                        .or_insert_with(|| StrategySandboxSnapshot {
+                            strategy_id: sb.strategy_id.clone(),
+                            label: sb.label.clone(),
+                            status: sb.status,
+                            evaluations_total: 0,
+                            panics_caught_total: 0,
+                            sla_breaches_total: 0,
+                            sla_budget_us: sb.sla_budget_us,
+                            last_eval_us: sb.last_eval_us,
+                            p99_eval_us: sb.p99_eval_us,
+                            max_eval_us: sb.max_eval_us,
+                            last_error: sb.last_error.clone(),
+                        });
+                    entry.evaluations_total += sb.evaluations_total;
+                    entry.panics_caught_total += sb.panics_caught_total;
+                    entry.sla_breaches_total += sb.sla_breaches_total;
+                    entry.last_eval_us = entry.last_eval_us.max(sb.last_eval_us);
+                    entry.p99_eval_us = entry.p99_eval_us.max(sb.p99_eval_us);
+                    entry.max_eval_us = entry.max_eval_us.max(sb.max_eval_us);
+                    if sb.status != crate::types::SandboxStatus::Healthy {
+                        entry.status = sb.status;
+                    }
+                    if sb.last_error.is_some() {
+                        entry.last_error = sb.last_error.clone();
                     }
                 }
             }
         }
-    })
-}
 
-/// Applies the Control-Plane's `WorkerCommandSyncResponse` onto a local `arb-worker` engine:
-/// creates/updates leased strategy instances, prunes unassigned WS subscriptions,
-/// enforces sliced per-node risk budgets, and halts entry on pause, drain, or global kill-switch.
-fn apply_worker_lease_sync(engine: &ArbitrageEngine, sync: &WorkerCommandSyncResponse) {
-    let leased_map: HashMap<&str, &StrategyAssignmentLease> = sync
-        .assigned_leases
-        .iter()
-        .map(|l| (l.instance_id.as_str(), l))
-        .collect();
-
-    let mut existing_ids: HashSet<String> = HashSet::new();
-    let mut active_symbols: HashSet<String> = HashSet::new();
-
-    for mut inst in engine.rule_engine.list_instances() {
-        existing_ids.insert(inst.instance_id.clone());
-        if let Some(leased) = leased_map.get(inst.instance_id.as_str()) {
-            inst.name = leased.strategy_name.clone();
-            inst.enabled = leased.enabled && !sync.drain_requested;
-            inst.symbols = leased.symbols.clone();
-            inst.min_net_spread_bps = leased.min_net_spread_bps;
-            inst.order_notional_usd = leased.order_notional_usd;
-            if let Ok(st) =
-                serde_json::from_value(serde_json::Value::String(leased.stage_key.clone()))
-            {
-                inst.stage = st;
-            }
-            if let Ok(dt) =
-                serde_json::from_value(serde_json::Value::String(leased.depth_tier_key.clone()))
-            {
-                inst.depth_tier = dt;
-            }
-            if inst.enabled {
-                for s in &inst.symbols {
-                    active_symbols.insert(s.clone());
-                }
-            }
-        } else {
-            inst.enabled = false;
+        if !agg_shards.is_empty() {
+            base.worker_shards_count = total_shards;
+            base.indexed_symbols_count = max_indexed_syms;
+            base.indexed_strategy_bindings = total_bindings.max(base.indexed_strategy_bindings);
+            base.shards = agg_shards;
         }
-        engine.rule_engine.upsert_instance(inst);
-    }
-
-    // Materialize any brand-new StrategyInstances created at runtime on Admin-API!
-    for leased in &sync.assigned_leases {
-        if !existing_ids.contains(&leased.instance_id) {
-            let archetype: StrategyArchetype =
-                serde_json::from_value(serde_json::Value::String(leased.archetype_key.clone()))
-                    .unwrap_or(StrategyArchetype::SpatialTakerTaker);
-            let stage = serde_json::from_value(serde_json::Value::String(leased.stage_key.clone()))
-                .unwrap_or(crate::rules::InstanceLifecycleStage::ShadowPaper);
-            let depth_tier =
-                serde_json::from_value(serde_json::Value::String(leased.depth_tier_key.clone()))
-                    .unwrap_or(crate::subscription::DepthTier::L2Top5);
-            let enabled = leased.enabled && !sync.drain_requested;
-            if enabled {
-                for s in &leased.symbols {
-                    active_symbols.insert(s.clone());
-                }
-            }
-            engine.rule_engine.upsert_instance(StrategyInstance {
-                instance_id: leased.instance_id.clone(),
-                name: leased.strategy_name.clone(),
-                archetype,
-                stage,
-                enabled,
-                allocated_capital_usd: dec!(15000),
-                symbols: leased.symbols.clone(),
-                account_ids: vec![
-                    "bn-main".to_string(),
-                    "okx-uta-01".to_string(),
-                    "bybit-uta-01".to_string(),
-                ],
-                depth_tier,
-                min_net_spread_bps: leased.min_net_spread_bps,
-                order_notional_usd: leased.order_notional_usd,
-                maker_timeout_ms: 2000,
-                twap_slice_usd: leased.order_notional_usd,
-                max_breakeven_days: dec!(2.0),
-                daily_fee_budget_usd: Decimal::ZERO,
-                realized_pnl_usd: Decimal::ZERO,
-                trades_count: 0,
-                shadow_signals_count: 0,
-                alpha_decay_50ms_survival_pct: dec!(88.0),
-            });
+        if !sandbox_map.is_empty() {
+            let mut sbs: Vec<StrategySandboxSnapshot> = sandbox_map.into_values().collect();
+            sbs.sort_by(|a, b| a.strategy_id.cmp(&b.strategy_id));
+            base.sandboxes = sbs;
         }
-    }
-
-    // Enable only routing rules needed by leased strategies so SubscriptionGovernor prunes all other streams!
-    let include_cross = !active_symbols.is_empty();
-    for mut rule in engine.rule_engine.list_rules() {
-        let is_cross = !rule.symbol.ends_with("/USDT");
-        rule.enabled = active_symbols.contains(&rule.symbol) || (include_cross && is_cross);
-        engine.rule_engine.upsert_rule(rule);
-    }
-    let _ = engine.reconcile_subscriptions();
-
-    // Apply sliced per-node risk quota
-    let quota = sync.risk_quota.clone();
-    let _ = engine.config_mgr.update_with(false, |c| {
-        c.risk.max_order_notional_usd = quota.max_order_notional_usd;
-        c.risk.max_total_exposure_usd = quota.allocated_exposure_quota_usd;
-        c.risk.max_daily_drawdown_usd = quota.allocated_drawdown_budget_usd;
-        Ok(())
-    });
-
-    if quota.global_kill_switch {
-        if !engine.risk_engine.is_circuit_breaker_active() {
-            engine.risk_engine.trip_circuit_breaker(
-                quota
-                    .global_kill_reason
-                    .unwrap_or_else(|| "Cluster-wide global kill-switch broadcast".to_string()),
-            );
+        if !planes.is_empty() {
+            base.planes.extend(planes);
         }
-    } else if engine.risk_engine.is_circuit_breaker_active() {
-        engine.risk_engine.reset_circuit_breaker();
-    }
-
-    let should_pause = sync.drain_requested
-        || quota.global_trading_paused
-        || quota.global_kill_switch
-        || sync.assigned_leases.is_empty();
-    engine.set_paused(should_pause);
-
-    // Execute any Paper-Mode Simulation Drills dispatched from Admin Console
-    if !should_pause && !sync.pending_sim_scenarios.is_empty() {
-        engine.risk_engine.clear_cooldown();
-        for sc in &sync.pending_sim_scenarios {
-            match sc.as_str() {
-                "spatial" => engine.sim_controller.inject(
-                    crate::market::simulator::InjectedScenario::SpatialDislocation {
-                        symbol: "ETH/USDT".to_string(),
-                        cheap_exchange: ExchangeId::Binance,
-                        rich_exchange: ExchangeId::Bybit,
-                        spread_bps: dec!(38),
-                    },
-                    1_600,
-                ),
-                "funding" => engine.sim_controller.inject(
-                    crate::market::simulator::InjectedScenario::FundingSpike {
-                        symbol: "SOL/USDT".to_string(),
-                        exchange: ExchangeId::Okx,
-                        funding_rate_bps: dec!(6.8),
-                    },
-                    2_000,
-                ),
-                "triangular" => engine.sim_controller.inject(
-                    crate::market::simulator::InjectedScenario::TriangularDislocation {
-                        exchange: ExchangeId::Binance,
-                        cross_symbol: "ETH/BTC".to_string(),
-                        discount_bps: dec!(45),
-                    },
-                    1_600,
-                ),
-                "rollback" => engine.trigger_rollback_demo(),
-                "frozen_wallet_trap" => engine.sim_controller.inject(
-                    crate::market::simulator::InjectedScenario::SpatialDislocation {
-                        symbol: "ETH/USDT".to_string(),
-                        cheap_exchange: ExchangeId::Binance,
-                        rich_exchange: ExchangeId::Okx,
-                        spread_bps: dec!(220),
-                    },
-                    2_000,
-                ),
-                "wick_sniper" => engine.sim_controller.inject(
-                    crate::market::simulator::InjectedScenario::WickDislocation {
-                        symbol: "SOL/USDT".to_string(),
-                        target_exchange: ExchangeId::Bybit,
-                        wick_drop_bps: dec!(320),
-                    },
-                    2_200,
-                ),
-                _ => {}
-            }
-        }
+        base
     }
 }

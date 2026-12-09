@@ -29,19 +29,19 @@
 
 ## 系统界面实拍预览 (Apple HIG 设计规范)
 
-### 1. 独立实时观测端 (`apps/desk-web :3001`) — 实时收益总览与运行中策略看板
+### 1. 独立实时观测端 (`cex-arbitrage-desk-web :3001`) — 实时收益总览与运行中策略看板
 ![实时观测端 — 实时收益总览](./docs/assets/desk-overview.png)
 
-### 2. 独立实时观测端 (`apps/desk-web :3001`) — 多交易所实时盘口深度与永续合约资金费率对比
+### 2. 独立实时观测端 (`cex-arbitrage-desk-web :3001`) — 多交易所实时盘口深度与永续合约资金费率对比
 ![实时观测端 — 实时盘口与资金费率对比](./docs/assets/desk-market-orderbooks.png)
 
-### 3. 独立系统管理后台 (`apps/admin-web :3000`) — 精细化套利币对 × 交易所账户 × 深度路由规则矩阵
+### 3. 独立系统管理后台 (`cex-arbitrage-admin-web :3000`) — 精细化套利币对 × 交易所账户 × 深度路由规则矩阵
 ![系统管理后台 — 套利币对管理](./docs/assets/admin-routing-rules.png)
 
-### 4. 独立系统管理后台 (`apps/admin-web :3000`) — 4 档行情深度分级 (`BBO` / `5档` / `20档` / `50档`) 与自动分片订阅
+### 4. 独立系统管理后台 (`cex-arbitrage-admin-web :3000`) — 4 档行情深度分级 (`BBO` / `5档` / `20档` / `50档`) 与自动分片订阅
 ![系统管理后台 — 行情深度与订阅设置](./docs/assets/admin-ws-subscriptions.png)
 
-### 5. 独立系统管理后台 (`apps/admin-web :3000`) — 套利策略管理与通俗大白话「策略详解」弹窗
+### 5. 独立系统管理后台 (`cex-arbitrage-admin-web :3000`) — 套利策略管理与通俗大白话「策略详解」弹窗
 ![系统管理后台 — 套利策略管理与策略详解弹窗](./docs/assets/admin-strategy-guide.png)
 
 ---
@@ -51,14 +51,14 @@
 ```mermaid
 flowchart TB
     subgraph ZoneAdmin["内网管控安全区 (仅管理员 / 风控 / 交易员可访问 · Viewer 登录直接 403 拒绝)"]
-        AdminWeb["独立管理后台前端进程\napps/admin-web (:3000)"]
+        AdminWeb["独立管理后台前端进程\ncex-arbitrage-admin-web (:3000)"]
         AdminAPI["独立管控与调度后端进程\ncrates/arb-admin-api (:8080)\nPBKDF2 认证 · AES-256 金库 · 节点租约调度器"]
         AdminWeb -->|"Bearer Token REST & WS"| AdminAPI
     end
 
     subgraph ZoneDesk["办公观测 / 审计隔离区 (DMZ · 物理只读 · 零密钥与零写接口)"]
-        DeskWeb["独立只读观测台前端进程\napps/desk-web (:3001)"]
-        DeskAPI["独立只读观测后端进程\ncrates/arb-desk-api (:8081)\n脱敏快照同步 · 零修改路由 · RCU WS 广播"]
+        DeskWeb["独立只读观测台前端进程\ncex-arbitrage-desk-web (:3001)"]
+        DeskAPI["独立只读观测后端进程\ncex-arbitrage-desk-api (:8081)\n脱敏快照同步 · 零修改路由 · RCU WS 广播"]
         DeskWeb <-->|"只读 Bearer 会话 & RCU WS"| DeskAPI
     end
 
@@ -95,8 +95,8 @@ cd cex-arbitrage-system
 # [1] arb-admin-api      (:8080 独立管控与调度后端进程)
 # [2] arb-desk-api       (:8081 独立物理只读观测后端进程)
 # [3..5] arb-worker x 3  (:9091 东京 / :9092 香港 / :9093 新加坡 独立无头执行节点进程)
-# [6] apps/admin-web     (:3000 独立管理后台前端进程)
-# [7] apps/desk-web      (:3001 独立只读实时观测台前端进程)
+# [6] cex-arbitrage-admin-web     (:3000 独立管理后台前端进程)
+# [7] cex-arbitrage-desk-web      (:3001 独立只读实时观测台前端进程)
 ./scripts/start-cluster.sh
 
 # 一键干净停止全部 7 个集群进程
@@ -106,15 +106,15 @@ cd cex-arbitrage-system
 ### 方式二：按业务网络分区在多台独立服务器分别部署
 
 ```bash
-# 1. [内网管控服务器] 启动独立管控后端 arb-admin-api (:8080) 与独立管理台前端 apps/admin-web (:3000)
+# 1. [内网管控服务器] 启动独立管控后端 arb-admin-api (:8080) 与独立管理台前端 cex-arbitrage-admin-web (:3000)
 ARB_CLUSTER_SECRET="your-prod-cluster-secret" \
 cargo run --release --bin arb-admin-api -- --host 0.0.0.0 --port 8080
-ARB_ADMIN_API_URL="http://<ADMIN_API_IP>:8080" node apps/admin-web/server.mjs
+ARB_ADMIN_API_URL="http://<ADMIN_API_IP>:8080" node ../cex-arbitrage-admin-web/server.mjs
 
-# 2. [办公网 / 审计隔离区服务器] 启动独立只读观测后端 arb-desk-api (:8081) 与观测台前端 apps/desk-web (:3001)
+# 2. [办公网 / 审计隔离区服务器] 启动独立只读观测后端 arb-desk-api (:8081) 与观测台前端 cex-arbitrage-desk-web (:3001)
 ARB_CLUSTER_SECRET="your-prod-cluster-secret" \
 cargo run --release --bin arb-desk-api -- --host 0.0.0.0 --port 8081 --admin-upstream http://<ADMIN_API_IP>:8080
-ARB_DESK_API_URL="http://<DESK_API_IP>:8081" node apps/desk-web/server.mjs
+ARB_DESK_API_URL="http://<DESK_API_IP>:8081" node ../cex-arbitrage-desk-web/server.mjs
 
 # 3. [东京/香港/新加坡交易服务器] 启动无头交易执行节点 arb-worker
 ARB_CLUSTER_SECRET="your-prod-cluster-secret" \
@@ -135,7 +135,7 @@ docker compose up --build -d
 ### 运行全工作区质量检查与 25 项端到端集成测试
 
 ```bash
-node --check apps/admin-web/admin.js && node --check apps/desk-web/desk.js
+node --check ../cex-arbitrage-admin-web/admin.js && node --check ../cex-arbitrage-desk-web/desk.js
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --all-targets

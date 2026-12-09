@@ -5,6 +5,7 @@ members = [
     "crates/arb-runtime",
     "crates/arb-admin-api",
 ]
+default-members = ["crates/arb-admin-api"]
 resolver = "2"
 
 [package]
@@ -25,7 +26,6 @@ async-trait = "0.1"
 axum = { version = "0.7", features = ["ws", "macros"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
-clap = { version = "4.5", features = ["derive"] }
 dashmap = "6.1"
 dotenvy = "0.15"
 futures-util = "0.3"
@@ -46,7 +46,6 @@ tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 toml = "0.8"
 tower-http = { version = "0.5", features = ["cors"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.10", features = ["v4", "serde"] }
 
 [dev-dependencies]
