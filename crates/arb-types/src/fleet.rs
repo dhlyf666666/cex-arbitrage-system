@@ -1,0 +1,227 @@
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::market::ExchangeId;
+use crate::order::ExecutionReport;
+use crate::strategy::ArbitrageOpportunity;
+
+/// Lifecycle health state of an autonomous `arb-worker` execution node.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerNodeStatus {
+    #[default]
+    Online,
+    /// Graceful maintenance drain: refuses new entries, finishes in-flight dual-leg orders, migrates strategies away.
+    Draining,
+    /// Drain completed; 0 active leases or open legs — safe to power down container/host.
+    Drained,
+    /// Missed heartbeat past `heartbeat_timeout_ms`; leases revoked and failed over with incremented `lease_epoch`.
+    Offline,
+}
+
+/// Commercial strategy placement policy managed by `ClusterFleetCoordinator`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlacementPolicy {
+    /// Automatically schedules onto the online worker with the lowest measured RTT to the strategy's primary exchange.
+    #[default]
+    LatencyAffinity,
+    /// Automatically balances onto the online worker with the lowest CPU & assigned-strategy utilization score.
+    LeastLoaded,
+    /// Operator explicitly pinned this strategy to a target `node_id` (still eligible for emergency dead-node failover if enabled).
+    ManualPin,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VenueLatencyProbe {
+    pub exchange: ExchangeId,
+    pub rtt_ms: u64,
+}
+
+/// Per-node sliced risk quota distributed dynamically by the Control Plane so `N` worker nodes
+/// can never collectively breach global cluster exposure or daily drawdown limits.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeRiskQuota {
+    pub max_order_notional_usd: Decimal,
+    pub allocated_exposure_quota_usd: Decimal,
+    pub allocated_drawdown_budget_usd: Decimal,
+    pub global_kill_switch: bool,
+    pub global_kill_reason: Option<String>,
+}
+
+impl Default for NodeRiskQuota {
+    fn default() -> Self {
+        Self {
+            max_order_notional_usd: dec!(5000),
+            allocated_exposure_quota_usd: dec!(25000),
+            allocated_drawdown_budget_usd: dec!(500),
+            global_kill_switch: false,
+            global_kill_reason: None,
+        }
+    }
+}
+
+/// Fencing-leased strategy assignment binding a `StrategyInstance` to an `arb-worker` node.
+/// Monotonically increasing `lease_epoch` prevents split-brain duplicate execution during network partitions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StrategyAssignmentLease {
+    pub instance_id: String,
+    pub strategy_name: String,
+    pub archetype_key: String,
+    pub stage_key: String,
+    pub assigned_node_id: Option<String>,
+    pub pinned_node_id: Option<String>,
+    pub placement_policy: PlacementPolicy,
+    pub primary_venue_affinity: ExchangeId,
+    pub lease_epoch: u64,
+    pub lease_expires_at_ms: i64,
+    pub symbols: Vec<String>,
+    pub depth_tier_key: String,
+    pub min_net_spread_bps: Decimal,
+    pub order_notional_usd: Decimal,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerNodeInfo {
+    pub node_id: String,
+    pub hostname: String,
+    pub region: String,
+    pub zone: String,
+    pub listen_addr: String,
+    pub status: WorkerNodeStatus,
+    pub worker_shards: usize,
+    pub cpu_usage_pct: Decimal,
+    pub memory_mb: u64,
+    pub active_ws_streams: usize,
+    pub venue_latencies: Vec<VenueLatencyProbe>,
+    pub tags: Vec<String>,
+    pub assigned_instance_ids: Vec<String>,
+    pub lease_epoch: u64,
+    pub lease_expires_at_ms: i64,
+    pub last_heartbeat_ms: i64,
+    pub registered_at_ms: i64,
+    pub risk_quota: NodeRiskQuota,
+    pub processed_ticks_total: u64,
+    pub opportunities_total: u64,
+    pub fills_total: u64,
+    pub realized_pnl_usd: Decimal,
+    pub current_exposure_usd: Decimal,
+    pub outbox_buffered: usize,
+    pub binary_version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FailoverAuditEvent {
+    pub event_id: Uuid,
+    pub timestamp_ms: i64,
+    pub instance_id: String,
+    pub strategy_name: String,
+    pub from_node_id: String,
+    pub to_node_id: String,
+    pub new_lease_epoch: u64,
+    pub trigger_reason: String,
+}
+
+// ================= Worker <-> Control-API Internal RPC Payloads =================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerRegisterRequest {
+    pub node_id: String,
+    pub hostname: String,
+    pub region: String,
+    pub zone: String,
+    pub listen_addr: String,
+    pub worker_shards: usize,
+    pub venue_latencies: Vec<VenueLatencyProbe>,
+    pub tags: Vec<String>,
+    pub binary_version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerHeartbeatRequest {
+    pub node_id: String,
+    pub cpu_usage_pct: Decimal,
+    pub memory_mb: u64,
+    pub worker_shards: usize,
+    pub active_ws_streams: usize,
+    pub venue_latencies: Vec<VenueLatencyProbe>,
+    pub processed_ticks_total: u64,
+    pub opportunities_total: u64,
+    pub fills_total: u64,
+    pub realized_pnl_usd: Decimal,
+    pub current_exposure_usd: Decimal,
+    pub outbox_buffered: usize,
+    pub in_flight_legs: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerCommandSyncResponse {
+    pub ok: bool,
+    pub node_id: String,
+    pub status: WorkerNodeStatus,
+    pub config_version: u64,
+    pub node_lease_epoch: u64,
+    pub lease_expires_at_ms: i64,
+    pub drain_requested: bool,
+    pub risk_quota: NodeRiskQuota,
+    pub assigned_leases: Vec<StrategyAssignmentLease>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerTelemetryPushRequest {
+    pub node_id: String,
+    pub node_lease_epoch: u64,
+    pub opportunities: Vec<ArbitrageOpportunity>,
+    pub executions: Vec<ExecutionReport>,
+    pub realized_pnl_usd: Decimal,
+    pub current_exposure_usd: Decimal,
+    pub processed_ticks_total: u64,
+    pub active_ws_streams: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerTelemetryAckResponse {
+    pub ok: bool,
+    pub stale_lease_fenced: bool,
+    pub expected_lease_epoch: u64,
+    pub message: String,
+}
+
+// ================= Admin Fleet Scheduling Requests & Cluster Snapshot =================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssignStrategyNodeRequest {
+    pub instance_id: String,
+    pub placement_policy: PlacementPolicy,
+    pub target_node_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FleetPolicyUpdateRequest {
+    pub auto_failover_enabled: bool,
+    pub lease_ttl_ms: i64,
+    pub heartbeat_timeout_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FleetClusterSnapshot {
+    pub architecture_mode: String,
+    pub separated_frontend_ready: bool,
+    pub admin_api_origin: String,
+    pub desk_api_origin: String,
+    pub online_workers_count: usize,
+    pub draining_workers_count: usize,
+    pub offline_workers_count: usize,
+    pub auto_failover_enabled: bool,
+    pub lease_ttl_ms: i64,
+    pub heartbeat_timeout_ms: i64,
+    pub cluster_exposure_used_usd: Decimal,
+    pub cluster_exposure_limit_usd: Decimal,
+    pub cluster_realized_pnl_usd: Decimal,
+    pub nodes: Vec<WorkerNodeInfo>,
+    pub assignments: Vec<StrategyAssignmentLease>,
+    pub recent_failovers: Vec<FailoverAuditEvent>,
+}

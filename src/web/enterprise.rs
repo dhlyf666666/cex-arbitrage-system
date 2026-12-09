@@ -1306,3 +1306,273 @@ pub async fn run_cluster_stress_benchmark(
     }))
     .into_response()
 }
+
+// --- 12. v3.0 Distributed Control-Plane & Autonomous Worker Fleet Scheduling APIs ---
+
+fn verify_internal_cluster_token(headers: &HeaderMap, engine: &ArbitrageEngine) -> bool {
+    let tok = headers
+        .get(crate::fleet::CLUSTER_TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok());
+    engine.fleet.verify_node_token(tok)
+}
+
+pub async fn get_desk_fleet_readonly(State(engine): State<ArbitrageEngine>) -> impl IntoResponse {
+    Json(json!({
+        "ok": true,
+        "fleet": engine.fleet.snapshot(&engine)
+    }))
+}
+
+pub async fn get_admin_fleet(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    if let Err(err) = resolve_request_session(&headers, &engine) {
+        return err.into_response();
+    }
+    Json(json!({
+        "ok": true,
+        "fleet": engine.fleet.snapshot(&engine)
+    }))
+    .into_response()
+}
+
+pub async fn assign_strategy_to_worker(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<crate::types::AssignStrategyNodeRequest>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+
+    match engine.fleet.assign_strategy(req.clone(), &engine) {
+        Ok(lease) => {
+            engine.audit_store.record(
+                sess.username,
+                "fleet_scheduler",
+                "assign_strategy_node",
+                format!(
+                    "Scheduled strategy '{}' -> {:?} (policy={:?}, lease_epoch={})",
+                    lease.instance_id,
+                    lease.assigned_node_id,
+                    lease.placement_policy,
+                    lease.lease_epoch
+                ),
+                engine.config_mgr.version(),
+            );
+            engine.publish_rcu_snapshot();
+            Json(json!({
+                "ok": true,
+                "lease": lease,
+                "fleet": engine.fleet.snapshot(&engine)
+            }))
+            .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NodeDrainRequest {
+    pub drain: bool,
+}
+
+pub async fn drain_or_resume_worker_node(
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<NodeDrainRequest>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+
+    match engine.fleet.set_node_drain(&node_id, req.drain, &engine) {
+        Ok(events) => {
+            engine.audit_store.record(
+                sess.username,
+                "fleet_scheduler",
+                if req.drain {
+                    "drain_node"
+                } else {
+                    "resume_node"
+                },
+                format!(
+                    "{} worker node '{}' (migrated {} strategy leases)",
+                    if req.drain { "Drained" } else { "Resumed" },
+                    node_id,
+                    events.len()
+                ),
+                engine.config_mgr.version(),
+            );
+            engine.publish_rcu_snapshot();
+            Json(json!({
+                "ok": true,
+                "node_id": node_id,
+                "drain": req.drain,
+                "migrated_events": events,
+                "fleet": engine.fleet.snapshot(&engine)
+            }))
+            .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn trigger_worker_failover_drill(
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+
+    match engine.fleet.simulate_node_outage_drill(&node_id, &engine) {
+        Ok(events) => {
+            engine.alert_mgr.emit(
+                crate::alerts::AlertSeverity::Critical,
+                "fleet_failover_drill",
+                format!("Node Crash Drill ({}) — Fencing Lease Failover Executed", node_id),
+                format!(
+                    "Revoked stale lease on '{}' and automatically migrated {} strategies to surviving online workers with incremented lease_epoch.",
+                    node_id,
+                    events.len()
+                ),
+            );
+            engine.audit_store.record(
+                sess.username,
+                "fleet_scheduler",
+                "node_failover_drill",
+                format!(
+                    "Simulated outage on '{}' -> fenced stale epoch and migrated {} strategies",
+                    node_id,
+                    events.len()
+                ),
+                engine.config_mgr.version(),
+            );
+            engine.publish_rcu_snapshot();
+            Json(json!({
+                "ok": true,
+                "node_id": node_id,
+                "migrated_events": events,
+                "fleet": engine.fleet.snapshot(&engine)
+            }))
+            .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn update_fleet_policy_api(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<crate::types::FleetPolicyUpdateRequest>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    engine.fleet.update_policy(req.clone());
+    engine.audit_store.record(
+        sess.username,
+        "fleet_scheduler",
+        "update_fleet_policy",
+        format!(
+            "Updated fleet policy (auto_failover={}, lease_ttl={}ms, hb_timeout={}ms)",
+            req.auto_failover_enabled, req.lease_ttl_ms, req.heartbeat_timeout_ms
+        ),
+        engine.config_mgr.version(),
+    );
+    engine.publish_rcu_snapshot();
+    Json(json!({
+        "ok": true,
+        "fleet": engine.fleet.snapshot(&engine)
+    }))
+    .into_response()
+}
+
+// --- Worker <-> Control-Plane Authenticated Internal RPC ---
+
+pub async fn internal_worker_register(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<crate::types::WorkerRegisterRequest>,
+) -> impl IntoResponse {
+    if !verify_internal_cluster_token(&headers, &engine) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "Invalid or missing X-Cluster-Node-Token" })),
+        )
+            .into_response();
+    }
+    match engine.fleet.register_worker(req, &engine) {
+        Ok(sync) => {
+            engine.publish_rcu_snapshot();
+            (StatusCode::OK, Json(sync)).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn internal_worker_heartbeat(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<crate::types::WorkerHeartbeatRequest>,
+) -> impl IntoResponse {
+    if !verify_internal_cluster_token(&headers, &engine) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "Invalid or missing X-Cluster-Node-Token" })),
+        )
+            .into_response();
+    }
+    match engine.fleet.heartbeat_worker(req, &engine) {
+        Ok(sync) => (StatusCode::OK, Json(sync)).into_response(),
+        Err(err) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn internal_worker_telemetry(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<crate::types::WorkerTelemetryPushRequest>,
+) -> impl IntoResponse {
+    if !verify_internal_cluster_token(&headers, &engine) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "Invalid or missing X-Cluster-Node-Token" })),
+        )
+            .into_response();
+    }
+    let ack = engine.fleet.ingest_worker_telemetry(req, &engine);
+    if ack.stale_lease_fenced {
+        (StatusCode::CONFLICT, Json(ack)).into_response()
+    } else {
+        (StatusCode::OK, Json(ack)).into_response()
+    }
+}

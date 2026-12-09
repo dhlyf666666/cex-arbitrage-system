@@ -3,8 +3,11 @@
 .env
 .DS_Store
 *.log
+/logs/
+.cluster-pids
 /data/*.toml
 /data/*.jsonl
 /data/*.db
 /data/*.db-wal
 /data/*.db-shm
+/data/workers/

@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>ArbitrageOS v2.0 — 量化套利实时观测端 &amp; 分布式分片管理后台</title>
+    <title>ArbitrageOS v3.0 — 前后端分离量化观测端 &amp; 分布式节点调度后台</title>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
@@ -17,9 +17,9 @@
                 <div class="sidebar-brand">
                     <div class="brand-title">
                         <span>ArbitrageOS</span>
-                        <span class="brand-version">v2.0</span>
+                        <span class="brand-version">v3.0</span>
                     </div>
-                    <div class="brand-sub" data-i18n="brand_sub">多所分片高并发量化套利系统</div>
+                    <div class="brand-sub" data-i18n="brand_sub">分布式集群量化套利平台</div>
                 </div>
 
                 <!-- Dual-Portal Switcher -->
@@ -28,7 +28,7 @@
                     <button id="btn-portal-admin" class="portal-tab" onclick="switchPortal('admin')" data-i18n="portal_admin">系统管理后台</button>
                 </div>
 
-                <!-- ================= PORTAL A: 实时观测端二级菜单 (/desk · 4 大分类 9 个页面) ================= -->
+                <!-- ================= PORTAL A: 实时观测端二级菜单 (/desk · 4 大分类 10 个页面) ================= -->
                 <div id="nav-portal-desk">
                     <div class="menu-section">
                         <button class="menu-group-header" onclick="toggleMenuGroup('dgrp-overview')">
@@ -88,8 +88,12 @@
                                 <span data-i18n="d_shields">安全保护与告警</span>
                                 <span id="badge-alerts" class="nav-count">0</span>
                             </button>
+                            <button class="side-btn" data-view="desk-fleet" onclick="switchView('desk-fleet')">
+                                <span data-i18n="d_fleet">执行节点集群拓扑</span>
+                                <span id="badge-workers" class="nav-count">0</span>
+                            </button>
                             <button class="side-btn" data-view="desk-cluster" onclick="switchView('desk-cluster')">
-                                <span data-i18n="d_cluster">集群分片与并发</span>
+                                <span data-i18n="d_cluster">单节点分片与并发</span>
                                 <span id="badge-shards" class="nav-count">4</span>
                             </button>
                         </nav>
@@ -178,14 +182,18 @@
                         </nav>
                     </div>
 
-                    <!-- 一级菜单 6：系统架构与权限管理 -->
+                    <!-- 一级菜单 6：集群调度与权限管理 -->
                     <div class="menu-section">
                         <button class="menu-group-header" onclick="toggleMenuGroup('grp-sys')">
-                            <span data-i18n="g_sys">架构与权限管理</span><span>▾</span>
+                            <span data-i18n="g_sys">集群调度与权限</span><span>▾</span>
                         </button>
                         <nav id="grp-sys" class="side-nav">
+                            <button class="side-btn" data-view="adm-fleet" onclick="switchView('adm-fleet')">
+                                <span data-i18n="m_fleet">执行节点与策略调度</span>
+                                <span id="badge-adm-workers" class="nav-count">0</span>
+                            </button>
                             <button class="side-btn" data-view="adm-cluster" onclick="switchView('adm-cluster')">
-                                <span data-i18n="m_cluster">集群分片与高并发引擎</span>
+                                <span data-i18n="m_cluster">单节点分片与压测</span>
                             </button>
                             <button class="side-btn" data-view="adm-users" onclick="switchView('adm-users')">
                                 <span data-i18n="m_users">角色与账号权限</span>
@@ -201,7 +209,7 @@
             <div class="sidebar-footer">
                 <div>配置版本: <span id="side-cfg-ver" class="pos">v1</span> · SQLite</div>
                 <div>行情省流: <span id="side-ws-saved" class="cyan-text">0%</span></div>
-                <div>运行时间: <span id="side-uptime">0s</span> · <a href="/metrics" target="_blank">/metrics</a></div>
+                <div>运行时间: <span id="side-uptime">0s</span> · <a id="link-metrics" href="http://127.0.0.1:8080/metrics" target="_blank">/metrics</a></div>
             </div>
         </aside>
 
@@ -210,6 +218,7 @@
             <header class="topbar">
                 <div class="gateway-strip">
                     <span id="badge-ws" class="tag tag-positive"><span class="dot"></span>实时连接正常</span>
+                    <button id="badge-api-origin" type="button" class="tag tag-cyan" style="cursor:pointer;border:none;" onclick="configureApiGatewayPrompt()" title="点击配置独立后端 Control-API / Desk-API 地址">API: 127.0.0.1:8080</button>
                     <span id="badge-exec-mode" class="tag tag-cyan">当前模式: 模拟盘</span>
                     <span id="badge-feed-mode" class="tag">行情源: 自动混合</span>
                     <div id="gateway-pills" class="gateway-strip"></div>
@@ -699,7 +708,64 @@
                     </div>
                 </section>
 
-                <!-- ================= PORTAL B: 传统清晰企业级管理后台 (/admin · 14 个标准二级菜单页面) ================= -->
+                <!-- 4.4 收益与安全 -> 分布式执行节点集群拓扑 (v3.0 Autonomous Worker Fleet Telemetry) -->
+                <section id="view-desk-fleet" class="view-pane">
+                    <div class="kpi-strip">
+                        <div class="kpi-card">
+                            <div class="kpi-top">
+                                <span class="kpi-label">在线 arb-worker 交易节点</span>
+                                <span class="tag tag-positive">自动心跳上报</span>
+                            </div>
+                            <div id="desk-fl-online" class="kpi-value pos">0 台在线</div>
+                            <div id="desk-fl-sub" class="kpi-sub">排空维护: 0 · 离线已隔离: 0</div>
+                        </div>
+                        <div class="kpi-card">
+                            <div class="kpi-top">
+                                <span class="kpi-label">防脑裂租约锁与自动漂移</span>
+                                <span id="desk-fl-fo-badge" class="tag tag-cyan">自动故障转移已开启</span>
+                            </div>
+                            <div id="desk-fl-ttl" class="kpi-value cyan-text">10.0s 租约</div>
+                            <div class="kpi-sub">单调递增 Lease Epoch 杜绝断网双节点重复发单</div>
+                        </div>
+                        <div class="kpi-card">
+                            <div class="kpi-top">
+                                <span class="kpi-label">跨节点全局敞口配额使用</span>
+                                <span class="tag">额度动态切分</span>
+                            </div>
+                            <div id="desk-fl-exp" class="kpi-value">$0 / $25,000</div>
+                            <div id="desk-fl-api" class="kpi-sub">观测端只读接口: Desk-API :8081</div>
+                        </div>
+                    </div>
+
+                    <div class="panel">
+                        <div class="panel-header">
+                            <span class="panel-title">各机房 arb-worker 执行节点实时心跳、交易所网络延迟与承载策略</span>
+                            <button class="btn btn-xs btn-primary" onclick="switchPortal('admin');switchView('adm-fleet');">去管理后台分配策略到节点 →</button>
+                        </div>
+                        <div class="panel-body flush table-scroll">
+                            <table>
+                                <thead>
+                                    <tr><th>执行节点 ID / 机房</th><th>状态</th><th class="num">防脑裂租约代次</th><th>各交易所实测 RTT 延迟</th><th class="num">CPU / 分片核</th><th class="num">分摊敞口配额</th><th>当前承载策略实例</th><th class="num">成交 / 净盈亏</th></tr>
+                                </thead>
+                                <tbody id="desk-fleet-nodes-tbody"></tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    <div class="panel">
+                        <div class="panel-header"><span class="panel-title">最近节点故障自动漂移与策略热迁移记录</span></div>
+                        <div class="panel-body flush table-scroll">
+                            <table>
+                                <thead>
+                                    <tr><th>发生时间</th><th>策略名称</th><th>原执行节点 → 新接管节点</th><th class="num">新租约代次</th><th>迁移触发原因</th></tr>
+                                </thead>
+                                <tbody id="desk-fleet-failovers-tbody"></tbody>
+                            </table>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- ================= PORTAL B: 传统清晰企业级管理后台 (/admin · 15 个标准二级菜单页面) ================= -->
 
                 <!-- 1.1 快速开始 -> 新手配置向导 -->
                 <section id="view-adm-wizard" class="view-pane">
@@ -1151,7 +1217,66 @@
                     </div>
                 </section>
 
-                <!-- 6.0 架构与权限管理 -> 集群分片与高并发引擎 (v2.0 High-Concurrency Architecture Governance) -->
+                <!-- 6.0 集群调度与权限 -> 执行节点集群与策略调度 (v3.0 Distributed Control-Plane & Worker Scheduler) -->
+                <section id="view-adm-fleet" class="view-pane">
+                    <div class="help-callout">
+                        <strong>商业级分布式管控与执行分离架构 (v3.0)：</strong> 前端管理台 (`:3000`) 与观测台 (`:3001`) 独立运行并分别对接后端的 <strong><code>Admin-API (:8080)</code></strong> 与只读 <strong><code>Desk-API (:8081)</code></strong>；各机房的纯血无 UI 交易节点 <strong><code>arb-worker</code></strong> 启动后自动注册上报心跳与各交易所 RTT 延迟。系统内置<strong>「防脑裂单调租约锁 (Fencing Lease Epoch) + 按交易所最低延迟自动亲和调度 + 全局风控额度动态切分 + 优雅排空下线维护 + 节点宕机自动故障漂移」</strong>五大生产级保障，节点内继续保持 <code>0.1 微秒</code> 单进程无锁内存执行！
+                    </div>
+
+                    <div class="panel">
+                        <div class="toolbar">
+                            <div class="toolbar-left">
+                                <span class="panel-title">一、已注册在线 arb-worker 交易执行节点集群</span>
+                                <span id="adm-fleet-summary-meta" class="panel-meta" style="margin-left:8px;">正在等待节点心跳上报...</span>
+                            </div>
+                            <div class="topbar-controls">
+                                <label class="check-pill" style="margin:0;">
+                                    <input id="chk-auto-failover" type="checkbox" checked onchange="saveFleetFailoverPolicy()" />
+                                    开启节点宕机自动故障漂移 (Auto-Failover · 10s 租约锁)
+                                </label>
+                            </div>
+                        </div>
+                        <div class="panel-body flush table-scroll">
+                            <table>
+                                <thead>
+                                    <tr><th>节点 ID / 所在机房</th><th>监听地址</th><th>节点状态</th><th class="num">租约代次</th><th>交易所实测 RTT 延迟</th><th class="num">CPU / 内存 / 分片</th><th class="num">动态切分敞口上限</th><th>已分配策略数</th><th class="num">成交 / 净盈亏</th><th>节点运维与容灾演练</th></tr>
+                                </thead>
+                                <tbody id="adm-fleet-nodes-tbody"></tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    <div class="panel">
+                        <div class="panel-header">
+                            <div>
+                                <span class="panel-title">二、策略 → 执行节点可视化分配与热迁移调度表</span>
+                                <span class="panel-meta" style="margin-left:8px;">可指定任意策略固定跑在某台机器上，或交由系统按「离目标交易所延迟最低 / 负载最轻」自动分配</span>
+                            </div>
+                        </div>
+                        <div class="panel-body flush table-scroll">
+                            <table>
+                                <thead>
+                                    <tr><th>策略名称</th><th>主亲和交易所</th><th>当前运行节点</th><th class="num">防脑裂租约 Epoch</th><th>选择分配调度策略</th><th>指定目标执行节点</th><th>操作</th></tr>
+                                </thead>
+                                <tbody id="adm-fleet-assign-tbody"></tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    <div class="panel">
+                        <div class="panel-header"><span class="panel-title">三、节点宕机自动漂移与在线热迁移审计流水</span></div>
+                        <div class="panel-body flush table-scroll">
+                            <table>
+                                <thead>
+                                    <tr><th>时间</th><th>策略实例</th><th>迁出节点 → 接管节点</th><th class="num">新 Fencing Epoch</th><th>触发原因</th></tr>
+                                </thead>
+                                <tbody id="adm-fleet-failovers-tbody"></tbody>
+                            </table>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- 6.1 集群调度与权限 -> 单节点分片与高并发压测 (v2.0 Intra-Worker Shard Runtime) -->
                 <section id="view-adm-cluster" class="view-pane">
                     <div class="help-callout">
                         <strong>为什么跑 500 个币对 × 100 个策略也不会卡死或单点雪崩？</strong> ArbitrageOS v2.0 彻底摒弃了 Demo 式的单循环全量扫描，采用<strong>「Cargo 多子包解耦 + 四大运行平面分离 + O(1) 币对倒排索引路由 + 一致性哈希多核分片 + 最新行情覆盖合并 (Latest-Tick Conflation) + 单策略 catch_unwind 崩溃沙箱隔离 + 异步 WAL 批量落盘 + RCU 零锁共享前端广播」</strong>架构。支持单机多核运行，也支持通过 <code>--role md-gateway | strategy-shard | oms-executor | control-plane</code> 拆分为多进程集群部署。
@@ -1557,6 +1682,7 @@
     </div>
 
     <div id="toast" class="toast"></div>
+    <script src="/runtime-config.js"></script>
     <script src="/app.js"></script>
 </body>
 </html>

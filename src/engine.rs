@@ -24,6 +24,7 @@ use crate::execution::live::{CredentialVault, LiveRestExecutor};
 use crate::execution::paper::PaperExecutor;
 use crate::execution::portfolio::{AccountPortfolio, ExchangeWalletView};
 use crate::execution::{DynamicModeExecutor, ExchangeExecutor};
+use crate::fleet::ClusterFleetCoordinator;
 use crate::market::simulator::{InjectedScenario, SimulationController};
 use crate::market::store::{MarketStore, VenueHealthSnapshot};
 use crate::oms::{DustItemView, OmsAccountingEngine, PnlWaterfallSnapshot};
@@ -41,7 +42,8 @@ use crate::subscription::{SubscriptionGovernor, SubscriptionPlanSnapshot, Subscr
 use crate::treasury::{TreasuryEngine, TreasurySnapshot};
 use crate::types::{
     ArbitrageOpportunity, ClusterRuntimeSnapshot, ExchangeId, ExecutionReport, ExecutionStatus,
-    FundingRateTick, InstrumentType, MarketEvent, OrderBookSnapshot, StrategyKind,
+    FleetClusterSnapshot, FundingRateTick, InstrumentType, MarketEvent, OrderBookSnapshot,
+    StrategyKind,
 };
 use arb_runtime::ClusterRuntime;
 use tokio::task::AbortHandle;
@@ -93,7 +95,7 @@ pub struct DashboardStatePayload {
     pub recent_opportunities: Vec<ArbitrageOpportunity>,
     pub recent_executions: Vec<ExecutionReport>,
     pub pnl_curve: Vec<PnlPoint>,
-    // v1.0 & v2.0 Enterprise Domain & Partitioned Runtime Snapshots
+    // v1.0 ~ v3.0 Enterprise Domain, Partitioned Runtime & Distributed Worker Fleet Snapshots
     pub accounts: Vec<ExchangeAccount>,
     pub rules: Vec<SymbolRoutingRule>,
     pub instances: Vec<StrategyInstance>,
@@ -104,6 +106,7 @@ pub struct DashboardStatePayload {
     pub alpha_decay: AlphaDecaySummary,
     pub discovered_triangles: Vec<TriangularCycleConfig>,
     pub cluster: ClusterRuntimeSnapshot,
+    pub fleet: FleetClusterSnapshot,
 }
 
 struct TelemetryInner {
@@ -143,6 +146,7 @@ pub struct ArbitrageEngine {
     pub treasury: TreasuryEngine,
     pub backtest_lab: BacktestAndDecayLab,
     pub cluster: ClusterRuntime,
+    pub fleet: ClusterFleetCoordinator,
     pub store: MarketStore,
     pub sim_controller: SimulationController,
     pub strategy_engine: StrategyEngine,
@@ -152,6 +156,7 @@ pub struct ArbitrageEngine {
     dynamic_executor: Arc<dyn ExchangeExecutor>,
     paper_executor: PaperExecutor,
     paused: Arc<AtomicBool>,
+    worker_lease_mode: Arc<AtomicBool>,
     started_at_ms: i64,
     telemetry: Arc<RwLock<TelemetryInner>>,
     shard_worker_handles: Arc<parking_lot::Mutex<Vec<AbortHandle>>>,
@@ -185,6 +190,7 @@ impl ArbitrageEngine {
             initial_cfg.cluster.node_role,
             initial_cfg.cluster.worker_shards,
         );
+        let fleet = ClusterFleetCoordinator::new();
 
         let store = MarketStore::new();
         let sim_controller = SimulationController::new();
@@ -251,6 +257,7 @@ impl ArbitrageEngine {
             treasury,
             backtest_lab,
             cluster,
+            fleet,
             store,
             sim_controller,
             strategy_engine,
@@ -260,6 +267,7 @@ impl ArbitrageEngine {
             dynamic_executor: dynamic_exec,
             paper_executor,
             paused: Arc::new(AtomicBool::new(false)),
+            worker_lease_mode: Arc::new(AtomicBool::new(false)),
             started_at_ms: now_ms,
             telemetry: Arc::new(RwLock::new(TelemetryInner {
                 opportunities_detected: 0,
@@ -404,6 +412,17 @@ impl ArbitrageEngine {
     /// accounts, or subscription governor settings change.
     pub fn reconcile_subscriptions(&self) -> (Vec<SubscriptionTopic>, Vec<SubscriptionTopic>) {
         self.sync_cluster_index();
+        if !self.is_worker_lease_mode() {
+            let cfg = self.config_mgr.get();
+            let rk = self.risk_engine.status_snapshot();
+            let _ = self.fleet.reconcile_assignments(
+                &self.rule_engine.list_instances(),
+                &cfg.risk,
+                rk.circuit_breaker_active,
+                rk.circuit_breaker_reason,
+                None,
+            );
+        }
         let sub_cfg = self.sub_governor.config();
         let desired = self.rule_engine.build_desired_subscription_set(
             &self.account_registry,
@@ -437,6 +456,33 @@ impl ArbitrageEngine {
 
     pub fn is_paused(&self) -> bool {
         self.paused.load(Ordering::SeqCst)
+    }
+
+    pub fn set_worker_lease_mode(&self, enabled: bool) {
+        self.worker_lease_mode.store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn is_worker_lease_mode(&self) -> bool {
+        self.worker_lease_mode.load(Ordering::SeqCst)
+    }
+
+    pub fn cumulative_pnl_usd(&self) -> Decimal {
+        self.telemetry.read().cumulative_pnl_usd
+    }
+
+    pub fn ingest_remote_opportunity(&self, opp: ArbitrageOpportunity) {
+        let mut guard = self.telemetry.write();
+        let duplicate = guard
+            .recent_opportunities
+            .iter()
+            .any(|prev| prev.id == opp.id);
+        if !duplicate {
+            guard.opportunities_detected += 1;
+            if guard.recent_opportunities.len() >= 35 {
+                guard.recent_opportunities.pop_back();
+            }
+            guard.recent_opportunities.push_front(opp);
+        }
     }
 
     pub async fn close_hedged_position(
@@ -963,6 +1009,10 @@ impl ArbitrageEngine {
                 .collect();
 
             let mut matched_live_instance_id: Option<String> = None;
+            if matching_insts.is_empty() && self.is_worker_lease_mode() {
+                // In distributed arb-worker lease mode, strictly forbid executing unleased strategies!
+                continue;
+            }
             if !matching_insts.is_empty() {
                 let live_inst = matching_insts.iter().find(|i| {
                     matches!(
@@ -1313,6 +1363,7 @@ impl ArbitrageEngine {
             alpha_decay: self.backtest_lab.decay_summary(),
             discovered_triangles,
             cluster: self.cluster.snapshot(),
+            fleet: self.fleet.snapshot(self),
         }
     }
 }

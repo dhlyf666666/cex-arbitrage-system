@@ -1415,3 +1415,343 @@ async fn test_strategy_sandbox_catch_unwind_panic_isolation_and_recovery() {
         cex_arbitrage_system::types::SandboxStatus::Healthy
     );
 }
+
+#[tokio::test]
+async fn test_v3_readonly_desk_api_surface_blocks_admin_mutations() {
+    let engine = ArbitrageEngine::new(SystemConfig::default());
+    let desk_app = cex_arbitrage_system::web::build_desk_readonly_router(engine);
+
+    // 1. Read-only Desk-API endpoints (/api/desk/state, /api/desk/fleet, /) return 200 JSON (zero HTML)
+    let root_res = desk_app
+        .clone()
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(root_res.status(), StatusCode::OK);
+    let root_bytes = to_bytes(root_res.into_body(), 16384).await.unwrap();
+    let root_json: Value = serde_json::from_slice(&root_bytes).unwrap();
+    assert_eq!(root_json["read_only"].as_bool(), Some(true));
+
+    let state_res = desk_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/desk/state")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(state_res.status(), StatusCode::OK);
+
+    let fleet_res = desk_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/desk/fleet")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fleet_res.status(), StatusCode::OK);
+
+    // 2. Admin / Vault / Scheduler mutation endpoints are physically unmounted (404 Not Found) on Desk-API
+    let blocked_admin = desk_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/admin/accounts")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked_admin.status(), StatusCode::NOT_FOUND);
+
+    let blocked_assign = desk_app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/fleet/assign")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "instance_id": "inst-triangular-bn",
+                        "placement_policy": "latency_affinity"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked_assign.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn test_v3_distributed_worker_fleet_affinity_pinning_drain_failover_and_split_brain_fencing()
+{
+    let engine = ArbitrageEngine::new(SystemConfig::default());
+    let token = engine.fleet.cluster_secret().to_string();
+    let app = build_router(engine.clone());
+
+    // 1. Unauthenticated internal worker registration MUST be rejected with 401 Unauthorized
+    let unauth_reg = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/cluster/internal/register")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "node_id": "rogue-worker",
+                        "hostname": "rogue",
+                        "region": "unknown",
+                        "zone": "az1",
+                        "listen_addr": "127.0.0.1:9999",
+                        "worker_shards": 4,
+                        "venue_latencies": [],
+                        "tags": [],
+                        "binary_version": "3.0.0"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_reg.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Register 3 multi-region workers (Tokyo -> Binance 2ms, HK -> OKX 2ms, SG -> Bybit 2ms)
+    let workers = vec![
+        (
+            "worker-tokyo-01",
+            "ap-northeast-1",
+            "127.0.0.1:9091",
+            2u64,
+            19u64,
+            24u64,
+        ),
+        (
+            "worker-hk-02",
+            "ap-east-1",
+            "127.0.0.1:9092",
+            18u64,
+            2u64,
+            14u64,
+        ),
+        (
+            "worker-sg-03",
+            "ap-southeast-1",
+            "127.0.0.1:9093",
+            22u64,
+            15u64,
+            2u64,
+        ),
+    ];
+
+    let mut tokyo_initial_epoch = 0u64;
+    for (nid, region, addr, bn_rtt, okx_rtt, byb_rtt) in workers {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/cluster/internal/register")
+                    .header("content-type", "application/json")
+                    .header(cex_arbitrage_system::fleet::CLUSTER_TOKEN_HEADER, &token)
+                    .body(Body::from(
+                        json!({
+                            "node_id": nid,
+                            "hostname": nid,
+                            "region": region,
+                            "zone": "az1",
+                            "listen_addr": addr,
+                            "worker_shards": 4,
+                            "venue_latencies": [
+                                { "exchange": "binance", "rtt_ms": bn_rtt },
+                                { "exchange": "okx", "rtt_ms": okx_rtt },
+                                { "exchange": "bybit", "rtt_ms": byb_rtt }
+                            ],
+                            "tags": [region],
+                            "binary_version": "3.0.0"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = to_bytes(res.into_body(), 65536).await.unwrap();
+        let sync: cex_arbitrage_system::types::WorkerCommandSyncResponse =
+            serde_json::from_slice(&bytes).unwrap();
+        if nid == "worker-tokyo-01" {
+            tokyo_initial_epoch = sync.node_lease_epoch;
+        }
+    }
+
+    // 3. Verify LatencyAffinity auto-scheduling & dynamic Risk Quota Slicing across all 3 online nodes
+    let snap = engine.fleet.snapshot(&engine);
+    assert_eq!(snap.online_workers_count, 3);
+
+    // Sum of per-node sliced exposure quotas across 3 workers equals global exposure limit ($25,000)
+    let total_sliced_exposure: rust_decimal::Decimal = snap
+        .nodes
+        .iter()
+        .map(|n| n.risk_quota.allocated_exposure_quota_usd)
+        .sum();
+    assert!(total_sliced_exposure <= snap.cluster_exposure_limit_usd + dec!(1));
+
+    let tri_lease = snap
+        .assignments
+        .iter()
+        .find(|a| a.instance_id == "inst-bn-graph-tri")
+        .expect("inst-bn-graph-tri lease");
+    assert_eq!(
+        tri_lease.assigned_node_id.as_deref(),
+        Some("worker-tokyo-01"),
+        "Binance triangular strategy must auto-place onto Tokyo node (2ms Binance RTT)"
+    );
+
+    let funding_lease = snap
+        .assignments
+        .iter()
+        .find(|a| a.instance_id == "inst-uta-funding-carry")
+        .expect("inst-uta-funding-carry lease");
+    assert_eq!(
+        funding_lease.assigned_node_id.as_deref(),
+        Some("worker-hk-02"),
+        "OKX UTA funding strategy must auto-place onto HK node (2ms OKX RTT)"
+    );
+
+    let sniper_lease = snap
+        .assignments
+        .iter()
+        .find(|a| a.instance_id == "inst-wick-dislocation-sniper")
+        .expect("inst-wick-dislocation-sniper lease");
+    assert_eq!(
+        sniper_lease.assigned_node_id.as_deref(),
+        Some("worker-sg-03"),
+        "Bybit dislocation wick sniper must auto-place onto SG node (2ms Bybit RTT)"
+    );
+
+    // 4. Operator ManualPin live migration: pin `inst-bn-graph-tri` from Tokyo -> HK
+    let old_tri_epoch = tri_lease.lease_epoch;
+    let pin_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/fleet/assign")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "instance_id": "inst-bn-graph-tri",
+                        "placement_policy": "manual_pin",
+                        "target_node_id": "worker-hk-02"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pin_res.status(), StatusCode::OK);
+    let pin_bytes = to_bytes(pin_res.into_body(), 65536).await.unwrap();
+    let pin_json: Value = serde_json::from_slice(&pin_bytes).unwrap();
+    assert_eq!(
+        pin_json["lease"]["assigned_node_id"].as_str(),
+        Some("worker-hk-02")
+    );
+    assert!(pin_json["lease"]["lease_epoch"].as_u64().unwrap() > old_tri_epoch);
+
+    // 5. Graceful Maintenance Drain on `worker-sg-03` -> evacuates strategies to remaining online workers
+    let drain_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/fleet/nodes/worker-sg-03/drain")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "drain": true }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(drain_res.status(), StatusCode::OK);
+    let after_drain = engine.fleet.snapshot(&engine);
+    let sniper_after_drain = after_drain
+        .assignments
+        .iter()
+        .find(|a| a.instance_id == "inst-wick-dislocation-sniper")
+        .unwrap();
+    assert_ne!(
+        sniper_after_drain.assigned_node_id.as_deref(),
+        Some("worker-sg-03"),
+        "Drained node must evacuate all active strategy leases"
+    );
+
+    // 6. Crash Failover Drill on `worker-tokyo-01` + Split-Brain Stale Lease Fencing (HTTP 409 Conflict)
+    let drill_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/fleet/nodes/worker-tokyo-01/failover-drill")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(drill_res.status(), StatusCode::OK);
+
+    // Every enabled strategy must now run on the sole surviving online node `worker-hk-02`
+    let after_crash = engine.fleet.snapshot(&engine);
+    assert_eq!(after_crash.online_workers_count, 1);
+    for lease in &after_crash.assignments {
+        if lease.enabled {
+            assert_eq!(
+                lease.assigned_node_id.as_deref(),
+                Some("worker-hk-02"),
+                "All enabled strategies must fail over to surviving worker-hk-02"
+            );
+        }
+    }
+
+    // Partitioned zombie `worker-tokyo-01` attempts to report telemetry with stale `tokyo_initial_epoch`
+    // -> MUST be fenced with HTTP 409 Conflict (`stale_lease_fenced: true`)!
+    let zombie_push = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/cluster/internal/telemetry")
+                .header("content-type", "application/json")
+                .header(cex_arbitrage_system::fleet::CLUSTER_TOKEN_HEADER, &token)
+                .body(Body::from(
+                    json!({
+                        "node_id": "worker-tokyo-01",
+                        "node_lease_epoch": tokyo_initial_epoch,
+                        "opportunities": [],
+                        "executions": [],
+                        "realized_pnl_usd": "0",
+                        "current_exposure_usd": "0",
+                        "processed_ticks_total": 100,
+                        "active_ws_streams": 0
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(zombie_push.status(), StatusCode::CONFLICT);
+    let zombie_bytes = to_bytes(zombie_push.into_body(), 16384).await.unwrap();
+    let zombie_ack: cex_arbitrage_system::types::WorkerTelemetryAckResponse =
+        serde_json::from_slice(&zombie_bytes).unwrap();
+    assert!(zombie_ack.stale_lease_fenced);
+    assert!(zombie_ack.expected_lease_epoch > tokyo_initial_epoch);
+}

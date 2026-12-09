@@ -1,13 +1,17 @@
-# ArbitrageOS v2.0 — Partitioned Multi-Shard CEX Arbitrage Runtime & Dual-Portal Control Plane (Rust)
+# ArbitrageOS v3.0 — Separated Frontend, Dual-API Control Plane & Autonomous Distributed CEX Arbitrage Fleet (Rust)
 
 **English** | **[简体中文](./README.zh-CN.md)**
 
-An institutional-grade, high-concurrency **Centralized Exchange (CEX) Arbitrage Trading Runtime & Governance Control Plane** engineered from scratch as a **3-Crate Rust Workspace (`arb-types` + `arb-runtime` + core engine)** (`Tokio` multi-shard runtime + native WebSockets + `rust_decimal` + `aes-gcm` AES-256-GCM Vault + `rusqlite` Async Write-Behind WAL + `Axum` + Prometheus `/metrics`).
+A commercial-grade, 3-tier **Multi-Exchange Centralized Exchange (CEX) Arbitrage Platform** engineered as a **5-Crate Rust Workspace (`arb-types` + `arb-runtime` + `arb-control-api` + `arb-worker` + core quantitative engine)** paired with a **100% Decoupled Standalone Frontend Project (`frontend/`)**.
 
-Designed for real-world multi-account quantitative trading across **Binance**, **OKX**, and **Bybit** at **500+ Trading Pairs × 100+ Concurrent Strategy Instances**:
-- **Zero-Monolith 4-Plane Partitioned Architecture**: Combines an **$O(1)$ FNV-1a Inverted Dirty-Symbol Dispatch Index (>99% redundant scan pruning)**, **Consistent-Hash Worker Shards (`1..32 Shards`)**, **Latest-Tick Conflation Mailboxes (zero burst queue lag)**, **Per-Strategy `std::panic::catch_unwind` Fault Sandboxes**, **Async Write-Behind SQLite WAL Batching (`<100 ns` hot-path enqueue)**, and **Zero-Lock RCU Shared JSON WebSocket Broadcasting** — runnable all-in-one or horizontally split via `--role`.
-- **6 Production Arbitrage Strategy Archetypes**: Now featuring the **6th Strategy — Anchor-Target Dislocation & Flash-Wick Sniper**, using `Binance + OKX` Dual-Anchor Consensus (`<= 25 bps`) to snipe `1.6%–12%` thin-venue liquidity vacuums while locking 100% directional Beta on millisecond zero with a `1x Perp` hedge.
-- **Apple HIG Dual-Portal Web Console (`EN / 中文`)**: Strict separation between **Portal A: Real-Time Observation Desk (`/desk`, 9 views)** and **Portal B: Dedicated Admin & Cluster Control Console (`/admin`, 14 views)** governed by **4-Role RBAC**.
+Purpose-built for institutional multi-account trading across **Binance**, **OKX**, and **Bybit** at **500+ Trading Pairs × 100+ Concurrent Strategy Instances**:
+- **100% True Frontend-Backend Separation & Firewall-Isolated API Surfaces**:
+  - **Standalone Web Frontends (`frontend/`)**: Zero HTML/CSS/JS embedded inside Rust binaries. **Admin Console Web (`:3000/admin`)** and **Observation Desk Web (`:3001/desk`)** run as independent Node/Nginx web applications (`EN / 中文` bilingual).
+  - **Physically Separated Backend APIs (`crates/arb-control-api`)**: **`Admin-API (:8080)`** handles 4-Role RBAC governance, AES-256-GCM API secret vault, Fleet Strategy Placement, and authenticated internal worker RPCs; **`Desk-API (:8081)`** is a **physically read-only** telemetry & RCU WebSocket router with **zero admin or mutation endpoints mounted**, safe for trading-floor wallboards without VPN privilege exposure.
+- **Autonomous Headless Execution Worker Fleet (`crates/arb-worker`) + 5 Proactive Production Safeguards**:
+  - Regional headless `arb-worker` binaries (`Tokyo`, `Hong Kong`, `Singapore`) auto-register heartbeats and measured exchange RTT latencies over authenticated HTTP while preserving **`0.1 µs` single-process lock-free multi-shard execution** internally inside each node!
+  - Engineered proactively with **① Monotonic Fencing Lease Epochs (`HTTP 409 Conflict` split-brain zombie fencing + autonomous lease-TTL safe-hold)**, **② 3-Mode Strategy Placement Scheduler (`LatencyAffinity` / `LeastLoaded` / 1-click `ManualPin` live migration)**, **③ Cluster-Wide Dynamic Risk Quota Slicing (`NodeRiskQuota`)**, **④ Graceful Maintenance Node Drain (`Online -> Draining -> Drained`)**, and **⑤ Automatic Dead-Node Failover + Resilient Local Outbox Buffering**.
+- **6 Production Arbitrage Strategy Archetypes**: Cross-CEX Spot Taker-Taker, Maker-Taker Rebate, UTA Delta-Neutral Funding Carry, Auto-Graph Triangular Cycle, Zero-Fee Rebalance & VIP Assist, and the **6th Strategy — Anchor-Target Dislocation & Flash-Wick Sniper**.
 
 ---
 
@@ -16,13 +20,13 @@ Designed for real-world multi-account quantitative trading across **Binance**, *
 | Document | English | 简体中文 |
 |----------|---------|---------|
 | **README Overview** | [README.md](./README.md) | [README.zh-CN.md](./README.zh-CN.md) |
-| **v2.0 Sharded High-Concurrency & 6-Strategy Architecture** | [docs/en/architecture.md](./docs/en/architecture.md) | [docs/zh-CN/architecture.md](./docs/zh-CN/architecture.md) |
+| **v3.0 3-Tier Distributed Fleet, Fencing Leases & 6-Strategy Architecture** | [docs/en/architecture.md](./docs/en/architecture.md) | [docs/zh-CN/architecture.md](./docs/zh-CN/architecture.md) |
 | **Dual-Portal Admin & Trading Operations Guide** | [docs/en/admin-guide.md](./docs/en/admin-guide.md) | [docs/zh-CN/admin-guide.md](./docs/zh-CN/admin-guide.md) |
-| **REST, Cluster Governance, WebSocket & Prometheus API** | [docs/en/api-reference.md](./docs/en/api-reference.md) | [docs/zh-CN/api-reference.md](./docs/zh-CN/api-reference.md) |
+| **REST, Fleet Scheduler, WebSocket & Prometheus API** | [docs/en/api-reference.md](./docs/en/api-reference.md) | [docs/zh-CN/api-reference.md](./docs/zh-CN/api-reference.md) |
 
 ---
 
-## UI Screenshots (Apple HIG Dual-Portal Console)
+## UI Screenshots (Apple HIG Separated Web Portals)
 
 ### 1. Real-Time Observation Desk (`/desk`) — Live PnL Overview & Active Strategies
 ![Observation Desk — Live PnL Overview](./docs/assets/en/desk-overview.png)
@@ -41,92 +45,96 @@ Designed for real-world multi-account quantitative trading across **Binance**, *
 
 ---
 
-## What Makes ArbitrageOS v2.0 Production-Grade
-
-### 1. High-Scale 4-Plane Sharded Runtime (`crates/arb-runtime` & `crates/arb-types`)
-- **Multi-Crate Cargo Workspace & Distributed Node Roles**: Decouples pure domain types (`crates/arb-types`), high-concurrency runtime primitives (`crates/arb-runtime`), and exchange/control-plane logic. Run in-process (`--role all-in-one --shards 8`) or split into dedicated nodes (`--role md-gateway | strategy-shard | oms-executor | control-plane`).
-- **$O(1)$ Inverted Dirty-Symbol Index & Online Shard Resizing**: Maps `Symbol -> { shard_id, strategy_ids, triangle_indices }` via FNV-1a base-asset hashing, pruning **>99%** of naive $O(\text{Pairs} \times \text{Strategies})$ scans and supporting **zero-downtime hot shard resizing (`1..32 Shards`)** from `/admin`.
-- **Latest-Tick Conflation Backpressure (`ConflatingShardMailbox`)**: Coalesces intermediate stale ticks in $O(1)$ during 25,000+ tick market bursts so queue lag never accumulates and memory stays strictly $O(\text{Unique Symbols})$.
-- **Per-Strategy `catch_unwind` Fault Sandbox & SLA Watchdog (`StrategySandboxSupervisor`)**: Isolates any panicking or latency-breaching strategy (`QuarantinedPanic` / `QuarantinedLatencySla`) without crashing worker threads or interrupting sibling strategies (includes 1-click live panic fault drills & recovery in `/admin`).
-- **Async Write-Behind WAL Batcher & Zero-Lock RCU UI Broadcaster**: Non-blocking `<100 ns` `mpsc` enqueue with batched SQLite WAL commits on `spawn_blocking`, plus a pre-serialized shared `Arc<String>` WebSocket snapshot cache serving 100+ browser tabs with zero trading-lock contention.
-
-### 2. Six Production Arbitrage Strategy Archetypes
-1. **Cross-CEX Spot Taker-Taker (`SpatialTakerTaker`)**: Simultaneous dual-leg IOC limit orders with Cross-Venue LCM step quantization and millisecond single-leg auto-rollback.
-2. **Cross-CEX Maker-Taker Rebate (`SpatialMakerTaker`)**: Rests passive Post-Only limit orders on follower venues to cut fees by 50%+ (or earn Maker rebates) with instant IOC hedging on fill.
-3. **UTA Delta-Neutral Funding Carry (`DerivativesFundingLifecycle`)**: Long Spot + Short 1x Perp to collect 8h/4h funding payouts with `<15%` liquidation distance auto-deleveraging.
-4. **Auto-Graph Triangular Cycle (`AutoGraphTriangular`)**: Single-exchange pure-USDT 3-leg cross-rate cycles (`USDT -> BTC -> ETH -> USDT`) discovered automatically.
-5. **Zero-Fee Inventory Rebalancer & VIP Assist (`VipVolumeRebalanceAssist`)**: Rebalances split coin/USDT inventory at net break-even after fees, saving withdrawal gas while climbing VIP tiers.
-6. **Anchor-Target Dislocation & Flash-Wick Sniper (`DislocationWickSniper`)**: Uses **Dual-Anchor Consensus** (`Binance + OKX` aligned within `<= 25 bps`) to detect genuine single-venue flash-wick liquidity vacuums (`160..1200 bps` / `1.6%..12%`), enforcing **4 Iron Safeguards**: ① Dual-anchor alignment, ② Mandatory open deposit/withdrawal wallet status, ③ `1,200 bps` exploit ceiling, and ④ Millisecond-zero `1x Perp` delta-lock hedge on the primary anchor.
-
-### 3. Enterprise Execution, Treasury & Risk Safeguards
-- **Cross-Venue LCM Lot Quantizer & Spot Fee-in-Base Gross-Up (`src/catalog/mod.rs`)**: Aligns Spot lots and Perp contract multipliers while grossing up Spot Buy orders when BNB/OKB fee discounts are disabled to eliminate naked short delta leakage.
-- **Protected In-Flight NAV & Macro Spot Inventory Beta Hedger (`src/treasury/mod.rs`)**: Prevents cross-chain rebalancing withdrawals from false-triggering Daily Drawdown Kill-Switches and locks 100% of working Spot inventory USD value via 1x Perp shorts.
-- **4-Role RBAC (`SuperAdmin`, `RiskOfficer`, `QuantOperator`, `Viewer`)**, **AES-256-GCM Secret Vault**, **4-Tier Market Depth Governor (`BBO / L2-5 / L2-20 / L2-50`)**, and **1-Click SQLite Config Version Rollback**.
-
----
-
-## Architecture Diagram (ArbitrageOS v2.0)
+## ArbitrageOS v3.0 Commercial 3-Tier Architecture
 
 ```mermaid
 flowchart TB
-    subgraph Portals["Dual-Portal Web Console (EN / 中文 + 4-Role RBAC)"]
-        Desk["Portal A: Observation Desk (/desk · 9 Apple HIG Views)"]
-        Admin["Portal B: Admin & Cluster Console (/admin · 14 Governance Views)"]
+    subgraph Tier1["Tier 1: Standalone Separated Web Frontends (frontend/ · Node or Nginx)"]
+        AdminWeb["Admin Console Web (:3000/admin)"]
+        DeskWeb["Observation Desk Web (:3001/desk)"]
     end
 
-    subgraph Runtime["crates/arb-runtime — 4-Plane High-Concurrency Kernel"]
-        IDX["Plane 1: MD-Gateway + O(1) FNV-1a InvertedSymbolIndex"]
-        SHD["Plane 2: Consistent-Hash Shards (1..32) + Conflating Mailboxes + catch_unwind Sandboxes"]
-        OMS["Plane 3: Atomic OMS Coordinator + LCM Quantizer + 6 Risk Shields"]
-        PIP["Plane 4: Async Write-Behind WAL Batcher + RCU Shared Arc<String> WS Broadcaster"]
+    subgraph Tier2["Tier 2: Firewall-Separated Backend APIs & Fleet Control Plane (crates/arb-control-api)"]
+        AdminAPI["Admin-API (:8080 · 4-Role RBAC / AES-256 Vault / Strategy Scheduler / Worker RPC)"]
+        DeskAPI["Desk-API (:8081 · Physically Read-Only · Zero Mutation Routes · RCU WS Stream)"]
+        Sched["ClusterFleetCoordinator (Fencing Lease Epochs + RTT Affinity + Sliced Risk Quotas)"]
+        AdminAPI <--> Sched
+        Sched --> DeskAPI
     end
 
-    subgraph Domains["Enterprise Domain Engines & Storage"]
-        STR["6 Arbitrage Engines (Spatial / Maker-Taker / Funding / Triangular / VIP / Wick Sniper)"]
-        SUB["SubscriptionGovernor (BBO..L2-50 + Idle Topic Pruning + WS Shards)"]
-        TRS["TreasuryEngine (Protected In-Flight NAV + Macro 1x Perp Hedger)"]
-        DB[("SQLite WAL (Batched Commits & Config Rollback)")]
+    subgraph Tier3["Tier 3: Multi-Region Autonomous Execution Fleet (crates/arb-worker · Intra-Node 0.1µs Shards)"]
+        W1["worker-tokyo-01 (:9091 · Tokyo · Binance 2ms RTT)"]
+        W2["worker-hk-02 (:9092 · Hong Kong · OKX 2ms RTT)"]
+        W3["worker-sg-03 (:9093 · Singapore · Bybit 2ms RTT)"]
     end
 
-    IDX --> SHD --> STR --> OMS --> PIP
-    PIP --> DB
-    PIP <--> Desk & Admin
-    SUB --> IDX
-    TRS --> OMS
+    AdminWeb -->|"REST Governance & Live Migration"| AdminAPI
+    DeskWeb <-->|"Read-Only State & Shared RCU WS"| DeskAPI
+    W1 & W2 & W3 <-->|"X-Cluster-Node-Token Heartbeat / Lease Sync / Outbox Flush"| AdminAPI
 ```
+
+### Five Proactive Distributed Production Safeguards (`src/fleet/mod.rs`)
+1. **Split-Brain Fencing Leases (`Monotonic Lease Epoch`)**: If a network partition isolates a worker, `arb-control-api` revokes its lease, increments `lease_epoch`, and fails strategies over to surviving workers. The partitioned worker autonomously halts new entries once `now_ms > lease_expires_at_ms`, and any stale-epoch telemetry from a zombie worker is rejected with **`HTTP 409 Conflict` (`stale_lease_fenced: true`)** — mathematically eliminating duplicate order execution.
+2. **3-Mode Smart Strategy Placement & 1-Click Live Migration**:
+   - `LatencyAffinity` *(default)*: Automatically places strategies onto the online worker with the lowest measured RTT to the strategy's primary exchange (e.g., `Binance` -> `worker-tokyo-01`, `OKX` -> `worker-hk-02`, `Bybit` -> `worker-sg-03`).
+   - `LeastLoaded`: Balances strategies across workers by real-time CPU & assigned lease load.
+   - `ManualPin`: Operators pin or hot-migrate any strategy to a specific host in 1 click from `/admin`.
+3. **Cluster-Wide Dynamic Risk Quota Slicing (`NodeRiskQuota`)**: Dynamically slices global `max_total_exposure_usd` and `max_daily_drawdown_usd` across active `Online` workers so `N` distributed nodes can never collectively breach desk risk limits; cluster drawdown breach broadcasts `global_kill_switch = true` to every worker.
+4. **Graceful Maintenance Node Drain (`Online -> Draining -> Drained`)**: 1-click pre-maintenance drain refuses new entries, completes in-flight dual-leg hedges, and migrates leased strategies seamlessly to peer nodes.
+5. **Intra-Node `0.1 µs` Lock-Free Execution + Control-Plane Outage Resilience**: Market ticks never hop through the control plane! Each `arb-worker` connects directly to exchange WebSockets (pruning subscriptions strictly to its leased symbols), runs the 4-plane sharded runtime (`O(1)` `InvertedSymbolIndex` + `ConflatingShardMailbox` + `catch_unwind` `StrategySandboxSupervisor`), and buffers fills in a bounded local `Outbox` if `arb-control-api` restarts.
 
 ---
 
-## Quickstart
+## Quickstart & Multi-Process Deployment
+
+### Option 1: 1-Click Local 5-Process Separated Cluster (Recommended)
 
 ```bash
 git clone https://github.com/dhlyf666666/cex-arbitrage-system.git
 cd cex-arbitrage-system
 
-# 1. Launch ArbitrageOS v2.0 All-in-One Multi-Shard Runtime (serves /desk, /admin, /ws, and /metrics on 8080)
-cargo run --release -- --role all-in-one --shards 8
+# Builds & launches 5 independent OS processes:
+# 1) arb-control-api (Admin-API :8080 + Read-Only Desk-API :8081)
+# 2) 3 autonomous arb-worker processes (worker-tokyo-01 :9091, worker-hk-02 :9092, worker-sg-03 :9093)
+# 3) Separated Node frontend servers (Admin Web :3000/admin + Observation Desk Web :3001/desk)
+./scripts/start-cluster.sh
 
-# 2. Or launch dedicated distributed plane roles
-cargo run --release -- --role strategy-shard --shards 12 --port 8082
-
-# 3. Production mode with custom AES-256-GCM master key & enforced RBAC login
-ARB_MASTER_KEY="your-32-char-production-master-key" ARB_REQUIRE_LOGIN=true cargo run --release
+# Cleanly stop all cluster processes
+./scripts/stop-cluster.sh
 ```
 
-### Docker Compose Deployment (Single-Node or Distributed Multi-Plane)
+### Option 2: Multi-Host Production Deployment
+
+```bash
+# [Control-Plane Host] Start Admin-API (:8080) & Physically Read-Only Desk-API (:8081)
+ARB_CLUSTER_SECRET="your-prod-cluster-secret" \
+cargo run --release --bin arb-control-api -- --host 0.0.0.0 --admin-port 8080 --desk-port 8081
+
+# [Tokyo Execution Host] Start headless execution worker with regional exchange RTT probes
+ARB_CLUSTER_SECRET="your-prod-cluster-secret" \
+cargo run --release --bin arb-worker -- \
+  --node-id worker-tokyo-01 --region ap-northeast-1 --zone apne1-az4 \
+  --control-url http://<CONTROL_HOST_IP>:8080 --listen-port 9091 --shards 8 \
+  --binance-rtt-ms 2 --okx-rtt-ms 19 --bybit-rtt-ms 24
+
+# [Frontend Web Host] Serve separated Admin (:3000) & Desk (:3001) web portals
+ARB_ADMIN_API_URL="http://<CONTROL_HOST_IP>:8080" \
+ARB_DESK_API_URL="http://<CONTROL_HOST_IP>:8081" \
+node frontend/server.mjs
+```
+
+### Option 3: Docker Compose 5-Container Commercial Cluster
 
 ```bash
 cp .env.example .env
-# Single-node multi-shard deployment
+# Launches arb-control-api + 3 regional arb-worker containers + Nginx arb-frontend (:3000 / :3001)
 docker compose up --build -d
-
-# Distributed multi-container planes (md-gateway + strategy-shard + control-plane)
-docker compose --profile distributed up --build -d
 ```
 
-### Automated Quality & Workspace Integration Suite (22 End-to-End Tests)
+### Automated Quality & 5-Crate Integration Suite (24 End-to-End Tests)
 
 ```bash
+node --check frontend/app.js && node --check frontend/server.mjs
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --all-targets

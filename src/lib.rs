@@ -5,6 +5,7 @@ pub mod catalog;
 pub mod config;
 pub mod engine;
 pub mod execution;
+pub mod fleet;
 pub mod market;
 pub mod oms;
 pub mod persistence;

@@ -1,0 +1,21 @@
+[package]
+name = "arb-worker"
+version = "3.0.0"
+edition = "2021"
+license = "MIT"
+description = "Pure headless high-frequency CEX arbitrage execution worker node with autonomous fencing leases, RTT affinity reporting, and O(1) multi-shard execution."
+
+[[bin]]
+name = "arb-worker"
+path = "src/main.rs"
+
+[dependencies]
+arb-types = { path = "../arb-types" }
+cex-arbitrage-system = { path = "../.." }
+anyhow = "1.0"
+axum = "0.7"
+clap = { version = "4.5", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.40", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

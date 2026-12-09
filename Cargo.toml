@@ -3,16 +3,18 @@ members = [
     ".",
     "crates/arb-types",
     "crates/arb-runtime",
+    "crates/arb-control-api",
+    "crates/arb-worker",
 ]
 resolver = "2"
 
 [package]
 name = "cex-arbitrage-system"
-version = "2.0.0"
+version = "3.0.0"
 edition = "2021"
 authors = ["dhlyf666666"]
 license = "MIT"
-description = "ArbitrageOS v2.0 — Multi-Crate Distributed & Partitioned-Shard CEX Arbitrage Platform in Rust (O(1) Inverted Symbol Dispatch, Conflating Backpressure Shards, catch_unwind Strategy Sandboxes, Async WAL Batcher, RCU Broadcaster & 6 Arbitrage Archetypes incl. Dislocation Wick Sniper)."
+description = "ArbitrageOS v3.0 — Distributed Control-Plane (Admin-API & Read-Only Desk-API), Autonomous Fencing-Leased Worker Fleet, Separated Web Frontends & 6-Archetype Multi-Shard Rust CEX Arbitrage Platform."
 repository = "https://github.com/dhlyf666666/cex-arbitrage-system"
 
 [dependencies]

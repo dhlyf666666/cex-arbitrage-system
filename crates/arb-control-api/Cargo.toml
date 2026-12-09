@@ -1,0 +1,20 @@
+[package]
+name = "arb-control-api"
+version = "3.0.0"
+edition = "2021"
+license = "MIT"
+description = "Dedicated ArbitrageOS v3.0 Control-Plane & separated Admin-API (:8080) / Read-Only Desk-API (:8081) server with Worker Fleet Fencing Lease Scheduler."
+
+[[bin]]
+name = "arb-control-api"
+path = "src/main.rs"
+
+[dependencies]
+arb-types = { path = "../arb-types" }
+cex-arbitrage-system = { path = "../.." }
+anyhow = "1.0"
+axum = "0.7"
+clap = { version = "4.5", features = ["derive"] }
+tokio = { version = "1.40", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -1,6 +1,40 @@
-let currentPortal = window.location.pathname.startsWith('/admin') ? 'admin' : 'desk';
+const _runtimeCfg = (typeof window !== 'undefined' && window.__ARB_FRONTEND_CONFIG__) ? window.__ARB_FRONTEND_CONFIG__ : {};
+const _searchParams = new URLSearchParams(window.location.search);
+if (_searchParams.get('api')) {
+    localStorage.setItem('arb_admin_api_origin', _searchParams.get('api').replace(/\/+$/, ''));
+}
+if (_searchParams.get('desk_api')) {
+    localStorage.setItem('arb_desk_api_origin', _searchParams.get('desk_api').replace(/\/+$/, ''));
+}
+
+function computeDefaultAdminApiOrigin() {
+    const saved = localStorage.getItem('arb_admin_api_origin');
+    if (saved) return saved.replace(/\/+$/, '');
+    if (_runtimeCfg.adminApiBase) return String(_runtimeCfg.adminApiBase).replace(/\/+$/, '');
+    if (window.location.port === '8080') return window.location.origin;
+    return `${window.location.protocol}//${window.location.hostname || '127.0.0.1'}:8080`;
+}
+
+function computeDefaultDeskApiOrigin(adminOrigin) {
+    const saved = localStorage.getItem('arb_desk_api_origin');
+    if (saved) return saved.replace(/\/+$/, '');
+    if (_runtimeCfg.deskApiBase) return String(_runtimeCfg.deskApiBase).replace(/\/+$/, '');
+    if (window.location.port === '8081') return window.location.origin;
+    if (window.location.port === '8080') return adminOrigin;
+    return `${window.location.protocol}//${window.location.hostname || '127.0.0.1'}:8081`;
+}
+
+let adminApiOrigin = computeDefaultAdminApiOrigin();
+let deskApiOrigin = computeDefaultDeskApiOrigin(adminApiOrigin);
+let deskApiFallbackToAdmin = false;
+
+let currentPortal = window.location.pathname.startsWith('/admin')
+    ? 'admin'
+    : (window.location.pathname.startsWith('/desk')
+        ? 'desk'
+        : (_runtimeCfg.defaultPortal || 'desk'));
 let currentView = currentPortal === 'admin' ? 'adm-wizard' : 'desk-overview';
-const _urlLang = new URLSearchParams(window.location.search).get('lang');
+const _urlLang = _searchParams.get('lang');
 if (_urlLang === 'en' || _urlLang === 'zh') {
     localStorage.setItem('arb_lang', _urlLang);
 }
@@ -9,6 +43,7 @@ let simulatedRole = localStorage.getItem('arb_role') || 'super_admin';
 let adminDarkTheme = localStorage.getItem('arb_admin_dark') === 'true';
 let latestState = null;
 let wsConnected = false;
+let activeWs = null;
 let activeGuideArch = 'spatial_taker_taker';
 let activeGuideCustomTitle = null;
 let catalogSpecsCache = [];
@@ -26,8 +61,88 @@ function t(zh, en) {
     return currentLang === 'en' ? en : zh;
 }
 
+function activePortalApiOrigin() {
+    if (currentPortal === 'desk' && !deskApiFallbackToAdmin) {
+        return deskApiOrigin;
+    }
+    return adminApiOrigin;
+}
+
+function resolveBackendApiUrl(url) {
+    if (/^https?:\/\//i.test(url)) return url;
+    const isReadonlyDeskPath =
+        url === '/api/state' ||
+        url === '/api/health' ||
+        url.startsWith('/api/desk');
+    if (currentPortal === 'desk' && isReadonlyDeskPath && !deskApiFallbackToAdmin) {
+        return `${deskApiOrigin}${url}`;
+    }
+    return `${adminApiOrigin}${url}`;
+}
+
+function formatHostShort(originUrl) {
+    try {
+        return new URL(originUrl).host;
+    } catch (_) {
+        return originUrl;
+    }
+}
+
+function updateApiOriginBadge() {
+    const origin = activePortalApiOrigin();
+    const badge = document.getElementById('badge-api-origin');
+    if (badge) {
+        const prefix = currentPortal === 'desk'
+            ? (deskApiFallbackToAdmin ? 'API' : 'Desk-API')
+            : 'Admin-API';
+        badge.textContent = `${prefix}: ${formatHostShort(origin)}`;
+    }
+    const metricsLink = document.getElementById('link-metrics');
+    if (metricsLink) {
+        metricsLink.href = `${origin}/metrics`;
+    }
+}
+
+function configureApiGatewayPrompt() {
+    const input = window.prompt(
+        t(
+            '配置前后端分离的后端 Control-API 地址（输入 reset 恢复默认地址）：',
+            'Configure separated backend Admin-API URL (enter "reset" to restore default):'
+        ),
+        adminApiOrigin
+    );
+    if (!input) return;
+    const trimmed = input.trim();
+    if (trimmed.toLowerCase() === 'reset') {
+        localStorage.removeItem('arb_admin_api_origin');
+        localStorage.removeItem('arb_desk_api_origin');
+    } else {
+        const cleanAdmin = trimmed.replace(/\/+$/, '');
+        localStorage.setItem('arb_admin_api_origin', cleanAdmin);
+        try {
+            const parsed = new URL(cleanAdmin);
+            if (parsed.port === '8080') {
+                parsed.port = '8081';
+                localStorage.setItem('arb_desk_api_origin', parsed.origin);
+            } else {
+                localStorage.setItem('arb_desk_api_origin', cleanAdmin);
+            }
+        } catch (_) {
+            localStorage.setItem('arb_desk_api_origin', cleanAdmin);
+        }
+    }
+    adminApiOrigin = computeDefaultAdminApiOrigin();
+    deskApiOrigin = computeDefaultDeskApiOrigin(adminApiOrigin);
+    deskApiFallbackToAdmin = false;
+    updateApiOriginBadge();
+    if (activeWs) {
+        try { activeWs.close(); } catch (_) {}
+    }
+    apiFetch('/api/state').then(s => renderDashboard(s)).catch(e => showToast(e.message, true));
+}
+
 const ADMIN_PAGE_META = {
-    // ================= 实时观测端 (/desk · 8 个苹果 HIG 页面) =================
+    // ================= 实时观测端 (/desk · 10 个苹果 HIG 页面) =================
     'desk-overview': {
         path: '实时观测端 / 总览与机会 / 实时收益总览',
         title: '实时收益总览',
@@ -68,12 +183,17 @@ const ADMIN_PAGE_META = {
         title: '极端行情安全保护盾与告警中心',
         desc: '全天候监控暂停充提假差价陷阱、稳定币暴跌脱锚与单所故障自动隔离状态，查阅风控自动拒单原因。'
     },
-    'desk-cluster': {
-        path: '实时观测端 / 收益与安全 / 集群分片与并发',
-        title: 'v2.0 集群分片与高并发实时负载监控',
-        desc: '实时观测四大解耦运行平面、O(1) 币对倒排索引裁剪率、洪峰背压旧行情合并数、单策略崩溃沙箱与异步 WAL 落盘流水线。'
+    'desk-fleet': {
+        path: '实时观测端 / 收益与安全 / 执行节点集群拓扑',
+        title: 'v3.0 分布式执行节点集群拓扑与租约监控',
+        desc: '通过只读 Desk-API 实时监控各机房 arb-worker 执行节点心跳、交易所 RTT 延迟、防脑裂租约 Epoch、切分敞口配额与自动故障漂移流水。'
     },
-    // ================= 系统管理后台 (/admin · 14 个二级菜单页面) =================
+    'desk-cluster': {
+        path: '实时观测端 / 收益与安全 / 单节点分片与并发',
+        title: '单节点内部多核分片与高并发实时负载监控',
+        desc: '实时观测节点内四大解耦运行平面、O(1) 币对倒排索引裁剪率、洪峰背压旧行情合并数、单策略崩溃沙箱与异步 WAL 落盘流水线。'
+    },
+    // ================= 系统管理后台 (/admin · 15 个二级菜单页面) =================
     'adm-wizard': {
         path: '系统管理后台 / 快速开始 / 新手配置向导',
         title: '新手配置向导',
@@ -129,18 +249,23 @@ const ADMIN_PAGE_META = {
         title: '飞书 / Telegram / Slack 告警通知',
         desc: '配置群机器人通知，当发生单边异常平仓或触发风控停机时第一时间推送到您的手机。'
     },
+    'adm-fleet': {
+        path: '系统管理后台 / 集群调度与权限 / 执行节点与策略调度',
+        title: 'v3.0 分布式执行节点集群与策略亲和调度中心',
+        desc: '查看所有自动上报的 arb-worker 交易节点，支持将任意策略按「最低交易所延迟亲和 / 最低负载 / 手动指定机器」热迁移，内置防脑裂租约锁、优雅排空与宕机自动漂移。'
+    },
     'adm-cluster': {
-        path: '系统管理后台 / 架构与权限管理 / 集群分片与高并发引擎',
-        title: '集群分片与 500+ 币对高并发架构治理',
-        desc: '在线弹性调整策略 Worker 一致性哈希分片数、演练单策略崩溃沙箱隔离 (catch_unwind)，以及一键运行 500 币对 × 60 策略洪峰吞吐压测。'
+        path: '系统管理后台 / 集群调度与权限 / 单节点分片与压测',
+        title: '节点内多核一致性哈希分片与 500+ 币对高并发压测',
+        desc: '在线弹性调整单节点内部策略 Worker 一致性哈希分片核数、演练单策略崩溃沙箱隔离 (catch_unwind)，以及一键运行 500 币对 × 60 策略洪峰压测。'
     },
     'adm-users': {
-        path: '系统管理后台 / 架构与权限管理 / 角色与账号权限',
+        path: '系统管理后台 / 集群调度与权限 / 角色与账号权限',
         title: '后台账号与角色权限管理',
         desc: '通过超级管理员、风控总监、交易操作员、只读观察员四级角色分工，防止误操作与越权改参数。'
     },
     'adm-system': {
-        path: '系统管理后台 / 架构与权限管理 / 配置备份与操作日志',
+        path: '系统管理后台 / 集群调度与权限 / 配置备份与操作日志',
         title: '配置历史备份回滚与操作日志',
         desc: '每次修改配置都会自动保存历史版本，改错参数可随时一键恢复到之前的任意版本。'
     }
@@ -187,10 +312,15 @@ const ADMIN_PAGE_META_EN = {
         title: 'Black-Swan Defense Shields & Alert Center',
         desc: '24/7 active guards against suspended-wallet fake-spread traps, stablecoin depegs, and single-venue outages, plus risk rejection logs.'
     },
+    'desk-fleet': {
+        path: 'Observation Desk / Analytics & Safety / Execution Worker Fleet',
+        title: 'v3.0 Distributed Execution Worker Fleet & Fencing Leases',
+        desc: 'Read-only Desk-API telemetry of registered arb-worker nodes across regions, venue RTT probes, split-brain fencing epochs, sliced risk quotas, and failover audit events.'
+    },
     'desk-cluster': {
-        path: 'Observation Desk / Analytics & Safety / Cluster Shards & Load',
-        title: 'v2.0 4-Plane Cluster Shards & Concurrency Telemetry',
-        desc: 'Monitor decoupled runtime planes, O(1) inverted symbol index pruning, latest-tick conflation backpressure, strategy sandboxes, and async WAL pipelines.'
+        path: 'Observation Desk / Analytics & Safety / Intra-Node Shards & Load',
+        title: 'Intra-Node Multi-Core Shards & Concurrency Telemetry',
+        desc: 'Monitor per-worker decoupled runtime planes, O(1) inverted symbol index pruning, latest-tick conflation backpressure, strategy sandboxes, and async WAL pipelines.'
     },
     'adm-wizard': {
         path: 'Admin Backend / Quick Start / Setup Guide',
@@ -247,18 +377,23 @@ const ADMIN_PAGE_META_EN = {
         title: 'Feishu / Telegram / Slack Webhook Alerts',
         desc: 'Push real-time mobile alerts whenever an emergency single-leg rollback, inventory skew, or risk circuit breaker occurs.'
     },
+    'adm-fleet': {
+        path: 'Admin Backend / Fleet & Governance / Worker Fleet & Strategy Scheduler',
+        title: 'v3.0 Distributed Worker Fleet & Strategy Placement Scheduler',
+        desc: 'Schedule strategies onto auto-registered arb-worker nodes via Latency-Affinity, Least-Loaded, or Manual Pinning with Fencing Lease Epochs, Graceful Node Drain, and Auto-Failover.'
+    },
     'adm-cluster': {
-        path: 'Admin Backend / Architecture & Permissions / Cluster & High-Concurrency Engine',
-        title: 'Partitioned Shard Runtime & 500+ Pair Stress Lab',
+        path: 'Admin Backend / Fleet & Governance / Intra-Node Shards & Stress Lab',
+        title: 'Intra-Worker Partitioned Shard Runtime & 500+ Pair Stress Lab',
         desc: 'Hot-resize consistent-hash worker shards, drill catch_unwind per-strategy panic isolation, and benchmark 500 pairs x 60 strategies x 25,000 burst ticks.'
     },
     'adm-users': {
-        path: 'Admin Backend / Architecture & Permissions / Roles & Accounts',
+        path: 'Admin Backend / Fleet & Governance / Roles & Accounts',
         title: '4-Tier RBAC Roles & Operator Accounts',
         desc: 'Enforce separation of duties across SuperAdmin, RiskOfficer, QuantOperator, and Viewer roles.'
     },
     'adm-system': {
-        path: 'Admin Backend / Architecture & Permissions / Config Backup & Audit Logs',
+        path: 'Admin Backend / Fleet & Governance / Config Backup & Audit Logs',
         title: 'Config Snapshot Rollback & Immutable Audit Trail',
         desc: 'Every configuration mutation is versioned in SQLite — roll back to any historical snapshot in one click.'
     }
@@ -266,7 +401,7 @@ const ADMIN_PAGE_META_EN = {
 
 const I18N = {
     zh: {
-        brand_sub: '多所分片高并发量化套利系统',
+        brand_sub: '分布式集群量化套利平台',
         portal_desk: '实时观测端',
         portal_admin: '系统管理后台',
         dg_overview: '总览与机会',
@@ -281,7 +416,8 @@ const I18N = {
         dg_analytics: '收益与安全',
         d_waterfall: '收益构成分析',
         d_shields: '安全保护与告警',
-        d_cluster: '集群分片与并发',
+        d_fleet: '执行节点集群拓扑',
+        d_cluster: '单节点分片与并发',
         g_start: '快速开始',
         m_wizard: '新手配置向导',
         g_ex: '交易所与行情',
@@ -298,13 +434,14 @@ const I18N = {
         g_risk: '风控与消息通知',
         m_risk: '风控限额设置',
         m_alerts: '消息通知设置',
-        g_sys: '架构与权限管理',
-        m_cluster: '集群分片与高并发引擎',
+        g_sys: '集群调度与权限',
+        m_fleet: '执行节点与策略调度',
+        m_cluster: '单节点分片与压测',
         m_users: '角色与账号权限',
         m_system: '配置备份与操作日志'
     },
     en: {
-        brand_sub: 'Partitioned Multi-CEX Arbitrage OS',
+        brand_sub: 'Distributed Multi-CEX Arbitrage OS',
         portal_desk: 'Observation Desk',
         portal_admin: 'Admin Backend',
         dg_overview: 'Overview & Signals',
@@ -319,7 +456,8 @@ const I18N = {
         dg_analytics: 'Analytics & Safety',
         d_waterfall: 'PnL Breakdown',
         d_shields: 'Safety Shields & Alerts',
-        d_cluster: 'Cluster Shards & Load',
+        d_fleet: 'Worker Fleet Topology',
+        d_cluster: 'Intra-Node Shards',
         g_start: 'Quick Start',
         m_wizard: 'Setup Guide',
         g_ex: 'Exchanges & Market Data',
@@ -336,8 +474,9 @@ const I18N = {
         g_risk: 'Risk & Notifications',
         m_risk: 'Risk Limits',
         m_alerts: 'Webhook Notifications',
-        g_sys: 'Architecture & Permissions',
-        m_cluster: 'Cluster & High-Concurrency Engine',
+        g_sys: 'Fleet & Governance',
+        m_fleet: 'Worker Fleet & Scheduler',
+        m_cluster: 'Intra-Node Shards & Lab',
         m_users: 'Roles & Accounts',
         m_system: 'Config Backup & Audit Logs'
     }
@@ -702,7 +841,20 @@ async function apiFetch(url, options = {}) {
         'X-Simulated-Role': simulatedRole,
         'X-Admin-Actor': simulatedRole
     }, options.headers || {});
-    const res = await fetch(url, Object.assign({}, options, { headers }));
+
+    const targetUrl = resolveBackendApiUrl(url);
+    let res;
+    try {
+        res = await fetch(targetUrl, Object.assign({}, options, { headers }));
+    } catch (networkErr) {
+        if (!/^https?:\/\//i.test(url) && targetUrl.startsWith(deskApiOrigin) && deskApiOrigin !== adminApiOrigin) {
+            deskApiFallbackToAdmin = true;
+            updateApiOriginBadge();
+            res = await fetch(`${adminApiOrigin}${url}`, Object.assign({}, options, { headers }));
+        } else {
+            throw networkErr;
+        }
+    }
     const data = await res.json().catch(() => ({}));
     if (!res.ok || data.ok === false) {
         throw new Error(data.error || data.message || `HTTP Error (${res.status})`);
@@ -796,6 +948,7 @@ function localizeSeverity(sev) {
 
 // Reversible static DOM translation dictionary for static labels, headers, buttons, options & callouts
 const CALLOUT_EN_MAP = [
+    ['商业级分布式管控与执行分离架构', '<strong>Commercial Distributed Control-Plane &amp; Autonomous Worker Architecture (v3.0):</strong> Standalone Frontend Web apps (Admin <code>:3000</code> &amp; Desk <code>:3001</code>) connect independently to <strong><code>Admin-API (:8080)</code></strong> and physically read-only <strong><code>Desk-API (:8081)</code></strong>, while pure headless <strong><code>arb-worker</code></strong> execution nodes auto-register heartbeats and measured exchange RTTs across regions. Built with 5 proactive safeguards: <strong>Monotonic Fencing Lease Epochs (Zero Split-Brain) + Exchange RTT Affinity Scheduling + Dynamic Risk Quota Slicing + Graceful Maintenance Drain + Automatic Dead-Node Failover</strong>, while keeping <code>0.1 &micro;s</code> lock-free multi-shard execution inside every worker!'],
     ['期现对冲稳健收息说明', '<strong>Delta-Neutral Cash &amp; Carry Guide:</strong> The engine buys Spot and shorts an equal notional of 1x Perpetual futures so price swings cancel out to zero, capturing 8h/4h funding payouts. If Liquidation Distance drops below <strong>15%</strong>, both legs automatically deleverage to prevent liquidation.'],
     ['欢迎使用套利系统管理后台', '<strong>Welcome to ArbitrageOS Admin Console!</strong> Complete just 3 steps to start automated multi-exchange arbitrage: ① Configure accounts &amp; fees in <strong>[Exchange Accounts]</strong> &rarr; ② Select active pairs, accounts &amp; depth in <strong>[Trading Pairs Rules]</strong> &rarr; ③ Enable or stage strategies in <strong>[Strategy Management]</strong>.'],
     ['银行级加密', '<strong>Security &amp; Gross-Up Note:</strong> You may bind multiple master or sub-accounts per exchange. API secrets are encrypted with <strong>AES-256-GCM</strong> at rest and never returned in plaintext. When BNB/OKB fee discount is unchecked, Spot Buy orders automatically gross up base quantity so net received coins match the short/sell leg.'],
@@ -804,11 +957,12 @@ const CALLOUT_EN_MAP = [
     ['核心配置页', '<strong>Core Routing Matrix:</strong> Govern <strong>which trading pairs are allowed, which exchange accounts trade each pair, and per-symbol market depth overrides</strong>. Use the toggle switch to enable/unsubscribe pairs on the fly, or click <strong>[Edit]</strong> to bind accounts and thresholds.'],
     ['为什么要用系统的跨所划转登记', '<strong>Why Use Protected Cross-Exchange Transfers?</strong> Spatial arbitrage eventually shifts USDT to Venue A and Coins to Venue B. Initiating transfers below: 1) Auto-selects the cheapest open blockchain on both venues (e.g., Arbitrum at $0.10 fee); 2) <strong>In-Flight NAV Protection:</strong> funds confirming on-chain remain counted in Protected Total NAV so withdrawals never false-trigger the Daily Drawdown Kill-Switch.'],
     ['什么是现货底仓保值对冲', '<strong>What Is Macro Spot Working-Inventory Hedging?</strong> Cross-exchange spatial arbitrage requires holding working BTC/ETH/SOL spot inventory ready to sell. Click <strong>[Sync 100% Base-Inventory Hedge]</strong> below to open matching 1x Perp shorts against your aggregate spot holdings — locking in USD principal value even if the crypto market drops 20%.'],
-    ['为什么跑 500 个币对', '<strong>How ArbitrageOS v2.0 Scales to 500+ Pairs &times; 100+ Strategies Without Monolith Bottlenecks:</strong> Built as a decoupled <strong>Multi-Crate Rust Workspace</strong> with <strong>4 Isolated Runtime Planes + O(1) FNV-1a Inverted Symbol Index + Consistent-Hash Partitioned Shards + Latest-Tick Conflation Mailboxes + Per-Strategy <code>catch_unwind</code> Fault Sandboxes + Async Write-Behind WAL Batching + Zero-Lock RCU UI Snapshots</strong>. Run all-in-one or split horizontally via <code>--role md-gateway | strategy-shard | oms-executor | control-plane</code>.']
+    ['为什么跑 500 个币对', '<strong>How ArbitrageOS Scales to 500+ Pairs &times; 100+ Strategies Inside Each Worker Node:</strong> Every <code>arb-worker</code> runs a decoupled <strong>Multi-Crate Rust Runtime</strong> with <strong>4 Isolated Planes + O(1) FNV-1a Inverted Symbol Index + Consistent-Hash Partitioned Shards + Latest-Tick Conflation Mailboxes + Per-Strategy <code>catch_unwind</code> Fault Sandboxes + Async Write-Behind WAL Batching</strong>.']
 ];
 
 const STATIC_ATTR_EN = {
     '当前登录角色权限': 'Active RBAC Role',
+    '点击配置独立后端 Control-API / Desk-API 地址': 'Click to configure separated Control-API / Desk-API endpoint',
     '按币种搜索 (如 BTC、ETH、SOL)...': 'Filter by pair (e.g. BTC, ETH, SOL)...',
     '搜索币对或交易所 (如 ETH、OKX)...': 'Search pair or exchange (e.g. ETH, OKX)...',
     '搜索币对，例如 BTC 或 ARB...': 'Search pair (e.g. BTC or ARB)...',
@@ -1249,14 +1403,61 @@ const STATIC_TEXT_EN = {
     '3. 期现套利吃利息': '3. Funding Carry',
     '4. 单所三角套利': '4. Triangular Cycle',
     '5. 平衡仓位与刷VIP': '5. Rebalance & VIP',
-    '看明白了，关闭': 'Got It, Close'
+    '看明白了，关闭': 'Got It, Close',
+    // v3.0 Distributed Worker Fleet & Strategy Scheduler static strings
+    '在线 arb-worker 交易节点': 'Online arb-worker Execution Nodes',
+    '自动心跳上报': 'Auto Heartbeat',
+    '防脑裂租约锁与自动漂移': 'Split-Brain Fencing Lease & Auto-Failover',
+    '自动故障转移已开启': 'Auto-Failover Enabled',
+    '自动故障转移已关闭': 'Auto-Failover Disabled',
+    '单调递增 Lease Epoch 杜绝断网双节点重复发单': 'Monotonic Lease Epoch mathematically prevents duplicate orders during partitions',
+    '跨节点全局敞口配额使用': 'Cluster-Wide Sliced Exposure Quota Usage',
+    '额度动态切分': 'Dynamic Quota Slicing',
+    '各机房 arb-worker 执行节点实时心跳、交易所网络延迟与承载策略': 'Multi-Region arb-worker Nodes: Heartbeats, Exchange RTTs & Leased Strategies',
+    '去管理后台分配策略到节点 →': 'Schedule Strategies onto Workers →',
+    '执行节点 ID / 机房': 'Worker Node ID / Region',
+    '状态': 'Status',
+    '防脑裂租约代次': 'Fencing Epoch',
+    '各交易所实测 RTT 延迟': 'Measured Exchange RTTs',
+    'CPU / 分片核': 'CPU / Shards',
+    '分摊敞口配额': 'Sliced Exposure Cap',
+    '当前承载策略实例': 'Leased Strategy Instances',
+    '成交 / 净盈亏': 'Fills / Net PnL',
+    '最近节点故障自动漂移与策略热迁移记录': 'Recent Dead-Node Auto-Failover & Live Strategy Migration Trail',
+    '发生时间': 'Timestamp',
+    '原执行节点 → 新接管节点': 'Source Worker → Target Worker',
+    '新租约代次': 'New Fencing Epoch',
+    '迁移触发原因': 'Trigger Reason',
+    '一、已注册在线 arb-worker 交易执行节点集群': '1. Registered Autonomous arb-worker Execution Fleet',
+    '开启节点宕机自动故障漂移 (Auto-Failover · 10s 租约锁)': 'Enable Dead-Node Auto-Failover (10s Fencing Lease TTL)',
+    '节点 ID / 所在机房': 'Worker ID / Region & Zone',
+    '监听地址': 'Endpoint',
+    '节点状态': 'Node Status',
+    '租约代次': 'Lease Epoch',
+    '交易所实测 RTT 延迟': 'Measured Exchange RTT Probes',
+    'CPU / 内存 / 分片': 'CPU / RAM / Shards',
+    '动态切分敞口上限': 'Sliced Exposure Quota',
+    '已分配策略数': 'Leased Strategies',
+    '节点运维与容灾演练': 'Maintenance Drain & Failover Drill',
+    '二、策略 → 执行节点可视化分配与热迁移调度表': '2. Strategy → Worker Placement & Live Migration Matrix',
+    '可指定任意策略固定跑在某台机器上，或交由系统按「离目标交易所延迟最低 / 负载最轻」自动分配': 'Pin any strategy to a specific host or auto-schedule via Lowest Exchange RTT Affinity / Least-Loaded balancing',
+    '主亲和交易所': 'Primary Venue Affinity',
+    '当前运行节点': 'Active Leased Worker',
+    '防脑裂租约 Epoch': 'Fencing Lease Epoch',
+    '选择分配调度策略': 'Placement Policy',
+    '指定目标执行节点': 'Target Execution Worker',
+    '三、节点宕机自动漂移与在线热迁移审计流水': '3. Immutable Auto-Failover & Live Lease Migration Audit Log',
+    '策略实例': 'Strategy Instance',
+    '迁出节点 → 接管节点': 'Evicted / Drained → New Owner',
+    '新 Fencing Epoch': 'New Fencing Epoch',
+    '触发原因': 'Migration Trigger'
 };
 
 function applyStaticDomTranslation() {
     document.documentElement.lang = isEn() ? 'en' : 'zh-CN';
     document.title = isEn()
-        ? 'ArbitrageOS v1.0 — Multi-CEX Arbitrage Observation Desk & Enterprise Admin Console'
-        : 'ArbitrageOS v1.0 — 量化套利实时观测端 & 企业级后台管理系统';
+        ? 'ArbitrageOS v3.0 — Separated Observation Desk & Distributed Worker Fleet Admin Console'
+        : 'ArbitrageOS v3.0 — 前后端分离量化观测端 & 分布式节点调度后台';
 
     // 1. Translate callout banners cleanly while preserving HTML formatting
     document.querySelectorAll('.help-callout').forEach(el => {
@@ -1377,7 +1578,9 @@ function setAttrDim(val) {
 }
 
 function switchPortal(portal) {
+    const prevOrigin = activePortalApiOrigin();
     currentPortal = portal;
+    updateApiOriginBadge();
     const shell = document.getElementById('app-shell');
     const deskNav = document.getElementById('nav-portal-desk');
     const admNav = document.getElementById('nav-portal-admin');
@@ -1413,6 +1616,10 @@ function switchPortal(portal) {
         if (window.history && window.location.pathname !== '/desk') {
             window.history.replaceState({}, '', '/desk');
         }
+    }
+
+    if (activeWs && activePortalApiOrigin() !== prevOrigin) {
+        try { activeWs.close(); } catch (_) {}
     }
 }
 
@@ -1599,6 +1806,7 @@ function renderGlobalChrome(s) {
     const st = s.stats;
     const rk = s.risk;
 
+    updateApiOriginBadge();
     setText('side-cfg-ver', `v${st.config_version}`);
     setText('side-ws-saved', `${s.subscriptions.bandwidth_saved_pct}% (${s.subscriptions.active_topics_count}${t('流', ' streams')})`);
     setText('side-uptime', `${st.uptime_secs}s`);
@@ -1621,6 +1829,10 @@ function renderGlobalChrome(s) {
     setText('badge-instances', s.instances.length);
     if (s.cluster) {
         setText('badge-shards', s.cluster.worker_shards_count);
+    }
+    if (s.fleet) {
+        setText('badge-workers', s.fleet.online_workers_count);
+        setText('badge-adm-workers', s.fleet.online_workers_count);
     }
 
     setText('badge-alerts', st.unacknowledged_alerts_count);
@@ -1713,7 +1925,7 @@ function renderOverviewKpis(s) {
     setClass('tag-dd-safe', `tag ${ddPct < 50 ? 'tag-positive' : (ddPct < 80 ? 'tag-warning' : 'tag-negative')}`);
 }
 
-// Render ONLY the currently visible view-pane instead of rebuilding all 23 hidden pages
+// Render ONLY the currently visible view-pane instead of rebuilding all 25 hidden pages
 function renderActiveView(s) {
     const st = s.stats;
     switch (currentView) {
@@ -1744,6 +1956,9 @@ function renderActiveView(s) {
         case 'desk-shields':
             renderShieldsAndAlerts(s.risk, s.alerts);
             break;
+        case 'desk-fleet':
+            renderDeskFleetView(s.fleet);
+            break;
         case 'desk-cluster':
             renderDeskClusterView(s.cluster);
             break;
@@ -1762,6 +1977,9 @@ function renderActiveView(s) {
         case 'adm-treasury':
         case 'adm-hedge':
             renderTreasuryView(s.treasury);
+            break;
+        case 'adm-fleet':
+            renderAdminFleetView(s.fleet);
             break;
         case 'adm-cluster':
             renderAdminClusterView(s.cluster);
@@ -3114,27 +3332,308 @@ function scheduleWsRawUpdate(rawJson) {
     }
 }
 
+// ================= v3.0 DISTRIBUTED WORKER FLEET, FENCING LEASES & STRATEGY SCHEDULER =================
+
+function workerStatusBadge(status) {
+    if (status === 'online') {
+        return `<span class="tag tag-positive">${t('在线运行', 'ONLINE')}</span>`;
+    }
+    if (status === 'draining') {
+        return `<span class="tag tag-warning">${t('优雅排空中', 'DRAINING')}</span>`;
+    }
+    if (status === 'drained') {
+        return `<span class="tag tag-warning">${t('已安全排空', 'DRAINED')}</span>`;
+    }
+    return `<span class="tag tag-negative">${t('失联已隔离', 'OFFLINE (FENCED)')}</span>`;
+}
+
+function formatVenueRttBadges(probes) {
+    if (!probes || probes.length === 0) return '<span class="muted">--</span>';
+    const sorted = [...probes].sort((a, b) => a.rtt_ms - b.rtt_ms);
+    const minRtt = sorted[0]?.rtt_ms ?? 9999;
+    return probes.map(p => {
+        const cls = p.rtt_ms === minRtt ? 'tag-positive' : 'tag';
+        return `<span class="tag ${cls} mono" style="margin-right:4px;">${String(p.exchange).toUpperCase()} ${p.rtt_ms}ms</span>`;
+    }).join('');
+}
+
+function renderFailoverRows(events) {
+    if (!events || events.length === 0) {
+        return `<tr><td colspan="5" class="muted">${t('集群运行平稳，暂无节点故障漂移或策略迁移记录', 'Fleet healthy — no failover or lease migration events recorded yet')}</td></tr>`;
+    }
+    return events.map(ev => `
+        <tr>
+            <td class="mono muted">${fmtTime(ev.timestamp_ms)}</td>
+            <td><strong>${localizeName(ev.strategy_name)}</strong><div class="mono muted" style="font-size:11px;">${ev.instance_id}</div></td>
+            <td class="mono"><span class="neg">${ev.from_node_id}</span> &rarr; <span class="pos"><strong>${ev.to_node_id}</strong></span></td>
+            <td class="num mono cyan-text"><strong>epoch #${ev.new_lease_epoch}</strong></td>
+            <td>${ev.trigger_reason}</td>
+        </tr>
+    `).join('');
+}
+
+function renderDeskFleetView(fl) {
+    if (!fl) return;
+    setText('desk-fl-online', t(`${fl.online_workers_count} 台在线`, `${fl.online_workers_count} Online`));
+    setText('desk-fl-sub', t(
+        `排空维护: ${fl.draining_workers_count} · 离线已隔离: ${fl.offline_workers_count}`,
+        `Draining: ${fl.draining_workers_count} · Offline Fenced: ${fl.offline_workers_count}`
+    ));
+    setText('desk-fl-fo-badge', fl.auto_failover_enabled
+        ? t('自动故障转移已开启', 'Auto-Failover Enabled')
+        : t('自动故障转移已关闭', 'Auto-Failover Disabled'));
+    setClass('desk-fl-fo-badge', `tag ${fl.auto_failover_enabled ? 'tag-cyan' : 'tag-warning'}`);
+    setText('desk-fl-ttl', t(`${(fl.lease_ttl_ms / 1000).toFixed(1)}s 租约`, `${(fl.lease_ttl_ms / 1000).toFixed(1)}s Lease`));
+    setText('desk-fl-exp', `$${fmtNum(fl.cluster_exposure_used_usd, 0)} / $${fmtNum(fl.cluster_exposure_limit_usd, 0)}`);
+    setText('desk-fl-api', t(
+        `观测端只读接口: ${formatHostShort(activePortalApiOrigin())}`,
+        `Read-Only Desk-API: ${formatHostShort(activePortalApiOrigin())}`
+    ));
+
+    const leaseByInst = new Map((fl.assignments || []).map(a => [a.instance_id, a]));
+
+    setHtml('desk-fleet-nodes-tbody', (fl.nodes || []).map(n => {
+        const pnl = Number(n.realized_pnl_usd || 0);
+        const stratTags = (n.assigned_instance_ids || []).map(id => {
+            const l = leaseByInst.get(id);
+            const label = l ? localizeName(l.strategy_name) : id;
+            return `<span class="tag tag-cyan" style="margin:2px;">${label}</span>`;
+        }).join('') || `<span class="muted">${t('空闲待命', 'Standby')}</span>`;
+
+        return `<tr>
+            <td>
+                <strong class="mono cyan-text">${n.node_id}</strong>
+                <div class="muted" style="font-size:11px;">${n.region} / ${n.zone} · ${n.listen_addr}</div>
+            </td>
+            <td>${workerStatusBadge(n.status)}</td>
+            <td class="num mono">epoch #${n.lease_epoch}</td>
+            <td>${formatVenueRttBadges(n.venue_latencies)}</td>
+            <td class="num mono">${n.cpu_usage_pct}% / ${n.worker_shards} ${t('核', 'sh')}</td>
+            <td class="num mono">$${fmtNum(n.risk_quota?.allocated_exposure_quota_usd || 0, 0)}</td>
+            <td>${stratTags}</td>
+            <td class="num ${pnl >= 0 ? 'pos' : 'neg'}">
+                <strong>${n.fills_total}</strong> · ${pnl >= 0 ? '+' : ''}$${fmtNum(pnl, 2)}
+            </td>
+        </tr>`;
+    }).join('') || `<tr><td colspan="8" class="muted">${t('正在等待 arb-worker 节点心跳注册...', 'Waiting for arb-worker nodes to register...')}</td></tr>`);
+
+    setHtml('desk-fleet-failovers-tbody', renderFailoverRows(fl.recent_failovers));
+}
+
+function renderAdminFleetView(fl) {
+    if (!fl) return;
+    setText('adm-fleet-summary-meta', t(
+        `在线: ${fl.online_workers_count} 台 · 排空: ${fl.draining_workers_count} 台 · 失联隔离: ${fl.offline_workers_count} 台 · 管控接口 ${formatHostShort(adminApiOrigin)} / 观测只读接口 ${formatHostShort(deskApiOrigin)}`,
+        `Online: ${fl.online_workers_count} · Draining: ${fl.draining_workers_count} · Offline: ${fl.offline_workers_count} · Admin-API ${formatHostShort(adminApiOrigin)} / Desk-API ${formatHostShort(deskApiOrigin)}`
+    ));
+
+    const chkFo = document.getElementById('chk-auto-failover');
+    if (chkFo && document.activeElement !== chkFo) {
+        chkFo.checked = Boolean(fl.auto_failover_enabled);
+    }
+
+    setHtml('adm-fleet-nodes-tbody', (fl.nodes || []).map(n => {
+        const pnl = Number(n.realized_pnl_usd || 0);
+        let opsHtml = '';
+        if (n.status === 'online') {
+            opsHtml =
+                `<button class="btn btn-xs" onclick="toggleWorkerDrain('${n.node_id}', true)">${t('优雅排空维护', 'Graceful Drain')}</button> ` +
+                `<button class="btn btn-xs btn-danger" onclick="triggerNodeFailoverDrill('${n.node_id}')">${t('模拟宕机漂移', 'Crash Drill')}</button>`;
+        } else {
+            opsHtml =
+                `<button class="btn btn-xs btn-admin" onclick="toggleWorkerDrain('${n.node_id}', false)">${t('恢复上线接单', 'Resume Online')}</button>`;
+        }
+
+        return `<tr>
+            <td>
+                <strong class="mono cyan-text">${n.node_id}</strong>
+                <div class="muted" style="font-size:11px;">${n.region} (${n.zone}) · v${n.binary_version}</div>
+            </td>
+            <td class="mono muted">${n.listen_addr}</td>
+            <td>${workerStatusBadge(n.status)}</td>
+            <td class="num mono">epoch #${n.lease_epoch}</td>
+            <td>${formatVenueRttBadges(n.venue_latencies)}</td>
+            <td class="num mono">${n.cpu_usage_pct}% / ${n.memory_mb}MB / ${n.worker_shards}sh</td>
+            <td class="num mono">$${fmtNum(n.risk_quota?.allocated_exposure_quota_usd || 0, 0)}</td>
+            <td><span class="tag tag-cyan">${(n.assigned_instance_ids || []).length} ${t('个策略', 'strats')}</span></td>
+            <td class="num ${pnl >= 0 ? 'pos' : 'neg'}"><strong>${n.fills_total}</strong> / ${pnl >= 0 ? '+' : ''}$${fmtNum(pnl, 2)}</td>
+            <td><div style="display:flex;gap:6px;flex-wrap:wrap;">${opsHtml}</div></td>
+        </tr>`;
+    }).join('') || `<tr><td colspan="10" class="muted">${t('暂无已注册的 arb-worker 执行节点', 'No arb-worker execution nodes registered yet')}</td></tr>`);
+
+    // Preserve active dropdown selection while operator is interacting with placement controls
+    const assignBody = document.getElementById('adm-fleet-assign-tbody');
+    const editingAssign = assignBody && assignBody.contains(document.activeElement);
+    if (!editingAssign) {
+        const nodes = fl.nodes || [];
+        setHtml('adm-fleet-assign-tbody', (fl.assignments || []).map(a => {
+            const curNode = a.assigned_node_id
+                ? `<span class="tag tag-positive mono">${a.assigned_node_id}</span>`
+                : `<span class="tag tag-warning">${t('等待在线节点', 'Pending Worker')}</span>`;
+            const selectedTarget = a.pinned_node_id || a.assigned_node_id || (nodes[0]?.node_id || '');
+            const nodeOptions = nodes.map(n => {
+                const stMark = n.status === 'online' ? '' : ` [${n.status.toUpperCase()}]`;
+                return `<option value="${n.node_id}" ${n.node_id === selectedTarget ? 'selected' : ''}>${n.node_id} (${n.region})${stMark}</option>`;
+            }).join('');
+
+            return `<tr>
+                <td>
+                    <strong>${localizeName(a.strategy_name)}</strong>
+                    <div class="muted" style="font-size:11px;">${stageLabel(a.stage_key)} · ${(a.symbols || []).join(', ')}</div>
+                </td>
+                <td><span class="tag tag-cyan mono">${String(a.primary_venue_affinity).toUpperCase()}</span></td>
+                <td>${curNode}</td>
+                <td class="num mono cyan-text"><strong>epoch #${a.lease_epoch}</strong></td>
+                <td>
+                    <select id="sel-pol-${a.instance_id}" class="role-select" onchange="onPlacementPolicyChange('${a.instance_id}')">
+                        <option value="latency_affinity" ${a.placement_policy === 'latency_affinity' ? 'selected' : ''}>${t('按交易所最低延迟自动亲和', 'Auto: Lowest Exchange RTT')}</option>
+                        <option value="least_loaded" ${a.placement_policy === 'least_loaded' ? 'selected' : ''}>${t('按节点最低负载自动均衡', 'Auto: Least-Loaded Worker')}</option>
+                        <option value="manual_pin" ${a.placement_policy === 'manual_pin' ? 'selected' : ''}>${t('手动固定到指定执行节点', 'Manual: Pin to Specific Node')}</option>
+                    </select>
+                </td>
+                <td>
+                    <select id="sel-node-${a.instance_id}" class="role-select" ${a.placement_policy !== 'manual_pin' ? 'disabled' : ''}>
+                        ${nodeOptions}
+                    </select>
+                </td>
+                <td>
+                    <button class="btn btn-xs btn-admin" onclick="applyStrategyPlacement('${a.instance_id}')">${t('应用调度 / 热迁移', 'Apply / Migrate')}</button>
+                </td>
+            </tr>`;
+        }).join(''));
+    }
+
+    setHtml('adm-fleet-failovers-tbody', renderFailoverRows(fl.recent_failovers));
+}
+
+function onPlacementPolicyChange(instanceId) {
+    const polSel = document.getElementById(`sel-pol-${instanceId}`);
+    const nodeSel = document.getElementById(`sel-node-${instanceId}`);
+    if (polSel && nodeSel) {
+        nodeSel.disabled = polSel.value !== 'manual_pin';
+    }
+}
+
+async function applyStrategyPlacement(instanceId) {
+    try {
+        const placement_policy = document.getElementById(`sel-pol-${instanceId}`)?.value || 'latency_affinity';
+        const targetVal = document.getElementById(`sel-node-${instanceId}`)?.value || null;
+        const payload = {
+            instance_id: instanceId,
+            placement_policy,
+            target_node_id: placement_policy === 'manual_pin' ? targetVal : null
+        };
+        const r = await apiFetch('/api/admin/fleet/assign', {
+            method: 'POST',
+            body: JSON.stringify(payload)
+        });
+        if (document.activeElement && typeof document.activeElement.blur === 'function') {
+            document.activeElement.blur();
+        }
+        if (latestState && r.fleet) latestState.fleet = r.fleet;
+        renderAdminFleetView(r.fleet);
+        showToast(t(
+            `调度生效：策略已热迁移至节点 ${r.lease.assigned_node_id || '待定'}（新租约 epoch #${r.lease.lease_epoch}）`,
+            `Scheduled: Strategy migrated to ${r.lease.assigned_node_id || 'pending'} (Fencing epoch #${r.lease.lease_epoch})`
+        ));
+    } catch (e) { showToast(e.message, true); }
+}
+
+async function toggleWorkerDrain(nodeId, drain) {
+    try {
+        const r = await apiFetch(`/api/admin/fleet/nodes/${encodeURIComponent(nodeId)}/drain`, {
+            method: 'POST',
+            body: JSON.stringify({ drain })
+        });
+        if (latestState && r.fleet) latestState.fleet = r.fleet;
+        renderAdminFleetView(r.fleet);
+        const migratedCount = (r.migrated_events || []).length;
+        showToast(drain
+            ? t(`节点 ${nodeId} 已进入优雅排空，${migratedCount} 个策略已零中断迁移至健康节点`, `Node ${nodeId} draining — migrated ${migratedCount} strategies seamlessly`)
+            : t(`节点 ${nodeId} 已恢复上线接单并参与自动亲和调度`, `Node ${nodeId} resumed ONLINE and rejoined fleet scheduling`));
+    } catch (e) { showToast(e.message, true); }
+}
+
+async function triggerNodeFailoverDrill(nodeId) {
+    try {
+        const r = await apiFetch(`/api/admin/fleet/nodes/${encodeURIComponent(nodeId)}/failover-drill`, {
+            method: 'POST'
+        });
+        if (latestState && r.fleet) latestState.fleet = r.fleet;
+        renderAdminFleetView(r.fleet);
+        const migratedCount = (r.migrated_events || []).length;
+        showToast(t(
+            `宕机防脑裂演练完成：已吊销 ${nodeId} 旧租约并递增 Epoch，${migratedCount} 个策略自动漂移至存活节点！`,
+            `Crash failover drill passed: fenced stale epoch on ${nodeId} and migrated ${migratedCount} strategies to surviving workers!`
+        ));
+    } catch (e) { showToast(e.message, true); }
+}
+
+async function saveFleetFailoverPolicy() {
+    try {
+        const auto_failover_enabled = Boolean(document.getElementById('chk-auto-failover')?.checked);
+        const lease_ttl_ms = latestState?.fleet?.lease_ttl_ms || 10000;
+        const heartbeat_timeout_ms = latestState?.fleet?.heartbeat_timeout_ms || 6000;
+        const r = await apiFetch('/api/admin/fleet/policy', {
+            method: 'PUT',
+            body: JSON.stringify({ auto_failover_enabled, lease_ttl_ms, heartbeat_timeout_ms })
+        });
+        if (latestState && r.fleet) latestState.fleet = r.fleet;
+        renderAdminFleetView(r.fleet);
+        showToast(auto_failover_enabled
+            ? t('已开启节点失联自动故障漂移与防脑裂租约锁', 'Enabled dead-node auto-failover & split-brain lease fencing')
+            : t('已暂停节点失联自动漂移（保留当前固定绑定）', 'Paused dead-node auto-failover'));
+    } catch (e) { showToast(e.message, true); }
+}
+
+let wsReconnectTimer = null;
+
 function connectWebSocket() {
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+    if (wsReconnectTimer) {
+        clearTimeout(wsReconnectTimer);
+        wsReconnectTimer = null;
+    }
+    const targetHttpOrigin = activePortalApiOrigin();
+    const wsUrl = `${targetHttpOrigin.replace(/^http/i, 'ws')}/ws`;
+    let openedOnce = false;
+    let ws;
+    try {
+        ws = new WebSocket(wsUrl);
+    } catch (_) {
+        wsReconnectTimer = setTimeout(connectWebSocket, 1500);
+        return;
+    }
+    activeWs = ws;
 
     ws.onopen = () => {
+        openedOnce = true;
         wsConnected = true;
         updateWsBadgeText();
+        updateApiOriginBadge();
     };
     ws.onmessage = ev => {
         scheduleWsRawUpdate(ev.data);
     };
     ws.onclose = () => {
+        if (activeWs === ws) {
+            activeWs = null;
+        }
         wsConnected = false;
         updateWsBadgeText();
-        setTimeout(connectWebSocket, 1500);
+        if (!openedOnce && currentPortal === 'desk' && !deskApiFallbackToAdmin && deskApiOrigin !== adminApiOrigin) {
+            deskApiFallbackToAdmin = true;
+            updateApiOriginBadge();
+            wsReconnectTimer = setTimeout(connectWebSocket, 250);
+            return;
+        }
+        wsReconnectTimer = setTimeout(connectWebSocket, 1500);
     };
 }
 
 window.addEventListener('DOMContentLoaded', async () => {
     const roleSel = document.getElementById('rbac-role-select');
     if (roleSel) roleSel.value = simulatedRole;
+    updateApiOriginBadge();
     applyAppearance();
     applyLanguage();
     switchPortal(currentPortal);

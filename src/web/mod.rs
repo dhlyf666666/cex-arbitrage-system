@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
-use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{Html, IntoResponse};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use rust_decimal_macros::dec;
@@ -19,10 +19,6 @@ use crate::engine::ArbitrageEngine;
 use crate::market::simulator::InjectedScenario;
 use crate::types::{ExchangeId, StrategyKind};
 use crate::web::admin::require_mutation_session;
-
-const INDEX_HTML: &str = include_str!("../../web/index.html");
-const STYLES_CSS: &str = include_str!("../../web/styles.css");
-const APP_JS: &str = include_str!("../../web/app.js");
 
 #[derive(Debug, Deserialize)]
 pub struct PauseRequest {
@@ -52,19 +48,35 @@ pub struct ControlAck {
     pub message: String,
 }
 
+/// Builds the physically isolated **Read-Only Observation `Desk-API` Router** (default `:8081`).
+/// Zero admin, secret, or order-mutation endpoints are mounted on this surface so it can be
+/// safely exposed to trading-floor dashboards without VPN elevation.
+pub fn build_desk_readonly_router(engine: ArbitrageEngine) -> Router {
+    Router::new()
+        .route("/", get(api_desk_discovery))
+        .route("/ws", get(ws_handler))
+        .route("/metrics", get(enterprise::prometheus_metrics))
+        .route("/api/health", get(api_health))
+        .route("/api/state", get(api_state))
+        .route("/api/desk/state", get(api_state))
+        .route("/api/desk/fleet", get(enterprise::get_desk_fleet_readonly))
+        .layer(CorsLayer::permissive())
+        .with_state(engine)
+}
+
+/// Builds the **Enterprise `Admin-API` & Cluster Fleet Coordinator Router** (default `:8080`).
+/// Pure JSON/WS API service — completely decoupled from the standalone `frontend/` web apps.
 pub fn build_router(engine: ArbitrageEngine) -> Router {
     Router::new()
-        // Dual-Portal Frontend entrypoints (/desk Trading Desk & /admin Control Console)
-        .route("/", get(serve_index))
-        .route("/desk", get(serve_index))
-        .route("/admin", get(serve_index))
-        .route("/styles.css", get(serve_css))
-        .route("/app.js", get(serve_js))
+        // Pure API Service Discovery Manifest (Frontend apps live independently in `frontend/`)
+        .route("/", get(api_control_discovery))
         .route("/ws", get(ws_handler))
         // Observability & Prometheus OpenMetrics
         .route("/metrics", get(enterprise::prometheus_metrics))
         .route("/api/health", get(api_health))
         .route("/api/state", get(api_state))
+        .route("/api/desk/state", get(api_state))
+        .route("/api/desk/fleet", get(enterprise::get_desk_fleet_readonly))
         // RBAC Auth & Session
         .route("/api/auth/status", get(admin::api_auth_status))
         .route("/api/auth/login", post(enterprise::api_login))
@@ -77,7 +89,38 @@ pub fn build_router(engine: ArbitrageEngine) -> Router {
         .route("/api/control/strategy", post(api_toggle_strategy))
         .route("/api/control/circuit-breaker", post(api_circuit_breaker))
         .route("/api/sim/inject", post(api_sim_inject))
-        // v1.0 Enterprise Domain APIs
+        // v3.0 Distributed Worker Fleet & Strategy Placement Scheduler APIs
+        .route("/api/admin/fleet", get(enterprise::get_admin_fleet))
+        .route(
+            "/api/admin/fleet/assign",
+            post(enterprise::assign_strategy_to_worker),
+        )
+        .route(
+            "/api/admin/fleet/nodes/:id/drain",
+            post(enterprise::drain_or_resume_worker_node),
+        )
+        .route(
+            "/api/admin/fleet/nodes/:id/failover-drill",
+            post(enterprise::trigger_worker_failover_drill),
+        )
+        .route(
+            "/api/admin/fleet/policy",
+            put(enterprise::update_fleet_policy_api),
+        )
+        // Internal Worker <-> Control-Plane Authenticated RPC
+        .route(
+            "/api/v1/cluster/internal/register",
+            post(enterprise::internal_worker_register),
+        )
+        .route(
+            "/api/v1/cluster/internal/heartbeat",
+            post(enterprise::internal_worker_heartbeat),
+        )
+        .route(
+            "/api/v1/cluster/internal/telemetry",
+            post(enterprise::internal_worker_telemetry),
+        )
+        // Enterprise Domain APIs
         .route(
             "/api/admin/accounts",
             get(enterprise::list_accounts).put(enterprise::upsert_account),
@@ -248,32 +291,43 @@ pub fn build_router(engine: ArbitrageEngine) -> Router {
         .with_state(engine)
 }
 
-async fn serve_index() -> Html<&'static str> {
-    Html(INDEX_HTML)
+async fn api_control_discovery(State(engine): State<ArbitrageEngine>) -> impl IntoResponse {
+    let fleet = engine.fleet.snapshot(&engine);
+    Json(json!({
+        "service": "arb-control-api",
+        "version": "3.0.0",
+        "architecture": "decoupled-frontend-backend + autonomous-worker-fleet",
+        "online_workers": fleet.online_workers_count,
+        "separated_frontends": {
+            "admin_web_console": "http://127.0.0.1:3000",
+            "desk_observation_web": "http://127.0.0.1:3001"
+        },
+        "api_surfaces": {
+            "admin_api": fleet.admin_api_origin,
+            "desk_readonly_api": fleet.desk_api_origin,
+            "worker_internal_rpc": "/api/v1/cluster/internal/*"
+        }
+    }))
 }
 
-async fn serve_css() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-        STYLES_CSS,
-    )
-}
-
-async fn serve_js() -> impl IntoResponse {
-    (
-        [(
-            header::CONTENT_TYPE,
-            "application/javascript; charset=utf-8",
-        )],
-        APP_JS,
-    )
+async fn api_desk_discovery(State(engine): State<ArbitrageEngine>) -> impl IntoResponse {
+    Json(json!({
+        "service": "arb-desk-api",
+        "version": "3.0.0",
+        "read_only": true,
+        "surface": "strictly-read-only-telemetry",
+        "online_workers": engine.fleet.online_worker_count(),
+        "endpoints": ["/api/health", "/api/desk/state", "/api/desk/fleet", "/ws", "/metrics"]
+    }))
 }
 
 async fn api_health(State(engine): State<ArbitrageEngine>) -> impl IntoResponse {
     let cfg = engine.config_mgr.get();
     Json(json!({
         "status": "ok",
-        "service": "cex-arbitrage-system",
+        "service": "arb-control-api",
+        "version": "3.0.0",
+        "online_workers": engine.fleet.online_worker_count(),
         "config_version": engine.config_mgr.version(),
         "execution_mode": cfg.execution_mode,
         "feed_mode": cfg.feed_mode,
