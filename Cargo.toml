@@ -4,8 +4,6 @@ members = [
     "crates/arb-types",
     "crates/arb-runtime",
     "crates/arb-admin-api",
-    "crates/arb-desk-api",
-    "crates/arb-worker",
 ]
 resolver = "2"
 
@@ -15,7 +13,7 @@ version = "4.0.0"
 edition = "2021"
 authors = ["dhlyf666666"]
 license = "MIT"
-description = "ArbitrageOS v4.0 — Physically Separated 5-Service Commercial CEX Arbitrage Platform (Standalone Admin-Web, Desk-Web, arb-admin-api, arb-desk-api, and Autonomous Fencing-Leased arb-worker Fleet)."
+description = "ArbitrageOS Core Quant Engine & Admin Control-Plane (arb-admin-api :8080) — Part of the 5-Repository Commercial ArbitrageOS Polyrepo Suite."
 repository = "https://github.com/dhlyf666666/cex-arbitrage-system"
 
 [dependencies]

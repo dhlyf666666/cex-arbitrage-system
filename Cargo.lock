@@ -139,31 +139,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "arb-desk-api"
-version = "4.0.0"
-dependencies = [
- "anyhow",
- "arb-runtime",
- "axum",
- "cex-arbitrage-system",
- "chrono",
- "clap",
- "dashmap",
- "dotenvy",
- "hex",
- "parking_lot",
- "rand 0.8.8",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "tower-http 0.5.2",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
 name = "arb-runtime"
 version = "2.0.0"
 dependencies = [
@@ -185,21 +160,6 @@ dependencies = [
  "rust_decimal_macros",
  "serde",
  "uuid",
-]
-
-[[package]]
-name = "arb-worker"
-version = "4.0.0"
-dependencies = [
- "anyhow",
- "arb-types",
- "axum",
- "cex-arbitrage-system",
- "clap",
- "serde_json",
- "tokio",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

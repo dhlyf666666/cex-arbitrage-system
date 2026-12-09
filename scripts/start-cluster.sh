@@ -6,27 +6,53 @@ if [[ -d "$HOME/.cargo/bin" ]]; then
     export PATH="$HOME/.cargo/bin:$PATH"
 fi
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT_DIR"
+CORE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PARENT_DIR="$(cd "$CORE_DIR/.." && pwd)"
 
-PID_FILE="$ROOT_DIR/.cluster-pids"
-LOG_DIR="$ROOT_DIR/logs"
+WORKER_DIR="${ARB_WORKER_REPO_DIR:-$PARENT_DIR/cex-arbitrage-worker}"
+DESK_API_DIR="${ARB_DESK_API_REPO_DIR:-$PARENT_DIR/cex-arbitrage-desk-api}"
+ADMIN_WEB_DIR="${ARB_ADMIN_WEB_REPO_DIR:-$PARENT_DIR/cex-arbitrage-admin-web}"
+DESK_WEB_DIR="${ARB_DESK_WEB_REPO_DIR:-$PARENT_DIR/cex-arbitrage-desk-web}"
+
+PID_FILE="$CORE_DIR/.cluster-pids"
+LOG_DIR="$CORE_DIR/logs"
 mkdir -p "$LOG_DIR"
 
 if [[ -f "$PID_FILE" ]]; then
-    echo "[ArbitrageOS v4.0] Stopping previous cluster processes..."
-    "$ROOT_DIR/scripts/stop-cluster.sh" || true
+    echo "[ArbitrageOS v4.0 Suite] Stopping previous cluster processes..."
+    "$CORE_DIR/scripts/stop-cluster.sh" || true
 fi
+
+# Auto-clone any missing sibling repository so multi-repo local setup works out-of-the-box
+ensure_sibling_repo() {
+    local dir="$1"
+    local repo_name="$2"
+    if [[ ! -d "$dir" ]]; then
+        echo "[ArbitrageOS Multi-Repo] Cloning sibling repository dhlyf666666/${repo_name} -> ${dir} ..."
+        git clone "https://github.com/dhlyf666666/${repo_name}.git" "$dir"
+    fi
+}
+
+ensure_sibling_repo "$WORKER_DIR" "cex-arbitrage-worker"
+ensure_sibling_repo "$DESK_API_DIR" "cex-arbitrage-desk-api"
+ensure_sibling_repo "$ADMIN_WEB_DIR" "cex-arbitrage-admin-web"
+ensure_sibling_repo "$DESK_WEB_DIR" "cex-arbitrage-desk-web"
 
 export ARB_CLUSTER_SECRET="${ARB_CLUSTER_SECRET:-arb-cluster-v4-local-hmac-token}"
 export ARB_EXECUTION_MODE="${ARB_EXECUTION_MODE:-paper}"
 export ARB_FEED_MODE="${ARB_FEED_MODE:-hybrid_auto}"
 
-echo "[ArbitrageOS v4.0] Building 6-crate workspace release binaries (arb-admin-api, arb-desk-api, arb-worker)..."
-cargo build --release --workspace --bins
+echo "[Build 1/3] Building Core Control-Plane repo (cex-arbitrage-system -> arb-admin-api)..."
+cargo build --release --manifest-path "$CORE_DIR/Cargo.toml" --bin arb-admin-api
 
-echo "[1/7] Starting Standalone Admin Control-Plane API (arb-admin-api :8080)..."
-./target/release/arb-admin-api \
+echo "[Build 2/3] Building Standalone Read-Only Desk-API repo (cex-arbitrage-desk-api -> arb-desk-api)..."
+cargo build --release --manifest-path "$DESK_API_DIR/Cargo.toml" --bin arb-desk-api
+
+echo "[Build 3/3] Building Autonomous Execution Worker repo (cex-arbitrage-worker -> arb-worker)..."
+cargo build --release --manifest-path "$WORKER_DIR/Cargo.toml" --bin arb-worker
+
+echo "[1/7] Starting arb-admin-api (:8080) from cex-arbitrage-system..."
+"$CORE_DIR/target/release/arb-admin-api" \
     --host 127.0.0.1 \
     --port 8080 \
     --desk-api-url "http://127.0.0.1:8081" \
@@ -35,17 +61,17 @@ echo $! >> "$PID_FILE"
 
 sleep 1
 
-echo "[2/7] Starting Standalone Read-Only Observation Desk API (arb-desk-api :8081 -> upstream :8080)..."
-./target/release/arb-desk-api \
+echo "[2/7] Starting arb-desk-api (:8081) from cex-arbitrage-desk-api..."
+"$DESK_API_DIR/target/release/arb-desk-api" \
     --host 127.0.0.1 \
     --port 8081 \
     --admin-upstream "http://127.0.0.1:8080" \
     > "$LOG_DIR/arb-desk-api.log" 2>&1 &
 echo $! >> "$PID_FILE"
 
-echo "[3/7] Starting Execution Node #1: worker-tokyo-01 (ap-northeast-1 · Binance 2ms Affinity · :9091)..."
-ARB_DATA_DIR="$ROOT_DIR/data/workers/worker-tokyo-01" \
-./target/release/arb-worker \
+echo "[3/7] Starting worker-tokyo-01 (:9091) from cex-arbitrage-worker..."
+ARB_DATA_DIR="$CORE_DIR/data/workers/worker-tokyo-01" \
+"$WORKER_DIR/target/release/arb-worker" \
     --node-id worker-tokyo-01 \
     --region ap-northeast-1 \
     --zone apne1-az4 \
@@ -58,9 +84,9 @@ ARB_DATA_DIR="$ROOT_DIR/data/workers/worker-tokyo-01" \
     > "$LOG_DIR/worker-tokyo-01.log" 2>&1 &
 echo $! >> "$PID_FILE"
 
-echo "[4/7] Starting Execution Node #2: worker-hk-02 (ap-east-1 · OKX 2ms Affinity · :9092)..."
-ARB_DATA_DIR="$ROOT_DIR/data/workers/worker-hk-02" \
-./target/release/arb-worker \
+echo "[4/7] Starting worker-hk-02 (:9092) from cex-arbitrage-worker..."
+ARB_DATA_DIR="$CORE_DIR/data/workers/worker-hk-02" \
+"$WORKER_DIR/target/release/arb-worker" \
     --node-id worker-hk-02 \
     --region ap-east-1 \
     --zone ape1-az2 \
@@ -73,9 +99,9 @@ ARB_DATA_DIR="$ROOT_DIR/data/workers/worker-hk-02" \
     > "$LOG_DIR/worker-hk-02.log" 2>&1 &
 echo $! >> "$PID_FILE"
 
-echo "[5/7] Starting Execution Node #3: worker-sg-03 (ap-southeast-1 · Bybit 2ms Affinity · :9093)..."
-ARB_DATA_DIR="$ROOT_DIR/data/workers/worker-sg-03" \
-./target/release/arb-worker \
+echo "[5/7] Starting worker-sg-03 (:9093) from cex-arbitrage-worker..."
+ARB_DATA_DIR="$CORE_DIR/data/workers/worker-sg-03" \
+"$WORKER_DIR/target/release/arb-worker" \
     --node-id worker-sg-03 \
     --region ap-southeast-1 \
     --zone apse1-az1 \
@@ -88,31 +114,29 @@ ARB_DATA_DIR="$ROOT_DIR/data/workers/worker-sg-03" \
     > "$LOG_DIR/worker-sg-03.log" 2>&1 &
 echo $! >> "$PID_FILE"
 
-echo "[6/7] Starting Standalone Admin Console Web Service (apps/admin-web :3000 -> :8080)..."
+echo "[6/7] Starting Admin Console Web (:3000) from cex-arbitrage-admin-web..."
 ARB_ADMIN_WEB_PORT=3000 \
 ARB_ADMIN_API_URL="http://127.0.0.1:8080" \
-node "$ROOT_DIR/apps/admin-web/server.mjs" \
+node "$ADMIN_WEB_DIR/server.mjs" \
     > "$LOG_DIR/arb-admin-web.log" 2>&1 &
 echo $! >> "$PID_FILE"
 
-echo "[7/7] Starting Standalone Read-Only Observation Desk Web Service (apps/desk-web :3001 -> :8081)..."
+echo "[7/7] Starting Read-Only Observation Desk Web (:3001) from cex-arbitrage-desk-web..."
 ARB_DESK_WEB_PORT=3001 \
 ARB_DESK_API_URL="http://127.0.0.1:8081" \
-node "$ROOT_DIR/apps/desk-web/server.mjs" \
+node "$DESK_WEB_DIR/server.mjs" \
     > "$LOG_DIR/arb-desk-web.log" 2>&1 &
 echo $! >> "$PID_FILE"
 
 echo ""
 echo "================================================================================"
-echo "  ArbitrageOS v4.0 — 7 Physically Separated Cluster Processes Running!"
+echo "  ArbitrageOS v4.0 — 5 Independent Git Repositories / 7 Processes Running!"
 echo "================================================================================"
-echo "  [1] Admin Console Web (Independent)    : http://127.0.0.1:3000"
-echo "      -> Login: admin / admin123 | risk / risk123 | trader / trader123"
-echo "      -> Security: Viewer (auditor) accounts are REJECTED (HTTP 403)"
-echo "  [2] Observation Desk Web (Independent) : http://127.0.0.1:3001"
-echo "      -> Login: auditor / auditor123 (Strictly Read-Only, Zero Admin/Mutation)"
-echo "  [3] Standalone Admin-API Process       : http://127.0.0.1:8080"
-echo "  [4] Standalone Read-Only Desk-API      : http://127.0.0.1:8081"
-echo "  [5] Autonomous arb-worker Nodes (x3)   : :9091 (Tokyo), :9092 (HK), :9093 (SG)"
-echo "  [Logs] $LOG_DIR/*.log  |  Stop all: ./scripts/stop-cluster.sh"
+echo "  [Repo 1] cex-arbitrage-system    -> arb-admin-api      : http://127.0.0.1:8080"
+echo "  [Repo 2] cex-arbitrage-desk-api  -> arb-desk-api       : http://127.0.0.1:8081"
+echo "  [Repo 3] cex-arbitrage-worker    -> 3 regional nodes   : :9091, :9092, :9093"
+echo "  [Repo 4] cex-arbitrage-admin-web -> Admin Console Web  : http://127.0.0.1:3000"
+echo "           Login: admin/admin123 | risk/risk123 | trader/trader123 (auditor=403)"
+echo "  [Repo 5] cex-arbitrage-desk-web  -> Observation Desk   : http://127.0.0.1:3001"
+echo "           Login: auditor/auditor123 (Strictly Read-Only)"
 echo "================================================================================"

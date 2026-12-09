@@ -1,20 +1,18 @@
-# ArbitrageOS v4.0 — Five Physically Isolated Services, Enterprise PBKDF2 RBAC & Distributed CEX Arbitrage Fleet (Rust)
+# ArbitrageOS v4.0 — Five-Repository Commercial Multi-CEX Arbitrage Suite (Core Engine & Control-Plane Repo)
 
 **English** | **[简体中文](./README.zh-CN.md)**
 
-A commercial-grade **Multi-Exchange Centralized Exchange (CEX) Arbitrage Platform** engineered as a **6-Crate Rust Workspace (`arb-types` + `arb-runtime` + `arb-admin-api` + `arb-desk-api` + `arb-worker` + core engine)** paired with **two completely separate standalone web projects (`apps/admin-web/` and `apps/desk-web/`)**.
+**ArbitrageOS** is architected as a **5-Repository Commercial Polyrepo Suite** enforcing strict Git source-code access boundaries, independent CI/CD pipelines, and physical network-zone isolation across **Binance**, **OKX**, and **Bybit**:
 
-Purpose-built for institutional multi-account trading across **Binance**, **OKX**, and **Bybit** at **500+ Trading Pairs × 100+ Concurrent Strategy Instances**:
-- **100% Physical Codebase & OS-Process Separation Between Admin Governance and Read-Only Observation (5 Deployable Services)**:
-  1. **`apps/admin-web` (Standalone Admin Console Web `:3000`)**: Pure governance & fleet scheduling console (zero observation-desk views, zero portal switchers, zero client role dropdowns). Accessible strictly to authenticated `SuperAdmin`, `RiskOfficer`, and `QuantOperator` sessions (`Viewer` accounts are rejected at login with `HTTP 403 Forbidden`).
-  2. **`apps/desk-web` (Standalone Read-Only Observation Desk Web `:3001`)**: Pure read-only PnL, market orderbook, hedged carry, and fleet telemetry application — **zero admin HTML/JS, zero vault fields, zero order/mutation buttons**, safe for DMZ deployment, LPs, auditors, and trading-floor wallboards.
-  3. **`crates/arb-admin-api` (Standalone Control-Plane & Fleet Scheduler API `:8080`)**: Deployed inside the private operator network; enforces salted PBKDF2 sessions, `AES-256-GCM` secret vault, `MasterRiskCeiling`, `ClusterFleetCoordinator`, and internal worker RPCs.
-  4. **`crates/arb-desk-api` (Standalone Read-Only Observation Desk API `:8081`)**: **Completely independent Rust binary & OS process**; pulls sanitized read-only cluster telemetry (stripping `accounts` vault entries and internal `rules`) over `X-Cluster-Node-Token` and streams zero-lock RCU WebSocket frames. Contains **zero write/admin/order code**.
-  5. **`crates/arb-worker` (Multi-Region Headless Execution Worker Fleet `:9091/:9092/:9093...`)**: Reports real OS RSS memory & CPU plus measured exchange RTT probes while preserving **`0.1 µs` single-process lock-free multi-shard execution** internally!
-- **Real Cryptographic Authentication, SQLite User Directory & Session Governance (`src/security/mod.rs`)**:
-  - Every REST and `/ws?token=...` endpoint mandates server-issued Bearer session tokens (`10,000`-round `PBKDF2-HMAC-SHA256` with 128-bit random salt persisted in SQLite `rbac_users`).
-  - Built-in **5-attempt brute-force lockout (60s)**, **full operator account CRUD**, **password change/reset**, **instant multi-service session revocation on account disable**, and **1-click active session force-signout**.
-- **6 Production Arbitrage Strategy Archetypes + 5 Distributed Split-Brain Safeguards**: Cross-CEX Spot Taker-Taker, Maker-Taker Rebate, UTA Delta-Neutral Funding Carry, Auto-Graph Triangular Cycle, Zero-Fee Rebalance & VIP Assist, and the **6th Strategy — Anchor-Target Dislocation & Flash-Wick Sniper**.
+## ArbitrageOS Five-Repository Commercial Suite
+
+| Independent Repository | Service Role | Default Port | Codebase & Network Security Zone |
+|------------------------|--------------|--------------|----------------------------------|
+| **1. [`cex-arbitrage-system`](https://github.com/dhlyf666666/cex-arbitrage-system)** *(This Repo)* | Core Rust Quant Engine (`arb-types` / `arb-runtime`) & **`arb-admin-api`** Control-Plane | `:8080` | **Core Quant & Private Control Zone** (Salted PBKDF2 Auth, AES-256 Vault, Fleet Scheduler; zero frontend code) |
+| **2. [`cex-arbitrage-worker`](https://github.com/dhlyf666666/cex-arbitrage-worker)** | Autonomous Headless Execution Node (**`arb-worker`**) | `:9091+` | **Exchange-Adjacent Colocation (Tokyo / HK / SG)** (`0.1 µs` lock-free multi-shard kernel + split-brain fencing leases) |
+| **3. [`cex-arbitrage-desk-api`](https://github.com/dhlyf666666/cex-arbitrage-desk-api)** | Physically Isolated Read-Only **`arb-desk-api`** | `:8081` | **Observer / Audit DMZ** (**Zero Cargo dependency on core engine** — zero strategy alpha, zero vault, zero write routes) |
+| **4. [`cex-arbitrage-admin-web`](https://github.com/dhlyf666666/cex-arbitrage-admin-web)** | Standalone Enterprise **Admin Console Web** | `:3000` | **Internal Admin Frontend Team** (Mandatory PBKDF2 login gate; `Viewer` accounts rejected `HTTP 403`) |
+| **5. [`cex-arbitrage-desk-web`](https://github.com/dhlyf666666/cex-arbitrage-desk-web)** | Standalone Read-Only **Observation Desk Web** | `:3001` | **Audit / LP / Wallboard Team (DMZ)** (Zero admin views, zero vault modals, zero mutation buttons) |
 
 ---
 

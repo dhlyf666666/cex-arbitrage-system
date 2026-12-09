@@ -1,16 +1,18 @@
+# =============================================================================
+# ArbitrageOS v4.0 — Multi-Repository Commercial Suite Orchestration
+# Expects the 5 sibling GitHub repositories checked out side-by-side:
+#   ../cex-arbitrage-system      (This Repo: Core Engine & arb-admin-api :8080)
+#   ../cex-arbitrage-desk-api    (Standalone Read-Only arb-desk-api :8081)
+#   ../cex-arbitrage-worker      (Autonomous Regional arb-worker :9091/:9092/:9093)
+#   ../cex-arbitrage-admin-web   (Standalone Admin Console Web :3000)
+#   ../cex-arbitrage-desk-web    (Standalone Read-Only Observation Desk Web :3001)
+# =============================================================================
 services:
-  # =========================================================================
-  # SERVICE 1: Standalone Admin Control-Plane & Fleet Scheduler API (:8080)
-  #   - PBKDF2-HMAC-SHA256 Salted Auth, SQLite User Directory, AES-256-GCM Vault
-  #   - Viewer accounts strictly FORBIDDEN (HTTP 403)
-  #   - Deployable inside internal VPN / bastion network only
-  # =========================================================================
   arb-admin-api:
     build:
       context: .
       dockerfile: Dockerfile
     container_name: arb-admin-api
-    entrypoint: ["arb-admin-api"]
     command: ["--host", "0.0.0.0", "--port", "8080", "--desk-api-url", "http://127.0.0.1:8081"]
     restart: unless-stopped
     ports:
@@ -18,25 +20,17 @@ services:
     environment:
       ARB_EXECUTION_MODE: ${ARB_EXECUTION_MODE:-paper}
       ARB_FEED_MODE: ${ARB_FEED_MODE:-hybrid_auto}
-      ARB_ADMIN_TOKEN: ${ARB_ADMIN_TOKEN:-}
       ARB_CLUSTER_SECRET: ${ARB_CLUSTER_SECRET:-arb-cluster-v4-prod-hmac-token}
       ARB_DATA_DIR: /app/data
-      RUST_LOG: ${RUST_LOG:-info,cex_arbitrage_system=info,arb_admin_api=info}
     volumes:
       - ./config:/app/config:ro
       - ./data:/app/data
 
-  # =========================================================================
-  # SERVICE 2: Physically Separate Read-Only Observation Desk API (:8081)
-  #   - Independent OS process & container (safe for DMZ / Observer network)
-  #   - Zero vault secrets, zero admin config, zero order/mutation endpoints
-  # =========================================================================
   arb-desk-api:
     build:
-      context: .
+      context: ../cex-arbitrage-desk-api
       dockerfile: Dockerfile
     container_name: arb-desk-api
-    entrypoint: ["arb-desk-api"]
     command: ["--host", "0.0.0.0", "--port", "8081", "--admin-upstream", "http://arb-admin-api:8080"]
     depends_on:
       - arb-admin-api
@@ -45,20 +39,12 @@ services:
       - "8081:8081"
     environment:
       ARB_CLUSTER_SECRET: ${ARB_CLUSTER_SECRET:-arb-cluster-v4-prod-hmac-token}
-      RUST_LOG: ${RUST_LOG:-info,arb_desk_api=info}
 
-  # =========================================================================
-  # SERVICE 3: Autonomous Pure-Headless Execution Workers (arb-worker Fleet)
-  #   - Auto-register via HTTP heartbeat with X-Cluster-Node-Token
-  #   - Enforce Monotonic Fencing Lease Epochs & real OS RSS/CPU telemetry
-  #   - Preserve 0.1 µs single-process multi-shard lock-free execution internally
-  # =========================================================================
   worker-tokyo-01:
     build:
-      context: .
+      context: ../cex-arbitrage-worker
       dockerfile: Dockerfile
     container_name: arb-worker-tokyo-01
-    entrypoint: ["arb-worker"]
     command:
       - "--node-id=worker-tokyo-01"
       - "--region=ap-northeast-1"
@@ -75,24 +61,13 @@ services:
     ports:
       - "9091:9091"
     environment:
-      ARB_EXECUTION_MODE: ${ARB_EXECUTION_MODE:-paper}
-      ARB_FEED_MODE: ${ARB_FEED_MODE:-hybrid_auto}
       ARB_CLUSTER_SECRET: ${ARB_CLUSTER_SECRET:-arb-cluster-v4-prod-hmac-token}
-      ARB_DATA_DIR: /tmp/arb-worker-tokyo-01
-      BINANCE_API_KEY: ${BINANCE_API_KEY:-}
-      BINANCE_API_SECRET: ${BINANCE_API_SECRET:-}
-      OKX_API_KEY: ${OKX_API_KEY:-}
-      OKX_API_SECRET: ${OKX_API_SECRET:-}
-      OKX_PASSPHRASE: ${OKX_PASSPHRASE:-}
-      BYBIT_API_KEY: ${BYBIT_API_KEY:-}
-      BYBIT_API_SECRET: ${BYBIT_API_SECRET:-}
 
   worker-hk-02:
     build:
-      context: .
+      context: ../cex-arbitrage-worker
       dockerfile: Dockerfile
     container_name: arb-worker-hk-02
-    entrypoint: ["arb-worker"]
     command:
       - "--node-id=worker-hk-02"
       - "--region=ap-east-1"
@@ -109,17 +84,13 @@ services:
     ports:
       - "9092:9092"
     environment:
-      ARB_EXECUTION_MODE: ${ARB_EXECUTION_MODE:-paper}
-      ARB_FEED_MODE: ${ARB_FEED_MODE:-hybrid_auto}
       ARB_CLUSTER_SECRET: ${ARB_CLUSTER_SECRET:-arb-cluster-v4-prod-hmac-token}
-      ARB_DATA_DIR: /tmp/arb-worker-hk-02
 
   worker-sg-03:
     build:
-      context: .
+      context: ../cex-arbitrage-worker
       dockerfile: Dockerfile
     container_name: arb-worker-sg-03
-    entrypoint: ["arb-worker"]
     command:
       - "--node-id=worker-sg-03"
       - "--region=ap-southeast-1"
@@ -136,17 +107,11 @@ services:
     ports:
       - "9093:9093"
     environment:
-      ARB_EXECUTION_MODE: ${ARB_EXECUTION_MODE:-paper}
-      ARB_FEED_MODE: ${ARB_FEED_MODE:-hybrid_auto}
       ARB_CLUSTER_SECRET: ${ARB_CLUSTER_SECRET:-arb-cluster-v4-prod-hmac-token}
-      ARB_DATA_DIR: /tmp/arb-worker-sg-03
 
-  # =========================================================================
-  # SERVICE 4: Standalone Admin Console Web Container (:3000 -> Admin-API :8080)
-  # =========================================================================
   arb-admin-web:
     build:
-      context: ./apps/admin-web
+      context: ../cex-arbitrage-admin-web
       dockerfile: Dockerfile
     container_name: arb-admin-web
     depends_on:
@@ -155,12 +120,9 @@ services:
     ports:
       - "3000:3000"
 
-  # =========================================================================
-  # SERVICE 5: Standalone Read-Only Observation Desk Web Container (:3001 -> Desk-API :8081)
-  # =========================================================================
   arb-desk-web:
     build:
-      context: ./apps/desk-web
+      context: ../cex-arbitrage-desk-web
       dockerfile: Dockerfile
     container_name: arb-desk-web
     depends_on:
