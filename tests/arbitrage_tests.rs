@@ -1152,4 +1152,266 @@ async fn test_event_driven_backtester_config_version_rollback_and_prometheus_met
     let prom_text = String::from_utf8(prom_bytes.to_vec()).unwrap();
     assert!(prom_text.contains("arbitrage_protected_nav_usd"));
     assert!(prom_text.contains("arbitrage_active_ws_topics"));
+    assert!(prom_text.contains("arbitrage_cluster_worker_shards"));
+}
+
+#[tokio::test]
+async fn test_sixth_strategy_dislocation_wick_sniper_and_frozen_wallet_exploit_guards() {
+    let engine = ArbitrageEngine::new(SystemConfig::default());
+    let now = Utc::now().timestamp_millis();
+
+    // 1. Seed Dual-Anchor Consensus: Binance & OKX both quote SOL/USDT around $150.00 (< 2 bps divergence)
+    //    plus Binance Perp at $150.02 for instant 1x Delta-Lock short hedging.
+    engine.store.update_book(make_book(
+        ExchangeId::Binance,
+        "SOL/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(149.99), dec!(200))],
+        vec![(dec!(150.01), dec!(200))],
+        now,
+    ));
+    engine.store.update_book(make_book(
+        ExchangeId::Okx,
+        "SOL/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(149.98), dec!(200))],
+        vec![(dec!(150.02), dec!(200))],
+        now,
+    ));
+    engine.store.update_book(make_book(
+        ExchangeId::Binance,
+        "SOL/USDT",
+        InstrumentType::Perp,
+        vec![(dec!(150.00), dec!(300))],
+        vec![(dec!(150.04), dec!(300))],
+        now,
+    ));
+
+    // 2. Thin book liquidity vacuum on Bybit: SOL/USDT flashes a -320 bps (-3.2%) downward wick to $145.20!
+    //    Notice normal SpatialArbitrageStrategy + RiskEngine block >150 bps spreads, whereas DislocationWickSniper
+    //    confirms Dual-Anchor Consensus (Binance+OKX aligned) and fires Spot Buy on Bybit + 1x Perp Short on Binance!
+    engine.store.update_book(make_book(
+        ExchangeId::Bybit,
+        "SOL/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(145.10), dec!(80))],
+        vec![(dec!(145.20), dec!(80))],
+        now,
+    ));
+
+    let opps = engine.strategy_engine.scan_all(&engine.store, now);
+    let dislocation_opp = opps
+        .iter()
+        .find(|o| o.strategy == StrategyKind::Dislocation)
+        .expect("Dislocation Wick Sniper must detect -320 bps single-venue wick when dual anchors agree")
+        .clone();
+    assert!(dislocation_opp.net_edge_bps > dec!(280));
+    assert_eq!(dislocation_opp.legs[0].exchange, ExchangeId::Bybit);
+    assert_eq!(dislocation_opp.legs[0].instrument, InstrumentType::Spot);
+    assert_eq!(dislocation_opp.legs[1].exchange, ExchangeId::Binance);
+    assert_eq!(dislocation_opp.legs[1].instrument, InstrumentType::Perp);
+
+    // Validate & execute end-to-end via ArbitrageEngine
+    engine.evaluate_step().await;
+    let snap = engine.dashboard_snapshot();
+    assert!(snap.stats.trades_filled >= 1);
+    assert_eq!(
+        snap.recent_executions[0].strategy,
+        StrategyKind::Dislocation
+    );
+    assert!(snap.recent_executions[0].realized_pnl_usd > dec!(15.0));
+
+    // 3. Iron Guard A: Suspend SOL deposits/withdrawals on Bybit -> RiskEngine MUST veto Dislocation snipe!
+    engine.risk_engine.clear_cooldown();
+    engine
+        .catalog
+        .set_wallet_transfer_status(ExchangeId::Bybit, "SOL", false, false);
+    let err_frozen = engine
+        .risk_engine
+        .validate_opportunity(&dislocation_opp, &engine.store, &engine.portfolio, now)
+        .unwrap_err();
+    assert!(matches!(
+        err_frozen,
+        RiskRejectionReason::SuspiciousSpreadTrap { .. }
+    ));
+    engine
+        .catalog
+        .set_wallet_transfer_status(ExchangeId::Bybit, "SOL", true, true);
+
+    // 4. Iron Guard B: Catastrophic -2000 bps (-20%) exploit drop exceeds max_dislocation_bps (1200 bps) -> Blocked!
+    let mut exploit_opp = dislocation_opp.clone();
+    exploit_opp.gross_edge_bps = dec!(2000);
+    let err_exploit = engine
+        .risk_engine
+        .validate_opportunity(&exploit_opp, &engine.store, &engine.portfolio, now)
+        .unwrap_err();
+    assert!(matches!(
+        err_exploit,
+        RiskRejectionReason::SuspiciousSpreadTrap { .. }
+    ));
+
+    // 5. Iron Guard C: Disorderly market-wide sell-off where OKX drops to $148.00 (-133 bps) while Binance is $150.00
+    //    and Bybit is $145.20 -> NO two exchanges agree within <= 25 bps, so Dual-Anchor Consensus refuses to snipe!
+    engine.store.update_book(make_book(
+        ExchangeId::Okx,
+        "SOL/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(147.95), dec!(200))],
+        vec![(dec!(148.05), dec!(200))],
+        now,
+    ));
+    let opps_diverged = engine.strategy_engine.scan_all(&engine.store, now);
+    assert!(
+        !opps_diverged
+            .iter()
+            .any(|o| o.strategy == StrategyKind::Dislocation),
+        "Dual-Anchor Consensus must refuse to snipe when no two reference anchors agree within <= 25 bps"
+    );
+}
+
+#[tokio::test]
+async fn test_v2_partitioned_shards_inverted_index_conflation_and_500_pair_benchmark() {
+    let engine = ArbitrageEngine::new(SystemConfig::default());
+
+    // 1. Test Latest-Tick Conflation Mailbox: pushing 200 duplicate ticks for BTC/USDT before worker drains
+    //    must coalesce 199 stale intermediate ticks and drain exactly 1 dirty symbol in O(1)!
+    let mailbox = arb_runtime::ConflatingShardMailbox::new(0, 128);
+    for _ in 0..200 {
+        mailbox.push_dirty_symbol("BTC/USDT");
+    }
+    for _ in 0..50 {
+        mailbox.push_dirty_symbol("ETH/USDT");
+    }
+    let drained = mailbox.try_drain_batch(32);
+    assert_eq!(drained.len(), 2);
+    let mb_snap = mailbox.snapshot(&engine.cluster.symbol_index);
+    assert_eq!(mb_snap.conflated_ticks_total, 248);
+
+    // 2. Test REST API hot shard resize (4 -> 8 shards) and 500-Pair x 60-Strategy x 25,000-Tick Stress Benchmark
+    let app = build_router(engine.clone());
+    let resize_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/admin/cluster/shards")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "worker_shards": 8 }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resize_res.status(), StatusCode::OK);
+    assert_eq!(engine.cluster.shard_count(), 8);
+
+    let bench_res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/cluster/benchmark")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "num_pairs": 500,
+                        "num_strategies": 60,
+                        "num_shards": 8,
+                        "burst_ticks": 25000
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bench_res.status(), StatusCode::OK);
+    let bench_bytes = to_bytes(bench_res.into_body(), 65536).await.unwrap();
+    let bench_json: Value = serde_json::from_slice(&bench_bytes).unwrap();
+    assert_eq!(bench_json["ok"], true);
+    let pruned_pct: f64 = bench_json["report"]["inverted_index_pruned_pct"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        pruned_pct > 99.0,
+        "O(1) Inverted Symbol Index must prune >99% of naive O(500*60) monolith scans, got {}%",
+        pruned_pct
+    );
+    assert!(
+        bench_json["report"]["conflated_stale_ticks"]
+            .as_u64()
+            .unwrap()
+            > 1000
+    );
+}
+
+#[tokio::test]
+async fn test_strategy_sandbox_catch_unwind_panic_isolation_and_recovery() {
+    let engine = ArbitrageEngine::new(SystemConfig::default());
+    let app = build_router(engine.clone());
+
+    // 1. Trigger a REAL Rust panic! inside `core-triangular` sandbox via Fault Drill API
+    let drill_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/cluster/fault-drill")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "strategy_id": "core-triangular" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(drill_res.status(), StatusCode::OK);
+
+    // Verify `core-triangular` was caught by std::panic::catch_unwind and placed in QuarantinedPanic,
+    // while `core-spatial`, `core-funding`, and `core-dislocation-sniper` remain Healthy!
+    let cl_snap = engine.cluster.snapshot();
+    let tri_sb = cl_snap
+        .sandboxes
+        .iter()
+        .find(|s| s.strategy_id == "core-triangular")
+        .expect("core-triangular sandbox registered");
+    assert_eq!(
+        tri_sb.status,
+        cex_arbitrage_system::types::SandboxStatus::QuarantinedPanic
+    );
+    assert_eq!(tri_sb.panics_caught_total, 1);
+
+    let spatial_sb = cl_snap
+        .sandboxes
+        .iter()
+        .find(|s| s.strategy_id == "core-spatial")
+        .expect("core-spatial sandbox registered");
+    assert_eq!(
+        spatial_sb.status,
+        cex_arbitrage_system::types::SandboxStatus::Healthy
+    );
+
+    // 2. Reset quarantined sandbox back to Healthy via REST API
+    let reset_res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/cluster/sandbox/core-triangular/reset")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reset_res.status(), StatusCode::OK);
+
+    let cl_after = engine.cluster.snapshot();
+    let tri_restored = cl_after
+        .sandboxes
+        .iter()
+        .find(|s| s.strategy_id == "core-triangular")
+        .unwrap();
+    assert_eq!(
+        tri_restored.status,
+        cex_arbitrage_system::types::SandboxStatus::Healthy
+    );
 }

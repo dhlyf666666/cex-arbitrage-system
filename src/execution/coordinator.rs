@@ -55,7 +55,7 @@ impl ExecutionCoordinator {
 
     pub async fn execute_opportunity(&self, opp: &ArbitrageOpportunity) -> ExecutionReport {
         match opp.strategy {
-            StrategyKind::Spatial | StrategyKind::FundingRate => {
+            StrategyKind::Spatial | StrategyKind::FundingRate | StrategyKind::Dislocation => {
                 self.execute_concurrent_two_leg(opp).await
             }
             StrategyKind::Triangular => self.execute_sequential_triangular(opp).await,
@@ -474,7 +474,9 @@ impl ExecutionCoordinator {
         let spread_capture = (sell_res.avg_fill_price - buy_res.avg_fill_price) * qty;
 
         match strategy {
-            StrategyKind::Spatial | StrategyKind::FundingRate => spread_capture - total_fees,
+            StrategyKind::Spatial | StrategyKind::FundingRate | StrategyKind::Dislocation => {
+                spread_capture - total_fees
+            }
             StrategyKind::Triangular => Decimal::ZERO,
         }
     }

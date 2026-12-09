@@ -37,6 +37,12 @@ pub enum InjectedScenario {
         cross_symbol: String,
         discount_bps: Decimal,
     },
+    /// Simulates a single-venue liquidity vacuum / flash-wick dislocation while keeping the other 2 anchor venues steady
+    WickDislocation {
+        symbol: String,
+        target_exchange: ExchangeId,
+        wick_drop_bps: Decimal,
+    },
 }
 
 #[derive(Clone)]
@@ -204,6 +210,20 @@ pub async fn run_market_simulator(
                                     applied_offset_bps = -discount_bps.to_f64().unwrap_or(38.0);
                                     forced_override = true;
                                 }
+                                InjectedScenario::WickDislocation {
+                                    symbol,
+                                    target_exchange,
+                                    wick_drop_bps,
+                                } if symbol == sym => {
+                                    if *target_exchange == ex {
+                                        applied_offset_bps =
+                                            -wick_drop_bps.to_f64().unwrap_or(320.0);
+                                    } else {
+                                        // Hold anchor venues tight near fair value so Dual-Anchor Consensus passes cleanly
+                                        applied_offset_bps = 0.0;
+                                    }
+                                    forced_override = true;
+                                }
                                 _ => {}
                             }
                         }
@@ -257,7 +277,11 @@ pub async fn run_market_simulator(
                         let perp_basis_bps = active_f_bps * 0.8 + 1.5;
                         let perp_mid = spot_mid * (1.0 + perp_basis_bps / 10_000.0);
 
+                        let has_wick_drill = active.iter().any(|s| {
+                            matches!(s, InjectedScenario::WickDislocation { symbol, .. } if symbol == sym)
+                        });
                         let should_write_perp = forced_funding.is_some()
+                            || has_wick_drill
                             || config.feed_mode == FeedMode::Simulated
                             || (config.feed_mode == FeedMode::HybridAuto
                                 && !store.has_fresh_live_book(ex, sym, InstrumentType::Perp, 30_000));

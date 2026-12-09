@@ -157,6 +157,54 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Commits a batch of write-behind WAL persistence records inside a single SQLite transaction,
+    /// amortizing disk fsync overhead under high-throughput execution bursts.
+    pub fn insert_wal_batch(&self, batch: &[WalPersistenceOp]) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self.conn.lock();
+        let tx = guard.transaction()?;
+        for op in batch {
+            match op {
+                WalPersistenceOp::Execution(report) => {
+                    if let Ok(json_str) = serde_json::to_string(report) {
+                        let _ = tx.execute(
+                            "INSERT OR REPLACE INTO executions (execution_id, timestamp_ms, strategy, status, notional_usd, realized_pnl_usd, payload_json)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                            params![
+                                report.execution_id.to_string(),
+                                report.timestamp_ms,
+                                format!("{:?}", report.strategy).to_lowercase(),
+                                format!("{:?}", report.status).to_lowercase(),
+                                report.notional_usd.to_string(),
+                                report.realized_pnl_usd.to_string(),
+                                json_str,
+                            ],
+                        );
+                    }
+                }
+                WalPersistenceOp::Audit(entry) => {
+                    if let Ok(json_str) = serde_json::to_string(entry) {
+                        let _ = tx.execute(
+                            "INSERT OR REPLACE INTO audit_logs (id, timestamp_ms, category, config_version, payload_json)
+                             VALUES (?1, ?2, ?3, ?4, ?5)",
+                            params![
+                                entry.id.to_string(),
+                                entry.timestamp_ms,
+                                entry.category,
+                                entry.config_version as i64,
+                                json_str
+                            ],
+                        );
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn query_executions(
         &self,
         strategy_filter: Option<&str>,
@@ -593,10 +641,17 @@ impl ConfigManager {
     }
 }
 
+#[derive(Debug, Clone)]
+pub enum WalPersistenceOp {
+    Execution(Box<ExecutionReport>),
+    Audit(AuditEntry),
+}
+
 #[derive(Clone)]
 pub struct AuditStore {
     entries: Arc<Mutex<VecDeque<AuditEntry>>>,
     db: SqliteStore,
+    async_wal: Arc<RwLock<Option<arb_runtime::AsyncBatchWriter<WalPersistenceOp>>>>,
 }
 
 impl Default for AuditStore {
@@ -615,7 +670,32 @@ impl AuditStore {
         Self {
             entries: Arc::new(Mutex::new(loaded)),
             db,
+            async_wal: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Launches the background write-behind WAL batcher (`spawn_blocking` batched SQLite commits)
+    /// so hot trading shards never block on synchronous disk `fsync`.
+    pub fn start_async_wal_pipeline(
+        &self,
+        capacity: usize,
+        max_batch_size: usize,
+        flush_interval_ms: u64,
+    ) -> arb_runtime::AsyncWalTelemetry {
+        let db_bg = self.db.clone();
+        let writer = arb_runtime::AsyncBatchWriter::spawn(
+            capacity,
+            max_batch_size,
+            flush_interval_ms,
+            move |batch| {
+                if let Err(err) = db_bg.insert_wal_batch(&batch) {
+                    warn!("Async WAL batch commit error: {}", err);
+                }
+            },
+        );
+        let tel = writer.telemetry().clone();
+        *self.async_wal.write() = Some(writer);
+        tel
     }
 
     pub fn record(
@@ -644,7 +724,14 @@ impl AuditStore {
             guard.push_front(entry.clone());
         }
 
-        if let Err(err) = self.db.insert_audit(&entry) {
+        let writer_opt = self.async_wal.read().clone();
+        if let Some(writer) = writer_opt {
+            if let Err(WalPersistenceOp::Audit(fallback)) =
+                writer.try_enqueue(WalPersistenceOp::Audit(entry.clone()))
+            {
+                let _ = self.db.insert_audit(&fallback);
+            }
+        } else if let Err(err) = self.db.insert_audit(&entry) {
             warn!("Failed to persist audit log to SQLite: {}", err);
         }
 
@@ -652,7 +739,14 @@ impl AuditStore {
     }
 
     pub fn persist_execution(&self, report: &ExecutionReport) {
-        if let Err(err) = self.db.insert_execution(report) {
+        let writer_opt = self.async_wal.read().clone();
+        if let Some(writer) = writer_opt {
+            if let Err(WalPersistenceOp::Execution(fallback)) =
+                writer.try_enqueue(WalPersistenceOp::Execution(Box::new(report.clone())))
+            {
+                let _ = self.db.insert_execution(&fallback);
+            }
+        } else if let Err(err) = self.db.insert_execution(report) {
             warn!("Failed to persist execution to SQLite: {}", err);
         }
     }

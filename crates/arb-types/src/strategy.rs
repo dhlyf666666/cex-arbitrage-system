@@ -4,7 +4,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::types::{ExchangeId, InstrumentType, Side};
+use crate::{ExchangeId, InstrumentType, Side};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -12,6 +12,8 @@ pub enum StrategyKind {
     Spatial,
     FundingRate,
     Triangular,
+    /// 6th Strategy Mode: Anchor-Target Price Dislocation & Wick Mean-Reversion Sniper
+    Dislocation,
 }
 
 impl StrategyKind {
@@ -20,6 +22,7 @@ impl StrategyKind {
             StrategyKind::Spatial => "Cross-CEX Spatial",
             StrategyKind::FundingRate => "Spot-Perp Funding",
             StrategyKind::Triangular => "Triangular Cycle",
+            StrategyKind::Dislocation => "Dislocation Wick Sniper",
         }
     }
 }

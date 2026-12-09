@@ -94,6 +94,8 @@ pub enum StrategyArchetype {
     AutoGraphTriangular,
     /// Controlled break-even / micro-negative spread volume farming or zero-fee inventory migration
     VipVolumeRebalanceAssist,
+    /// 6th Archetype: Dual-Anchor consensus price dislocation & flash-wick sniper with instant Perp delta-lock hedge
+    DislocationWickSniper,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -308,7 +310,11 @@ impl RuleAndInstanceEngine {
                     "okx-uta-01".to_string(),
                     "bybit-uta-01".to_string(),
                 ],
-                perp_account_ids: vec!["okx-uta-01".to_string(), "bybit-uta-01".to_string()],
+                perp_account_ids: vec![
+                    "bn-main".to_string(),
+                    "okx-uta-01".to_string(),
+                    "bybit-uta-01".to_string(),
+                ],
                 blocked_directions: vec![],
                 depth_tier_override: Some(DepthTier::L2Top5),
                 min_net_spread_bps_override: Some(dec!(5.0)),
@@ -321,7 +327,7 @@ impl RuleAndInstanceEngine {
                 category_tag: "ALTCOIN".to_string(),
                 // Example: ARB/USDT routed exclusively between Binance and Bybit with L2Top20 depth!
                 spot_account_ids: vec!["bn-main".to_string(), "bybit-uta-01".to_string()],
-                perp_account_ids: vec!["bybit-uta-01".to_string()],
+                perp_account_ids: vec!["bn-main".to_string(), "bybit-uta-01".to_string()],
                 blocked_directions: vec![],
                 depth_tier_override: Some(DepthTier::L2Top20),
                 min_net_spread_bps_override: Some(dec!(7.5)),
@@ -495,6 +501,35 @@ impl RuleAndInstanceEngine {
                 shadow_signals_count: 0,
                 alpha_decay_50ms_survival_pct: dec!(82.0),
             },
+            StrategyInstance {
+                instance_id: "inst-wick-dislocation-sniper".to_string(),
+                name: "Anchor-Target Wick & Dislocation Sniper".to_string(),
+                archetype: StrategyArchetype::DislocationWickSniper,
+                stage: InstanceLifecycleStage::ProductionLive,
+                enabled: true,
+                allocated_capital_usd: dec!(8000),
+                symbols: vec![
+                    "SOL/USDT".to_string(),
+                    "ETH/USDT".to_string(),
+                    "ARB/USDT".to_string(),
+                ],
+                account_ids: vec![
+                    "bn-main".to_string(),
+                    "okx-uta-01".to_string(),
+                    "bybit-uta-01".to_string(),
+                ],
+                depth_tier: DepthTier::L2Top20,
+                min_net_spread_bps: dec!(160.0),
+                order_notional_usd: dec!(800),
+                maker_timeout_ms: 0,
+                twap_slice_usd: dec!(800),
+                max_breakeven_days: dec!(0.5),
+                daily_fee_budget_usd: Decimal::ZERO,
+                realized_pnl_usd: Decimal::ZERO,
+                trades_count: 0,
+                shadow_signals_count: 0,
+                alpha_decay_50ms_survival_pct: dec!(93.5),
+            },
         ];
 
         let mut i_guard = self.instances.write();
@@ -540,6 +575,18 @@ impl RuleAndInstanceEngine {
                 min_net_spread_bps: dec!(2.2),
                 default_notional_usd: dec!(800),
                 risk_profile: "MODERATE".to_string(),
+            },
+            StrategyPresetTemplate {
+                template_id: "tpl-dislocation-wick-sniper".to_string(),
+                title_zh: "主从盘价格脱钩与插针回归狙击模板".to_string(),
+                title_en: "Anchor-Target Wick & Dislocation Sniper".to_string(),
+                description_zh: "以 Binance+OKX 双大所共识价为标尺，专门捕捉薄流动性所 1.6%~12% 插针错价，强制校验充提开放并秒开大所合约反向锁仓。".to_string(),
+                description_en: "Snipes 1.6%~12% flash-wick & stale-quote dislocations against Binance+OKX dual-anchor consensus, enforcing open-wallet checks and instant 1x Perp delta-lock.".to_string(),
+                archetype: StrategyArchetype::DislocationWickSniper,
+                recommended_depth: DepthTier::L2Top20,
+                min_net_spread_bps: dec!(160.0),
+                default_notional_usd: dec!(800),
+                risk_profile: "HIGH_ALPHA_HEDGED".to_string(),
             },
             StrategyPresetTemplate {
                 template_id: "tpl-vip-volume-assist".to_string(),

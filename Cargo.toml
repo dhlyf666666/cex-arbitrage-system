@@ -1,13 +1,23 @@
+[workspace]
+members = [
+    ".",
+    "crates/arb-types",
+    "crates/arb-runtime",
+]
+resolver = "2"
+
 [package]
 name = "cex-arbitrage-system"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2021"
 authors = ["dhlyf666666"]
 license = "MIT"
-description = "ArbitrageOS v1.0 — Commercial CEX Arbitrage Trading Desk & Admin Platform in Rust (Multi-Account UTA/Testnet, 4-Tier Subscription Sharding, Symbol×Account Rule Matrix, Maker-Taker/Taker-Taker OMS, Macro Beta Hedge, Black-Swan Shields, Backtester & SQLite WAL)."
+description = "ArbitrageOS v2.0 — Multi-Crate Distributed & Partitioned-Shard CEX Arbitrage Platform in Rust (O(1) Inverted Symbol Dispatch, Conflating Backpressure Shards, catch_unwind Strategy Sandboxes, Async WAL Batcher, RCU Broadcaster & 6 Arbitrage Archetypes incl. Dislocation Wick Sniper)."
 repository = "https://github.com/dhlyf666666/cex-arbitrage-system"
 
 [dependencies]
+arb-types = { path = "crates/arb-types" }
+arb-runtime = { path = "crates/arb-runtime" }
 aes-gcm = "0.10"
 anyhow = "1.0"
 async-trait = "0.1"

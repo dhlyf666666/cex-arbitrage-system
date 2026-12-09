@@ -118,7 +118,9 @@ impl OmsAccountingEngine {
             ExecutionStatus::Filled => {
                 let gross = report.realized_pnl_usd + report.total_fees_usd;
                 match report.strategy {
-                    StrategyKind::Spatial | StrategyKind::Triangular => {
+                    StrategyKind::Spatial
+                    | StrategyKind::Triangular
+                    | StrategyKind::Dislocation => {
                         w.gross_spread_usd =
                             (w.gross_spread_usd + gross.max(Decimal::ZERO)).round_dp(4);
                     }

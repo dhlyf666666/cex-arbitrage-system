@@ -372,6 +372,42 @@ impl RiskEngine {
                     }
                 }
             }
+        } else if opp.strategy == StrategyKind::Dislocation {
+            // Dedicated 6th-Strategy Dislocation Iron Rules:
+            // 1) Block catastrophic >max_dislocation_bps drops (token mint exploit / venue insolvency trap)
+            let max_disloc = sys_cfg.strategies.dislocation.max_dislocation_bps;
+            if opp.gross_edge_bps > max_disloc {
+                let sym = opp
+                    .legs
+                    .first()
+                    .map(|l| l.symbol.clone())
+                    .unwrap_or_default();
+                return Err(RiskRejectionReason::SuspiciousSpreadTrap {
+                    symbol: sym,
+                    spread_bps: opp.gross_edge_bps,
+                    reason: format!(
+                        "Dislocation {} bps exceeds exploit safety cap {} bps (possible smart-contract exploit or insolvency)",
+                        opp.gross_edge_bps, max_disloc
+                    ),
+                });
+            }
+            // 2) Mandatory Open-Wallet Check: NEVER snipe Spot on a venue whose deposits/withdrawals are frozen!
+            if let Some(ref cat) = self.catalog {
+                for leg in &opp.legs {
+                    if leg.instrument == InstrumentType::Spot
+                        && !cat.is_wallet_healthy(leg.exchange, &leg.symbol)
+                    {
+                        return Err(RiskRejectionReason::SuspiciousSpreadTrap {
+                            symbol: leg.symbol.clone(),
+                            spread_bps: opp.gross_edge_bps,
+                            reason: format!(
+                                "Dislocation Sniper blocked: Deposit/Withdraw suspended on {} for {} (frozen-wallet trap)",
+                                leg.exchange, leg.symbol
+                            ),
+                        });
+                    }
+                }
+            }
         }
 
         if opp.expected_profit_usd <= Decimal::ZERO || opp.net_edge_bps <= Decimal::ZERO {
@@ -394,7 +430,11 @@ impl RiskEngine {
             .max_total_exposure_usd
             .min(ceiling.ceiling_max_exposure_usd);
         let current_exposure = portfolio.total_perp_exposure_usd(store);
-        let added_exposure = if opp.strategy == StrategyKind::FundingRate {
+        let has_perp_leg = opp
+            .legs
+            .iter()
+            .any(|l| l.instrument == InstrumentType::Perp);
+        let added_exposure = if opp.strategy == StrategyKind::FundingRate || has_perp_leg {
             opp.notional_usd
         } else {
             Decimal::ZERO
@@ -446,7 +486,7 @@ impl RiskEngine {
                         }
                     }
                 }
-                StrategyKind::Spatial | StrategyKind::FundingRate => {
+                StrategyKind::Spatial | StrategyKind::FundingRate | StrategyKind::Dislocation => {
                     for leg in &opp.legs {
                         let Some((base, quote)) = split_symbol(&leg.symbol) else {
                             continue;

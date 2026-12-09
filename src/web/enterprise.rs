@@ -1103,3 +1103,206 @@ pub async fn prometheus_metrics(State(engine): State<ArbitrageEngine>) -> impl I
         engine.export_prometheus_metrics(),
     )
 }
+
+// --- 11. v2.0 Cluster Sharding, Strategy Fault Sandbox & 500-Pair Stress Benchmark APIs ---
+
+pub async fn get_cluster_runtime(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    if let Err(err) = resolve_request_session(&headers, &engine) {
+        return err.into_response();
+    }
+    Json(json!({
+        "ok": true,
+        "cluster": engine.cluster.snapshot()
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ResizeShardsRequest {
+    pub worker_shards: usize,
+}
+
+pub async fn resize_cluster_shards_api(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<ResizeShardsRequest>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    let applied = engine.resize_cluster_shards(req.worker_shards);
+    engine.audit_store.record(
+        sess.username,
+        "cluster",
+        "resize_shards",
+        format!(
+            "Hot-resized partitioned strategy worker shards to {} and rebuilt O(1) FNV-1a symbol index",
+            applied
+        ),
+        engine.config_mgr.version(),
+    );
+    engine.publish_rcu_snapshot();
+    Json(json!({
+        "ok": true,
+        "worker_shards": applied,
+        "cluster": engine.cluster.snapshot()
+    }))
+    .into_response()
+}
+
+pub async fn reset_strategy_sandbox(
+    headers: HeaderMap,
+    Path(strategy_id): Path<String>,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    let restored = engine.cluster.sandbox.reset_sandbox(&strategy_id);
+    if restored {
+        engine.audit_store.record(
+            sess.username,
+            "cluster",
+            "reset_strategy_sandbox",
+            format!(
+                "Cleared quarantine and restored strategy sandbox '{}'",
+                strategy_id
+            ),
+            engine.config_mgr.version(),
+        );
+        engine.publish_rcu_snapshot();
+    }
+    Json(json!({
+        "ok": restored,
+        "strategy_id": strategy_id,
+        "cluster": engine.cluster.snapshot()
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FaultDrillRequest {
+    pub strategy_id: String,
+}
+
+pub async fn trigger_sandbox_fault_drill(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<FaultDrillRequest>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    let label = match req.strategy_id.as_str() {
+        "core-spatial" => "Cross-CEX Spatial Engine",
+        "core-funding" => "Spot-Perp Funding Engine",
+        "core-triangular" => "Auto-Graph Triangular Engine",
+        "core-dislocation-sniper" => "Dislocation & Wick Sniper Engine",
+        other => other,
+    };
+    engine
+        .cluster
+        .sandbox
+        .arm_fault_drill(&req.strategy_id, label);
+
+    // Immediately evaluate a dirty batch so catch_unwind isolates the panic deterministically
+    let probe_batch = vec![
+        "BTC/USDT".to_string(),
+        "ETH/BTC".to_string(),
+        "SOL/USDT".to_string(),
+    ];
+    engine.evaluate_shard_dirty_batch(&probe_batch).await;
+
+    engine.audit_store.record(
+        sess.username,
+        "cluster",
+        "sandbox_fault_drill",
+        format!(
+            "Injected real Rust panic drill into sandbox '{}' -> isolated via std::panic::catch_unwind",
+            req.strategy_id
+        ),
+        engine.config_mgr.version(),
+    );
+    engine.publish_rcu_snapshot();
+
+    Json(json!({
+        "ok": true,
+        "strategy_id": req.strategy_id,
+        "message": format!("Fault drill executed: '{}' panic caught & quarantined without crashing shard!", req.strategy_id),
+        "cluster": engine.cluster.snapshot()
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StressBenchmarkRequest {
+    #[serde(default = "default_bench_pairs")]
+    pub num_pairs: usize,
+    #[serde(default = "default_bench_strategies")]
+    pub num_strategies: usize,
+    #[serde(default = "default_bench_shards")]
+    pub num_shards: usize,
+    #[serde(default = "default_bench_ticks")]
+    pub burst_ticks: u64,
+}
+
+fn default_bench_pairs() -> usize {
+    500
+}
+fn default_bench_strategies() -> usize {
+    60
+}
+fn default_bench_shards() -> usize {
+    8
+}
+fn default_bench_ticks() -> u64 {
+    25_000
+}
+
+pub async fn run_cluster_stress_benchmark(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<StressBenchmarkRequest>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+
+    let report = engine.cluster.run_high_scale_stress_benchmark(
+        req.num_pairs,
+        req.num_strategies,
+        req.num_shards,
+        req.burst_ticks,
+    );
+    engine.cluster.set_last_benchmark(report.clone());
+    engine.audit_store.record(
+        sess.username,
+        "cluster",
+        "stress_benchmark",
+        format!(
+            "Ran {} pairs x {} strategies x {} ticks stress benchmark across {} shards ({} ticks/s, pruned {}%)",
+            report.simulated_pairs,
+            report.simulated_strategies,
+            report.burst_ticks_injected,
+            report.worker_shards,
+            report.throughput_ticks_per_sec,
+            report.inverted_index_pruned_pct
+        ),
+        engine.config_mgr.version(),
+    );
+    engine.publish_rcu_snapshot();
+
+    Json(json!({
+        "ok": true,
+        "report": report,
+        "cluster": engine.cluster.snapshot()
+    }))
+    .into_response()
+}

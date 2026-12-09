@@ -1,6 +1,7 @@
 pub mod admin;
 pub mod enterprise;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -174,6 +175,24 @@ pub fn build_router(engine: ArbitrageEngine) -> Router {
         .route(
             "/api/admin/config/rollback/:version",
             post(enterprise::rollback_config_version),
+        )
+        // v2.0 Cluster Sharding, Strategy Fault Sandbox & 500-Pair Stress Benchmark APIs
+        .route("/api/admin/cluster", get(enterprise::get_cluster_runtime))
+        .route(
+            "/api/admin/cluster/shards",
+            put(enterprise::resize_cluster_shards_api),
+        )
+        .route(
+            "/api/admin/cluster/sandbox/:id/reset",
+            post(enterprise::reset_strategy_sandbox),
+        )
+        .route(
+            "/api/admin/cluster/fault-drill",
+            post(enterprise::trigger_sandbox_fault_drill),
+        )
+        .route(
+            "/api/admin/cluster/benchmark",
+            post(enterprise::run_cluster_stress_benchmark),
         )
         // Core System Config, Vault, Positions, Alerts & Audit Trail
         .route("/api/admin/config", get(admin::get_admin_config))
@@ -483,6 +502,24 @@ async fn api_sim_inject(
             )
                 .into_response()
         }
+        "wick_sniper" => {
+            engine.sim_controller.inject(
+                InjectedScenario::WickDislocation {
+                    symbol: "SOL/USDT".to_string(),
+                    target_exchange: ExchangeId::Bybit,
+                    wick_drop_bps: dec!(320),
+                },
+                2_200,
+            );
+            (
+                StatusCode::OK,
+                Json(ControlAck {
+                    ok: true,
+                    message: "Injected -320 bps (3.2%) SOL/USDT flash wick on Bybit while Binance+OKX anchors hold -> Dislocation Sniper engaged!".to_string(),
+                }),
+            )
+                .into_response()
+        }
         _ => (
             StatusCode::BAD_REQUEST,
             Json(ControlAck {
@@ -502,17 +539,42 @@ async fn ws_handler(
 }
 
 async fn stream_dashboard_ws(mut socket: WebSocket, engine: ArbitrageEngine) {
-    let interval_ms = engine.config_mgr.get().server.ws_push_interval_ms.max(100);
-    let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
+    let mut rcu_sub = engine.cluster.rcu_broadcaster.subscribe();
+    let initial = engine.cluster.rcu_broadcaster.latest_cached_json();
+    if initial.is_empty() {
+        engine.publish_rcu_snapshot();
+    }
+    let first_frame = engine.cluster.rcu_broadcaster.latest_cached_json();
+    if !first_frame.is_empty()
+        && socket
+            .send(Message::Text((*first_frame).clone()))
+            .await
+            .is_err()
+    {
+        return;
+    }
+
+    let fallback_ms = engine.config_mgr.get().server.ws_push_interval_ms.max(200) * 3;
+    let mut fallback_ticker = tokio::time::interval(Duration::from_millis(fallback_ms));
+    fallback_ticker.tick().await;
 
     loop {
-        ticker.tick().await;
-        let payload = engine.dashboard_snapshot();
-        let Ok(json_text) = serde_json::to_string(&payload) else {
-            continue;
-        };
-        if socket.send(Message::Text(json_text)).await.is_err() {
-            break;
+        tokio::select! {
+            changed = rcu_sub.rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                let frame = Arc::clone(&rcu_sub.rx.borrow_and_update());
+                if !frame.is_empty() && socket.send(Message::Text((*frame).clone())).await.is_err() {
+                    break;
+                }
+            }
+            _ = fallback_ticker.tick() => {
+                // Fallback only if background RCU publisher is not running (e.g. control-plane standalone test)
+                if engine.cluster.rcu_broadcaster.snapshot().frames_published_total <= 1 {
+                    engine.publish_rcu_snapshot();
+                }
+            }
         }
     }
 }

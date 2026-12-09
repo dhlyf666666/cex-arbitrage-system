@@ -1,9 +1,11 @@
 services:
+  # Default single-node 4-Plane multi-core deployment (serves /desk, /admin, /ws, and /metrics on 8080)
   cex-arbitrage-engine:
     build:
       context: .
       dockerfile: Dockerfile
     container_name: cex-arbitrage-engine
+    command: ["--role", "all-in-one", "--shards", "8"]
     restart: unless-stopped
     ports:
       - "8080:8080"
@@ -25,3 +27,31 @@ services:
     volumes:
       - ./config:/app/config:ro
       - ./data:/app/data
+
+  # Optional Distributed Multi-Plane Profile (`docker compose --profile distributed up -d`):
+  # Splits Market Data Gateway, Strategy Shard Worker, and Admin Control Plane into isolated containers.
+  arb-md-gateway:
+    profiles: ["distributed"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["--role", "md-gateway", "--port", "8081"]
+    restart: unless-stopped
+
+  arb-strategy-shard:
+    profiles: ["distributed"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["--role", "strategy-shard", "--shards", "8", "--port", "8082"]
+    restart: unless-stopped
+
+  arb-control-plane:
+    profiles: ["distributed"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["--role", "control-plane", "--port", "8083"]
+    ports:
+      - "8083:8083"
+    restart: unless-stopped

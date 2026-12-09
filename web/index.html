@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>ArbitrageOS v1.0 — 量化套利实时观测端 &amp; 企业级后台管理系统</title>
+    <title>ArbitrageOS v2.0 — 量化套利实时观测端 &amp; 分布式分片管理后台</title>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
@@ -17,9 +17,9 @@
                 <div class="sidebar-brand">
                     <div class="brand-title">
                         <span>ArbitrageOS</span>
-                        <span class="brand-version">v1.0</span>
+                        <span class="brand-version">v2.0</span>
                     </div>
-                    <div class="brand-sub" data-i18n="brand_sub">多交易所量化套利系统</div>
+                    <div class="brand-sub" data-i18n="brand_sub">多所分片高并发量化套利系统</div>
                 </div>
 
                 <!-- Dual-Portal Switcher -->
@@ -28,7 +28,7 @@
                     <button id="btn-portal-admin" class="portal-tab" onclick="switchPortal('admin')" data-i18n="portal_admin">系统管理后台</button>
                 </div>
 
-                <!-- ================= PORTAL A: 实时观测端二级菜单 (/desk · 4 大分类 8 个页面) ================= -->
+                <!-- ================= PORTAL A: 实时观测端二级菜单 (/desk · 4 大分类 9 个页面) ================= -->
                 <div id="nav-portal-desk">
                     <div class="menu-section">
                         <button class="menu-group-header" onclick="toggleMenuGroup('dgrp-overview')">
@@ -88,6 +88,10 @@
                                 <span data-i18n="d_shields">安全保护与告警</span>
                                 <span id="badge-alerts" class="nav-count">0</span>
                             </button>
+                            <button class="side-btn" data-view="desk-cluster" onclick="switchView('desk-cluster')">
+                                <span data-i18n="d_cluster">集群分片与并发</span>
+                                <span id="badge-shards" class="nav-count">4</span>
+                            </button>
                         </nav>
                     </div>
                 </div>
@@ -136,7 +140,7 @@
                             </button>
                             <button class="side-btn" data-view="adm-instances" onclick="switchView('adm-instances')">
                                 <span data-i18n="m_inst">套利策略管理</span>
-                                <span id="badge-instances" class="nav-count">4</span>
+                                <span id="badge-instances" class="nav-count">5</span>
                             </button>
                             <button class="side-btn" data-view="adm-backtest" onclick="switchView('adm-backtest')">
                                 <span data-i18n="m_backtest">策略历史回测</span>
@@ -174,12 +178,15 @@
                         </nav>
                     </div>
 
-                    <!-- 一级菜单 6：系统与权限管理 -->
+                    <!-- 一级菜单 6：系统架构与权限管理 -->
                     <div class="menu-section">
                         <button class="menu-group-header" onclick="toggleMenuGroup('grp-sys')">
-                            <span data-i18n="g_sys">系统与权限管理</span><span>▾</span>
+                            <span data-i18n="g_sys">架构与权限管理</span><span>▾</span>
                         </button>
                         <nav id="grp-sys" class="side-nav">
+                            <button class="side-btn" data-view="adm-cluster" onclick="switchView('adm-cluster')">
+                                <span data-i18n="m_cluster">集群分片与高并发引擎</span>
+                            </button>
                             <button class="side-btn" data-view="adm-users" onclick="switchView('adm-users')">
                                 <span data-i18n="m_users">角色与账号权限</span>
                             </button>
@@ -257,6 +264,7 @@
                             <button class="btn btn-xs btn-primary" onclick="injectScenario('spatial')">模拟跨所搬砖 (ETH)</button>
                             <button class="btn btn-xs btn-primary" onclick="injectScenario('funding')">模拟高费率吃息 (SOL)</button>
                             <button class="btn btn-xs btn-primary" onclick="injectScenario('triangular')">模拟三角循环 (ETH/BTC)</button>
+                            <button class="btn btn-xs btn-primary" onclick="injectScenario('wick_sniper')">模拟小所插针狙击 (SOL)</button>
                             <button class="btn btn-xs btn-danger" onclick="injectScenario('rollback')">测试单边失败自动平仓</button>
                             <button class="btn btn-xs btn-danger" onclick="injectScenario('frozen_wallet_trap')">测试假差价陷阱拦截</button>
                         </div>
@@ -387,6 +395,7 @@
                                     <button class="inline-seg-btn" data-val="spatial" onclick="setOppFilter('spatial')">跨所现货搬砖</button>
                                     <button class="inline-seg-btn" data-val="funding" onclick="setOppFilter('funding')">期现吃资金费</button>
                                     <button class="inline-seg-btn" data-val="triangular" onclick="setOppFilter('triangular')">单所三角循环</button>
+                                    <button class="inline-seg-btn" data-val="dislocation" onclick="setOppFilter('dislocation')">插针脱钩狙击</button>
                                 </div>
                                 <input id="filter-opp-sym" class="search-input" type="text" placeholder="按币种搜索 (如 BTC、ETH、SOL)..." oninput="if(latestState)renderOpportunities(latestState.recent_opportunities, latestState.stats.opportunities_detected)" />
                             </div>
@@ -631,7 +640,66 @@
                     </div>
                 </section>
 
-                <!-- ================= PORTAL B: 传统清晰企业级管理后台 (/admin · 13 个标准二级菜单页面) ================= -->
+                <!-- 4.3 收益与安全 -> 集群分片与并发负载 (v2.0 4-Plane Partitioned Runtime Telemetry) -->
+                <section id="view-desk-cluster" class="view-pane">
+                    <div class="kpi-strip">
+                        <div class="kpi-card">
+                            <div class="kpi-top">
+                                <span class="kpi-label">一致性哈希策略分片数</span>
+                                <span id="desk-cl-role" class="tag tag-cyan">all-in-one</span>
+                            </div>
+                            <div id="desk-cl-shards" class="kpi-value cyan-text">4 分片</div>
+                            <div id="desk-cl-syms" class="kpi-sub">O(1) 倒排索引路由币对: 0 · 策略绑定: 0</div>
+                        </div>
+                        <div class="kpi-card">
+                            <div class="kpi-top">
+                                <span class="kpi-label">O(1) 倒排索引冗余扫描裁剪率</span>
+                                <span class="tag tag-positive">拒绝全量轮询</span>
+                            </div>
+                            <div id="desk-cl-pruned" class="kpi-value pos">0.0%</div>
+                            <div class="kpi-sub">仅唤醒发生盘口变动的币对所属分片与策略</div>
+                        </div>
+                        <div class="kpi-card">
+                            <div class="kpi-top">
+                                <span class="kpi-label">洪峰背压自动合并旧行情数</span>
+                                <span class="tag">零队列积压</span>
+                            </div>
+                            <div id="desk-cl-conflated" class="kpi-value">0</div>
+                            <div id="desk-cl-wal" class="kpi-sub">异步 WAL 落盘批次: 0 · 队列深度: 0</div>
+                        </div>
+                    </div>
+
+                    <div class="panel">
+                        <div class="panel-header">
+                            <span class="panel-title">ArbitrageOS v2.0 四大解耦运行平面健康监控</span>
+                            <button class="btn btn-xs btn-primary" onclick="switchPortal('admin');switchView('adm-cluster');">去后台扩缩分片与 500 币对压测 →</button>
+                        </div>
+                        <div class="panel-body"><div id="desk-planes-grid" class="grid-2"></div></div>
+                    </div>
+
+                    <div class="grid-2">
+                        <div class="panel">
+                            <div class="panel-header"><span class="panel-title">各一致性哈希 Worker 分片实时吞吐与合并监控</span></div>
+                            <div class="panel-body flush table-scroll">
+                                <table>
+                                    <thead><tr><th>分片编号</th><th class="num">分配币对</th><th class="num">当前待扫脏币对</th><th class="num">已处理批次</th><th class="num">自动合并旧Tick</th><th class="num">单批耗时 (当前/峰值)</th></tr></thead>
+                                    <tbody id="desk-shards-tbody"></tbody>
+                                </table>
+                            </div>
+                        </div>
+                        <div class="panel">
+                            <div class="panel-header"><span class="panel-title">单策略故障隔离沙箱 (catch_unwind) 与微秒耗时看门狗</span></div>
+                            <div class="panel-body flush table-scroll">
+                                <table>
+                                    <thead><tr><th>策略引擎沙箱</th><th>健康状态</th><th class="num">累计计算</th><th class="num">拦截崩溃</th><th class="num">耗时 (当前 / 峰值)</th></tr></thead>
+                                    <tbody id="desk-sandboxes-tbody"></tbody>
+                                </table>
+                            </div>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- ================= PORTAL B: 传统清晰企业级管理后台 (/admin · 14 个标准二级菜单页面) ================= -->
 
                 <!-- 1.1 快速开始 -> 新手配置向导 -->
                 <section id="view-adm-wizard" class="view-pane">
@@ -1083,6 +1151,98 @@
                     </div>
                 </section>
 
+                <!-- 6.0 架构与权限管理 -> 集群分片与高并发引擎 (v2.0 High-Concurrency Architecture Governance) -->
+                <section id="view-adm-cluster" class="view-pane">
+                    <div class="help-callout">
+                        <strong>为什么跑 500 个币对 × 100 个策略也不会卡死或单点雪崩？</strong> ArbitrageOS v2.0 彻底摒弃了 Demo 式的单循环全量扫描，采用<strong>「Cargo 多子包解耦 + 四大运行平面分离 + O(1) 币对倒排索引路由 + 一致性哈希多核分片 + 最新行情覆盖合并 (Latest-Tick Conflation) + 单策略 catch_unwind 崩溃沙箱隔离 + 异步 WAL 批量落盘 + RCU 零锁共享前端广播」</strong>架构。支持单机多核运行，也支持通过 <code>--role md-gateway | strategy-shard | oms-executor | control-plane</code> 拆分为多进程集群部署。
+                    </div>
+
+                    <div class="grid-2">
+                        <div class="panel">
+                            <div class="panel-header"><span class="panel-title">一、在线弹性调整策略计算分片数（零停机热重分片）</span></div>
+                            <div class="panel-body">
+                                <div class="form-grid-2">
+                                    <div class="field">
+                                        <label>策略 Worker 一致性哈希分片核数 (1 ~ 32)</label>
+                                        <select id="adm-shard-count">
+                                            <option value="2">2 个分片（轻量双核云服务器）</option>
+                                            <option value="4" selected>4 个分片（标准 4~8 核推荐）</option>
+                                            <option value="8">8 个分片（高频 150~300 币对）</option>
+                                            <option value="12">12 个分片（重度 300~500 币对）</option>
+                                            <option value="16">16 个分片（机构级专用裸金属）</option>
+                                        </select>
+                                        <span class="field-hint">按基础币种哈希路由，保证同一币种与三角环路落入同一分片，无跨线程锁竞争。</span>
+                                    </div>
+                                    <div class="field">
+                                        <label>异步落盘与前端零锁广播状态</label>
+                                        <div id="adm-wal-rcu-summary" class="help-callout" style="margin:0;">加载中...</div>
+                                    </div>
+                                </div>
+                                <div class="form-actions">
+                                    <button class="btn btn-admin" onclick="applyClusterShardResize()">立即在线热重分片</button>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="panel">
+                            <div class="panel-header"><span class="panel-title">二、高并发极限压测实验室（实测多币对 × 多策略洪峰吞吐）</span></div>
+                            <div class="panel-body">
+                                <div class="form-grid-2">
+                                    <div class="field">
+                                        <label>模拟同时监控币对数</label>
+                                        <input id="bench-pairs" type="number" value="500" min="20" max="2000" />
+                                    </div>
+                                    <div class="field">
+                                        <label>并发运行策略实例数</label>
+                                        <input id="bench-strats" type="number" value="60" min="6" max="300" />
+                                    </div>
+                                    <div class="field">
+                                        <label>压测分片核数</label>
+                                        <input id="bench-shards" type="number" value="8" min="1" max="32" />
+                                    </div>
+                                    <div class="field">
+                                        <label>突发注入行情洪峰条数</label>
+                                        <input id="bench-ticks" type="number" value="25000" min="1000" max="200000" />
+                                    </div>
+                                </div>
+                                <div class="form-actions">
+                                    <button class="btn btn-admin" onclick="runHighScaleBenchmark()">一键运行 500 币对 × 60 策略洪峰压测</button>
+                                </div>
+                                <div id="bench-report-box" class="help-callout" style="margin-top:12px;">点击上方按钮，真实测试 O(1) 倒排索引裁剪率、洪峰旧行情合并率与微秒级分片延迟。</div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="panel">
+                        <div class="panel-header">
+                            <div>
+                                <span class="panel-title">三、单策略故障隔离沙箱 (catch_unwind) 与微秒级 SLA 看门狗</span>
+                                <span class="panel-meta" style="margin-left:8px;">任一策略就算发生代码崩溃 (Panic) 或卡死，也会被瞬间单独隔离，绝不连累其他策略和主程序！</span>
+                            </div>
+                        </div>
+                        <div class="panel-body flush table-scroll">
+                            <table>
+                                <thead>
+                                    <tr><th>策略沙箱 ID</th><th>策略引擎名称</th><th>运行状态</th><th class="num">累计安全执行</th><th class="num">捕获崩溃次数</th><th class="num">超时告警</th><th class="num">单次耗时 (当前 / 峰值 / 预算)</th><th>最近异常信息</th><th>容灾演练与操作</th></tr>
+                                </thead>
+                                <tbody id="adm-sandboxes-tbody"></tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    <div class="panel">
+                        <div class="panel-header"><span class="panel-title">四、各一致性哈希 Worker 分片信箱负载与最新行情合并明细</span></div>
+                        <div class="panel-body flush table-scroll">
+                            <table>
+                                <thead>
+                                    <tr><th>分片 ID</th><th class="num">负责币对数</th><th class="num">当前待处理队列</th><th class="num">累计排空批次</th><th class="num">累计评估行情</th><th class="num">自动合并丢弃过时旧行情</th><th class="num">最近单批耗时</th><th class="num">历史峰值耗时</th></tr>
+                                </thead>
+                                <tbody id="adm-shards-tbody"></tbody>
+                            </table>
+                        </div>
+                    </div>
+                </section>
+
                 <!-- 6.1 系统与权限管理 -> 角色与账号权限 -->
                 <section id="view-adm-users" class="view-pane">
                     <div class="panel">
@@ -1376,7 +1536,7 @@
     <div id="modal-strategy-guide" class="modal-backdrop">
         <div class="modal-card wide">
             <div class="modal-header">
-                <span id="modal-guide-title">策略详解：这 5 种策略到底是怎么赚钱的？</span>
+                <span id="modal-guide-title">策略详解：这 6 种策略到底是怎么赚钱的？</span>
                 <button class="btn btn-xs" onclick="closeModal('modal-strategy-guide')">✕ 关闭</button>
             </div>
             <div class="modal-body">
@@ -1386,6 +1546,7 @@
                     <button class="inline-seg-btn" data-arch="derivatives_funding_lifecycle" onclick="renderModalStrategyGuide('derivatives_funding_lifecycle')">3. 期现套利吃利息</button>
                     <button class="inline-seg-btn" data-arch="auto_graph_triangular" onclick="renderModalStrategyGuide('auto_graph_triangular')">4. 单所三角套利</button>
                     <button class="inline-seg-btn" data-arch="vip_volume_rebalance_assist" onclick="renderModalStrategyGuide('vip_volume_rebalance_assist')">5. 平衡仓位与刷VIP</button>
+                    <button class="inline-seg-btn" data-arch="dislocation_wick_sniper" onclick="renderModalStrategyGuide('dislocation_wick_sniper')">6. 插针脱钩狙击</button>
                 </div>
                 <div id="modal-strategy-guide-content" style="display:flex;flex-direction:column;gap:14px;"></div>
                 <div class="form-actions">

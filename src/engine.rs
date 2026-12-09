@@ -40,9 +40,11 @@ use crate::strategy::StrategyEngine;
 use crate::subscription::{SubscriptionGovernor, SubscriptionPlanSnapshot, SubscriptionTopic};
 use crate::treasury::{TreasuryEngine, TreasurySnapshot};
 use crate::types::{
-    ArbitrageOpportunity, ExchangeId, ExecutionReport, ExecutionStatus, FundingRateTick,
-    InstrumentType, OrderBookSnapshot, StrategyKind,
+    ArbitrageOpportunity, ClusterRuntimeSnapshot, ExchangeId, ExecutionReport, ExecutionStatus,
+    FundingRateTick, InstrumentType, MarketEvent, OrderBookSnapshot, StrategyKind,
 };
+use arb_runtime::ClusterRuntime;
+use tokio::task::AbortHandle;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PnlPoint {
@@ -91,7 +93,7 @@ pub struct DashboardStatePayload {
     pub recent_opportunities: Vec<ArbitrageOpportunity>,
     pub recent_executions: Vec<ExecutionReport>,
     pub pnl_curve: Vec<PnlPoint>,
-    // v1.0 Enterprise Domain Snapshots
+    // v1.0 & v2.0 Enterprise Domain & Partitioned Runtime Snapshots
     pub accounts: Vec<ExchangeAccount>,
     pub rules: Vec<SymbolRoutingRule>,
     pub instances: Vec<StrategyInstance>,
@@ -101,6 +103,7 @@ pub struct DashboardStatePayload {
     pub treasury: TreasurySnapshot,
     pub alpha_decay: AlphaDecaySummary,
     pub discovered_triangles: Vec<TriangularCycleConfig>,
+    pub cluster: ClusterRuntimeSnapshot,
 }
 
 struct TelemetryInner {
@@ -139,6 +142,7 @@ pub struct ArbitrageEngine {
     pub oms: OmsAccountingEngine,
     pub treasury: TreasuryEngine,
     pub backtest_lab: BacktestAndDecayLab,
+    pub cluster: ClusterRuntime,
     pub store: MarketStore,
     pub sim_controller: SimulationController,
     pub strategy_engine: StrategyEngine,
@@ -150,6 +154,8 @@ pub struct ArbitrageEngine {
     paused: Arc<AtomicBool>,
     started_at_ms: i64,
     telemetry: Arc<RwLock<TelemetryInner>>,
+    shard_worker_handles: Arc<parking_lot::Mutex<Vec<AbortHandle>>>,
+    exec_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl ArbitrageEngine {
@@ -175,6 +181,10 @@ impl ArbitrageEngine {
         let oms = OmsAccountingEngine::new();
         let treasury = TreasuryEngine::new();
         let backtest_lab = BacktestAndDecayLab::new();
+        let cluster = ClusterRuntime::new(
+            initial_cfg.cluster.node_role,
+            initial_cfg.cluster.worker_shards,
+        );
 
         let store = MarketStore::new();
         let sim_controller = SimulationController::new();
@@ -240,6 +250,7 @@ impl ArbitrageEngine {
             oms,
             treasury,
             backtest_lab,
+            cluster,
             store,
             sim_controller,
             strategy_engine,
@@ -269,15 +280,130 @@ impl ArbitrageEngine {
                 recent_executions: recent_execs,
                 pnl_curve: initial_curve,
             })),
+            shard_worker_handles: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            exec_gate: Arc::new(tokio::sync::Mutex::new(())),
         };
 
         let _ = engine.reconcile_subscriptions();
         engine
     }
 
+    /// Rebuilds the O(1) FNV-1a Inverted Symbol Dispatch Index & registers isolated strategy sandboxes
+    /// whenever active routing rules, strategy instances, or shard count changes.
+    pub fn sync_cluster_index(&self) {
+        let mut enabled_symbols: Vec<String> = self
+            .rule_engine
+            .list_rules()
+            .into_iter()
+            .filter(|r| r.enabled)
+            .map(|r| r.symbol)
+            .collect();
+        let cfg = self.config_mgr.get();
+        for sym in &cfg.strategies.spatial.symbols {
+            if !enabled_symbols.contains(sym) {
+                enabled_symbols.push(sym.clone());
+            }
+        }
+        for sym in &cfg.strategies.dislocation.symbols {
+            if !enabled_symbols.contains(sym) {
+                enabled_symbols.push(sym.clone());
+            }
+        }
+
+        let instances = self.rule_engine.list_instances();
+        let bindings: Vec<(String, Vec<String>)> = instances
+            .iter()
+            .filter(|i| i.enabled)
+            .map(|i| (i.instance_id.clone(), i.symbols.clone()))
+            .collect();
+
+        let discovered = discover_triangular_cycles(&enabled_symbols, &["USDT"]);
+        let tri_tuples: Vec<(String, String, String)> = discovered
+            .iter()
+            .map(|c| {
+                (
+                    c.leg1_symbol.clone(),
+                    c.leg2_symbol.clone(),
+                    c.leg3_symbol.clone(),
+                )
+            })
+            .collect();
+
+        let num_shards = self.cluster.shard_count();
+        self.cluster
+            .symbol_index
+            .rebuild(&enabled_symbols, &bindings, &tri_tuples, num_shards);
+
+        // Ensure core execution sandboxes are pre-registered for real-time watchdog visibility
+        self.cluster
+            .sandbox
+            .ensure_registered("core-spatial", "Cross-CEX Spatial Engine");
+        self.cluster
+            .sandbox
+            .ensure_registered("core-funding", "Spot-Perp Funding Engine");
+        self.cluster
+            .sandbox
+            .ensure_registered("core-triangular", "Auto-Graph Triangular Engine");
+        self.cluster.sandbox.ensure_registered(
+            "core-dislocation-sniper",
+            "Dislocation & Wick Sniper Engine",
+        );
+    }
+
+    /// Hot-resizes the partitioned worker shard pool, rebuilds the O(1) symbol routing table,
+    /// and seamlessly restarts active async shard worker tasks if the runtime loop is running.
+    pub fn resize_cluster_shards(&self, new_count: usize) -> usize {
+        let mut enabled_symbols: Vec<String> = self
+            .rule_engine
+            .list_rules()
+            .into_iter()
+            .filter(|r| r.enabled)
+            .map(|r| r.symbol)
+            .collect();
+        let cfg = self.config_mgr.get();
+        for sym in &cfg.strategies.spatial.symbols {
+            if !enabled_symbols.contains(sym) {
+                enabled_symbols.push(sym.clone());
+            }
+        }
+        let bindings: Vec<(String, Vec<String>)> = self
+            .rule_engine
+            .list_instances()
+            .into_iter()
+            .filter(|i| i.enabled)
+            .map(|i| (i.instance_id, i.symbols))
+            .collect();
+        let discovered = discover_triangular_cycles(&enabled_symbols, &["USDT"]);
+        let tri_tuples: Vec<(String, String, String)> = discovered
+            .iter()
+            .map(|c| {
+                (
+                    c.leg1_symbol.clone(),
+                    c.leg2_symbol.clone(),
+                    c.leg3_symbol.clone(),
+                )
+            })
+            .collect();
+
+        let applied =
+            self.cluster
+                .resize_shards(new_count, &enabled_symbols, &bindings, &tri_tuples);
+        let _ = self.config_mgr.update_with(true, |c| {
+            c.cluster.worker_shards = applied;
+            Ok(())
+        });
+
+        let had_running_workers = !self.shard_worker_handles.lock().is_empty();
+        if had_running_workers {
+            self.spawn_partitioned_shard_workers();
+        }
+        applied
+    }
+
     /// Recomputes dynamic WebSocket topic subscriptions & connection shards whenever rules, instances,
     /// accounts, or subscription governor settings change.
     pub fn reconcile_subscriptions(&self) -> (Vec<SubscriptionTopic>, Vec<SubscriptionTopic>) {
+        self.sync_cluster_index();
         let sub_cfg = self.sub_governor.config();
         let desired = self.rule_engine.build_desired_subscription_set(
             &self.account_registry,
@@ -438,6 +564,19 @@ impl ArbitrageEngine {
     /// Exports Prometheus OpenMetrics text format for institutional Grafana scraping (`GET /metrics`).
     pub fn export_prometheus_metrics(&self) -> String {
         let snap = self.dashboard_snapshot();
+        let conflated_total: u64 = snap
+            .cluster
+            .shards
+            .iter()
+            .map(|s| s.conflated_ticks_total)
+            .sum();
+        let panics_total: u64 = snap
+            .cluster
+            .sandboxes
+            .iter()
+            .map(|s| s.panics_caught_total)
+            .sum();
+
         format!(
             "# HELP arbitrage_net_pnl_usd Cumulative realized net PnL in USD\n\
              # TYPE arbitrage_net_pnl_usd gauge\n\
@@ -465,7 +604,22 @@ impl ArbitrageEngine {
              arbitrage_pruned_ws_topics_total {}\n\
              # HELP arbitrage_circuit_breaker_active 1 if risk circuit breaker is tripped, else 0\n\
              # TYPE arbitrage_circuit_breaker_active gauge\n\
-             arbitrage_circuit_breaker_active {}\n",
+             arbitrage_circuit_breaker_active {}\n\
+             # HELP arbitrage_cluster_worker_shards Active consistent-hash partitioned worker shards\n\
+             # TYPE arbitrage_cluster_worker_shards gauge\n\
+             arbitrage_cluster_worker_shards {}\n\
+             # HELP arbitrage_conflated_ticks_total Stale intermediate market ticks coalesced under burst backpressure\n\
+             # TYPE arbitrage_conflated_ticks_total counter\n\
+             arbitrage_conflated_ticks_total {}\n\
+             # HELP arbitrage_sandbox_panics_caught_total Strategy panics isolated by catch_unwind without crashing runtime\n\
+             # TYPE arbitrage_sandbox_panics_caught_total counter\n\
+             arbitrage_sandbox_panics_caught_total {}\n\
+             # HELP arbitrage_wal_flushed_records_total Records committed asynchronously via write-behind WAL batcher\n\
+             # TYPE arbitrage_wal_flushed_records_total counter\n\
+             arbitrage_wal_flushed_records_total {}\n\
+             # HELP arbitrage_inverted_index_pruned_pct Percentage of redundant O(N*M) strategy scans pruned by O(1) index\n\
+             # TYPE arbitrage_inverted_index_pruned_pct gauge\n\
+             arbitrage_inverted_index_pruned_pct {}\n",
             snap.stats.cumulative_pnl_usd,
             snap.stats.trades_filled,
             snap.stats.trades_rolled_back,
@@ -474,22 +628,124 @@ impl ArbitrageEngine {
             snap.treasury.in_flight_usd,
             snap.subscriptions.active_topics_count,
             snap.subscriptions.pruned_idle_topics_count,
-            if snap.risk.circuit_breaker_active { 1 } else { 0 }
+            if snap.risk.circuit_breaker_active { 1 } else { 0 },
+            snap.cluster.worker_shards_count,
+            conflated_total,
+            panics_total,
+            snap.cluster.wal_writer.flushed_records_total,
+            snap.cluster.inverted_index_pruned_pct,
         )
     }
 
+    /// Pre-serializes a single shared `Arc<String>` JSON snapshot for all concurrent WebSocket UI tabs (RCU pattern).
+    pub fn publish_rcu_snapshot(&self) {
+        let total_books = self.store.all_books().len();
+        let snap = self.dashboard_snapshot();
+        if let Ok(json_frame) = serde_json::to_string(&snap) {
+            self.cluster
+                .rcu_broadcaster
+                .publish_frame(json_frame, total_books);
+        }
+    }
+
+    /// Spawns (or hot-restarts on shard resize) the `N` consistent-hash partitioned strategy shard worker tasks.
+    pub fn spawn_partitioned_shard_workers(&self) {
+        let mut guard = self.shard_worker_handles.lock();
+        for old in guard.drain(..) {
+            old.abort();
+        }
+
+        let mailboxes = self.cluster.mailboxes();
+        for mailbox in mailboxes {
+            let eng = self.clone();
+            let jh = tokio::spawn(async move {
+                loop {
+                    let dirty_batch = mailbox.wait_for_dirty_batch(32).await;
+                    if dirty_batch.is_empty() {
+                        continue;
+                    }
+                    let t0 = std::time::Instant::now();
+                    eng.evaluate_shard_dirty_batch(&dirty_batch).await;
+                    let elapsed_us = t0.elapsed().as_micros() as u64;
+                    mailbox.record_batch_evaluated(dirty_batch.len() as u64, elapsed_us);
+                }
+            });
+            guard.push(jh.abort_handle());
+        }
+    }
+
     pub fn spawn_loop(&self, mut shutdown: watch::Receiver<bool>) -> JoinHandle<()> {
+        self.sync_cluster_index();
+        let sys_cfg = self.config_mgr.get();
+        let wal_tel = self.audit_store.start_async_wal_pipeline(
+            sys_cfg.cluster.wal_queue_capacity,
+            sys_cfg.cluster.wal_batch_size,
+            sys_cfg.cluster.wal_flush_interval_ms,
+        );
+        self.cluster.attach_wal_telemetry(wal_tel);
+        self.publish_rcu_snapshot();
+        self.spawn_partitioned_shard_workers();
+
         let engine = self.clone();
         tokio::spawn(async move {
             let mut rx = engine.store.subscribe();
-            let mut fallback_tick = tokio::time::interval(Duration::from_millis(150));
+            let ws_ms = engine.config_mgr.get().server.ws_push_interval_ms.max(150);
+            let mut rcu_timer = tokio::time::interval(Duration::from_millis(ws_ms));
+            let mut mtm_timer = tokio::time::interval(Duration::from_secs(1));
             let mut funding_timer = tokio::time::interval(Duration::from_secs(45));
             funding_timer.tick().await;
-            info!("Enterprise ArbitrageOS v1.0 evaluation, MTM, lifecycle & risk loop started");
+
+            info!(
+                shards = engine.cluster.shard_count(),
+                role = ?engine.cluster.active_role,
+                "ArbitrageOS v2.0 4-Plane Partitioned Runtime (O(1) Router + Conflating Shards + Async WAL + RCU Broadcaster) started"
+            );
 
             loop {
                 tokio::select! {
-                    _ = shutdown.changed() => break,
+                    _ = shutdown.changed() => {
+                        let mut guard = engine.shard_worker_handles.lock();
+                        for h in guard.drain(..) {
+                            h.abort();
+                        }
+                        break;
+                    }
+                    evt_res = rx.recv() => {
+                        match evt_res {
+                            Ok(MarketEvent::OrderBookUpdated(key)) => {
+                                engine.cluster.route_dirty_symbol(&key.symbol);
+                            }
+                            Ok(MarketEvent::FundingUpdated(_, symbol)) => {
+                                engine.cluster.route_dirty_symbol(&symbol);
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                        // Drain any immediately buffered events in O(1) into ConflatingShardMailboxes
+                        while let Ok(ev) = rx.try_recv() {
+                            match ev {
+                                MarketEvent::OrderBookUpdated(k) => engine.cluster.route_dirty_symbol(&k.symbol),
+                                MarketEvent::FundingUpdated(_, s) => engine.cluster.route_dirty_symbol(&s),
+                            }
+                        }
+                    }
+                    _ = rcu_timer.tick() => {
+                        engine.publish_rcu_snapshot();
+                    }
+                    _ = mtm_timer.tick() => {
+                        let auto_exit_ids = engine.position_mgr.mark_to_market(
+                            &engine.store,
+                            engine.config_mgr.get().strategies.funding.auto_exit_annualized_yield_pct,
+                        );
+                        for pos_id in auto_exit_ids {
+                            let _ = engine
+                                .close_hedged_position(
+                                    pos_id,
+                                    "Auto-lifecycle unwind: funding APR below threshold or Perp Liquidation Shield (<15% dist)",
+                                )
+                                .await;
+                        }
+                    }
                     _ = funding_timer.tick() => {
                         if engine.config_mgr.get().execution_mode == ExecutionMode::Paper
                             && engine.position_mgr.open_count() > 0
@@ -497,16 +753,48 @@ impl ArbitrageEngine {
                             let _ = engine.settle_open_funding();
                         }
                     }
-                    _ = rx.recv() => {
-                        while rx.try_recv().is_ok() {}
-                        engine.evaluate_step().await;
-                    }
-                    _ = fallback_tick.tick() => {
-                        engine.evaluate_step().await;
-                    }
                 }
             }
         })
+    }
+
+    /// Evaluates ONLY the dirty symbols assigned to a single consistent-hash shard inside fault-isolated sandboxes.
+    pub async fn evaluate_shard_dirty_batch(&self, dirty_symbols: &[String]) {
+        let now_ms = Utc::now().timestamp_millis();
+        let active_rule_syms: Vec<String> = self
+            .rule_engine
+            .list_rules()
+            .into_iter()
+            .filter(|r| r.enabled)
+            .map(|r| r.symbol)
+            .collect();
+        let discovered_cycles = discover_triangular_cycles(&active_rule_syms, &["USDT"]);
+
+        let (opportunities, caught_panics) = self.strategy_engine.scan_dirty_batch_sandboxed(
+            dirty_symbols,
+            &self.cluster,
+            &discovered_cycles,
+            &self.store,
+            Some(&self.portfolio),
+            now_ms,
+        );
+
+        for (sandbox_id, panic_msg) in caught_panics {
+            self.alert_mgr.emit(
+                AlertSeverity::Critical,
+                "strategy_sandbox_panic",
+                format!("Strategy Sandbox Quarantined ({})", sandbox_id),
+                format!(
+                    "catch_unwind isolated fatal panic without crashing worker shard: {}",
+                    panic_msg
+                ),
+            );
+        }
+
+        if !opportunities.is_empty() {
+            self.process_detected_opportunities(opportunities, now_ms)
+                .await;
+        }
     }
 
     pub async fn evaluate_step(&self) {
@@ -562,7 +850,20 @@ impl ArbitrageEngine {
             }
         }
 
-        // 3. Filter through granular SymbolRoutingRule Matrix (account mapping, directional blocks, spread overrides)
+        if !opportunities.is_empty() {
+            self.process_detected_opportunities(opportunities, now_ms)
+                .await;
+        }
+    }
+
+    async fn process_detected_opportunities(
+        &self,
+        mut opportunities: Vec<ArbitrageOpportunity>,
+        now_ms: i64,
+    ) {
+        let sys_cfg = self.config_mgr.get();
+
+        // Filter through granular SymbolRoutingRule Matrix (account mapping, directional blocks, spread overrides)
         opportunities.retain(|opp| {
             let Some(first_leg) = opp.legs.first() else {
                 return false;
@@ -571,7 +872,11 @@ impl ArbitrageEngine {
                 if !rule.enabled {
                     return false;
                 }
-                if opp.strategy == StrategyKind::Spatial && opp.legs.len() >= 2 {
+                if matches!(
+                    opp.strategy,
+                    StrategyKind::Spatial | StrategyKind::Dislocation
+                ) && opp.legs.len() >= 2
+                {
                     if !rule.allows_direction(
                         opp.legs[0].exchange,
                         opp.legs[1].exchange,
@@ -579,9 +884,11 @@ impl ArbitrageEngine {
                     ) {
                         return false;
                     }
-                    if let Some(min_override) = rule.min_net_spread_bps_override {
-                        if opp.net_edge_bps < min_override {
-                            return false;
+                    if opp.strategy == StrategyKind::Spatial {
+                        if let Some(min_override) = rule.min_net_spread_bps_override {
+                            if opp.net_edge_bps < min_override {
+                                return false;
+                            }
                         }
                     }
                 }
@@ -647,6 +954,9 @@ impl ArbitrageEngine {
                             ),
                             StrategyKind::Triangular => {
                                 matches!(inst.archetype, StrategyArchetype::AutoGraphTriangular)
+                            }
+                            StrategyKind::Dislocation => {
+                                matches!(inst.archetype, StrategyArchetype::DislocationWickSniper)
                             }
                         }
                 })
@@ -741,12 +1051,17 @@ impl ArbitrageEngine {
                 }
             }
 
+            // Serialize OMS validation + order dispatch across concurrent shards to prevent double-spending margin
+            let _oms_lock = self.exec_gate.lock().await;
             if self
                 .risk_engine
                 .validate_opportunity(&opp, &self.store, &self.portfolio, now_ms)
                 .is_ok()
             {
-                if opp.strategy == StrategyKind::Spatial {
+                if matches!(
+                    opp.strategy,
+                    StrategyKind::Spatial | StrategyKind::Dislocation
+                ) {
                     self.backtest_lab
                         .spawn_post_signal_decay_probe(opp.clone(), self.store.clone());
                 }
@@ -967,6 +1282,12 @@ impl ArbitrageEngine {
             enabled_exchanges: enabled_exchanges.clone(),
         };
 
+        let mut capped_books = self.store.all_books();
+        let cap = self.cluster.rcu_broadcaster.serialized_books_cap();
+        if capped_books.len() > cap {
+            capped_books.truncate(cap);
+        }
+
         DashboardStatePayload {
             stats,
             risk: self
@@ -976,7 +1297,7 @@ impl ArbitrageEngine {
             inventory_skew,
             positions: self.position_mgr.all_positions(),
             alerts: self.alert_mgr.recent_alerts(),
-            books: self.store.all_books(),
+            books: capped_books,
             funding: self.store.all_funding(),
             wallets: self.portfolio.snapshot_wallets(&self.store),
             recent_opportunities: guard.recent_opportunities.iter().cloned().collect(),
@@ -991,6 +1312,7 @@ impl ArbitrageEngine {
             treasury: self.treasury.snapshot(&self.portfolio, &self.store),
             alpha_decay: self.backtest_lab.decay_summary(),
             discovered_triangles,
+            cluster: self.cluster.snapshot(),
         }
     }
 }

@@ -31,12 +31,40 @@ pub struct SystemConfig {
     pub feed_mode: FeedMode,
     pub symbols: Vec<String>,
     pub server: ServerConfig,
+    #[serde(default)]
+    pub cluster: ClusterRuntimeConfig,
     pub exchanges: ExchangesConfig,
     pub strategies: StrategiesConfig,
     pub risk: RiskConfig,
     #[serde(default)]
     pub alerts: AlertsConfig,
     pub paper: PaperConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterRuntimeConfig {
+    #[serde(default)]
+    pub node_role: crate::types::NodeRole,
+    pub worker_shards: usize,
+    pub wal_queue_capacity: usize,
+    pub wal_batch_size: usize,
+    pub wal_flush_interval_ms: u64,
+    pub strategy_sla_budget_us: u64,
+    pub rcu_books_cap: usize,
+}
+
+impl Default for ClusterRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            node_role: crate::types::NodeRole::AllInOne,
+            worker_shards: 4,
+            wal_queue_capacity: 8192,
+            wal_batch_size: 64,
+            wal_flush_interval_ms: 40,
+            strategy_sla_budget_us: 8000,
+            rcu_books_cap: 48,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +131,43 @@ pub struct StrategiesConfig {
     pub spatial: SpatialStrategyConfig,
     pub funding: FundingStrategyConfig,
     pub triangular: TriangularStrategyConfig,
+    #[serde(default)]
+    pub dislocation: DislocationStrategyConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DislocationStrategyConfig {
+    pub enabled: bool,
+    /// Max allowed divergence (bps) between the two healthy anchor exchanges (e.g. Binance & OKX)
+    pub max_anchor_divergence_bps: Decimal,
+    /// Minimum flash-wick / stale-quote divergence (bps) from dual-anchor consensus to trigger sniping
+    pub min_dislocation_bps: Decimal,
+    /// Maximum rational dislocation ceiling (bps); larger drops are blocked as likely token exploits / insolvencies
+    pub max_dislocation_bps: Decimal,
+    /// Isolated per-order capital cap (USD) when sniping illiquid/lagging venues
+    pub target_notional_usd: Decimal,
+    /// Immediately lock directional Beta with 1x Perp hedge on primary anchor venue
+    pub hedge_with_anchor_perp: bool,
+    pub symbols: Vec<String>,
+}
+
+impl Default for DislocationStrategyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_anchor_divergence_bps: dec!(25.0),
+            min_dislocation_bps: dec!(160.0),
+            max_dislocation_bps: dec!(1200.0),
+            target_notional_usd: dec!(800.0),
+            hedge_with_anchor_perp: true,
+            symbols: vec![
+                "BTC/USDT".to_string(),
+                "ETH/USDT".to_string(),
+                "SOL/USDT".to_string(),
+                "ARB/USDT".to_string(),
+            ],
+        }
+    }
 }
 
 fn default_depth_ratio() -> Decimal {

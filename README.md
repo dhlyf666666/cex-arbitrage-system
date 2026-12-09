@@ -1,10 +1,13 @@
-# ArbitrageOS v1.0 — Commercial-Grade Dual-Portal CEX Arbitrage Platform (Rust)
+# ArbitrageOS v2.0 — Partitioned Multi-Shard CEX Arbitrage Runtime & Dual-Portal Control Plane (Rust)
 
 **English** | **[简体中文](./README.zh-CN.md)**
 
-An institutional-grade, commercial-ready **Centralized Exchange (CEX) Arbitrage Trading Desk & Independent Admin Control Plane** written from scratch in **Rust** (`Tokio` + native WebSockets + `rust_decimal` + `aes-gcm` AES-256-GCM Vault + `rusqlite` SQLite WAL + `Axum` + Prometheus `/metrics`).
+An institutional-grade, high-concurrency **Centralized Exchange (CEX) Arbitrage Trading Runtime & Governance Control Plane** engineered from scratch as a **3-Crate Rust Workspace (`arb-types` + `arb-runtime` + core engine)** (`Tokio` multi-shard runtime + native WebSockets + `rust_decimal` + `aes-gcm` AES-256-GCM Vault + `rusqlite` Async Write-Behind WAL + `Axum` + Prometheus `/metrics`).
 
-Engineered for real-world multi-account quantitative operations across **Binance**, **OKX**, and **Bybit**, featuring strict separation between **Portal A: Real-Time Observation Desk (`/desk`, 8 Apple HIG views)** and **Portal B: Dedicated System & Risk Admin Console (`/admin`, 13 enterprise views)**, **4-Role RBAC (`SuperAdmin`, `RiskOfficer`, `QuantOperator`, `Viewer`)**, **Granular Symbol × Account × Direction × Depth Routing Rules**, **Dynamic WebSocket Connection Sharding & Bandwidth Pruning**, and **12 Enterprise Quantitative Safeguards**.
+Designed for real-world multi-account quantitative trading across **Binance**, **OKX**, and **Bybit** at **500+ Trading Pairs × 100+ Concurrent Strategy Instances**:
+- **Zero-Monolith 4-Plane Partitioned Architecture**: Combines an **$O(1)$ FNV-1a Inverted Dirty-Symbol Dispatch Index (>99% redundant scan pruning)**, **Consistent-Hash Worker Shards (`1..32 Shards`)**, **Latest-Tick Conflation Mailboxes (zero burst queue lag)**, **Per-Strategy `std::panic::catch_unwind` Fault Sandboxes**, **Async Write-Behind SQLite WAL Batching (`<100 ns` hot-path enqueue)**, and **Zero-Lock RCU Shared JSON WebSocket Broadcasting** — runnable all-in-one or horizontally split via `--role`.
+- **6 Production Arbitrage Strategy Archetypes**: Now featuring the **6th Strategy — Anchor-Target Dislocation & Flash-Wick Sniper**, using `Binance + OKX` Dual-Anchor Consensus (`<= 25 bps`) to snipe `1.6%–12%` thin-venue liquidity vacuums while locking 100% directional Beta on millisecond zero with a `1x Perp` hedge.
+- **Apple HIG Dual-Portal Web Console (`EN / 中文`)**: Strict separation between **Portal A: Real-Time Observation Desk (`/desk`, 9 views)** and **Portal B: Dedicated Admin & Cluster Control Console (`/admin`, 14 views)** governed by **4-Role RBAC**.
 
 ---
 
@@ -13,9 +16,9 @@ Engineered for real-world multi-account quantitative operations across **Binance
 | Document | English | 简体中文 |
 |----------|---------|---------|
 | **README Overview** | [README.md](./README.md) | [README.zh-CN.md](./README.zh-CN.md) |
-| **System & 12-Domain Quantitative Architecture** | [docs/en/architecture.md](./docs/en/architecture.md) | [docs/zh-CN/architecture.md](./docs/zh-CN/architecture.md) |
+| **v2.0 Sharded High-Concurrency & 6-Strategy Architecture** | [docs/en/architecture.md](./docs/en/architecture.md) | [docs/zh-CN/architecture.md](./docs/zh-CN/architecture.md) |
 | **Dual-Portal Admin & Trading Operations Guide** | [docs/en/admin-guide.md](./docs/en/admin-guide.md) | [docs/zh-CN/admin-guide.md](./docs/zh-CN/admin-guide.md) |
-| **REST, RBAC Admin, WebSocket & Prometheus API** | [docs/en/api-reference.md](./docs/en/api-reference.md) | [docs/zh-CN/api-reference.md](./docs/zh-CN/api-reference.md) |
+| **REST, Cluster Governance, WebSocket & Prometheus API** | [docs/en/api-reference.md](./docs/en/api-reference.md) | [docs/zh-CN/api-reference.md](./docs/zh-CN/api-reference.md) |
 
 ---
 
@@ -38,74 +41,58 @@ Engineered for real-world multi-account quantitative operations across **Binance
 
 ---
 
-## What Makes ArbitrageOS v1.0 Commercial-Grade
+## What Makes ArbitrageOS v2.0 Production-Grade
 
-### 1. Dual-Portal Architecture & 4-Tier RBAC (`中文 / EN`)
-- **Portal A — Real-Time Observation Desk (`/desk`, 8 Apple HIG Views)**: Live Desk Overview (Protected NAV, Net PnL, 50ms Alpha Survival), Dedicated Filterable Arbitrage Opportunities Center, L2/BBO Orderbook & Funding Matrix, Live WS Shard Topology & Bandwidth Governor, Derivatives Liquidation & ADL Monitor, OMS Blotter & Residual Dust Sweeper, PnL Waterfall Attribution & Alpha Decay Analyzer, and Black-Swan Active Defense Shields.
-- **Portal B — Dedicated Admin Control Console (`/admin`, 13 Enterprise Views)**: 3-Step Guided Onboarding Wizard & 1-Click Preset Marketplace, Multi-Account & Sub-Account Encrypted Vault, Market Data Depth & WS Sharding Governor, Instrument Precision & Wallet Health Catalog, Granular Symbol × Account × Direction × Depth Rule Matrix, Strategy Factory & 4-Stage Canary Lifecycle (`Backtest -> ShadowPaper -> CanaryLive -> ProductionLive`) with built-in plain-language Strategy Details modals, Event-Driven Latency Backtester, Cross-Exchange Protected NAV Transfers, Macro Base-Inventory Beta Hedger, RiskOfficer Master Ceilings, Multi-Channel Webhook Alerts, and RBAC Users & Config Version Rollback.
-- **4-Role RBAC Separation**:
-  - `SuperAdmin`: Full system control including AES-256-GCM encrypted API credentials and RBAC users.
-  - `RiskOfficer`: Exclusively governs `MasterRiskCeiling` (hard order/exposure/drawdown caps & Black-Swan thresholds).
-  - `QuantOperator`: Configures strategy instances and symbol rules, strictly bounded by `RiskOfficer` ceilings (`HTTP 403` on breach).
-  - `Viewer`: Read-only audit access (`HTTP 403` on any mutating endpoint).
+### 1. High-Scale 4-Plane Sharded Runtime (`crates/arb-runtime` & `crates/arb-types`)
+- **Multi-Crate Cargo Workspace & Distributed Node Roles**: Decouples pure domain types (`crates/arb-types`), high-concurrency runtime primitives (`crates/arb-runtime`), and exchange/control-plane logic. Run in-process (`--role all-in-one --shards 8`) or split into dedicated nodes (`--role md-gateway | strategy-shard | oms-executor | control-plane`).
+- **$O(1)$ Inverted Dirty-Symbol Index & Online Shard Resizing**: Maps `Symbol -> { shard_id, strategy_ids, triangle_indices }` via FNV-1a base-asset hashing, pruning **>99%** of naive $O(\text{Pairs} \times \text{Strategies})$ scans and supporting **zero-downtime hot shard resizing (`1..32 Shards`)** from `/admin`.
+- **Latest-Tick Conflation Backpressure (`ConflatingShardMailbox`)**: Coalesces intermediate stale ticks in $O(1)$ during 25,000+ tick market bursts so queue lag never accumulates and memory stays strictly $O(\text{Unique Symbols})$.
+- **Per-Strategy `catch_unwind` Fault Sandbox & SLA Watchdog (`StrategySandboxSupervisor`)**: Isolates any panicking or latency-breaching strategy (`QuarantinedPanic` / `QuarantinedLatencySla`) without crashing worker threads or interrupting sibling strategies (includes 1-click live panic fault drills & recovery in `/admin`).
+- **Async Write-Behind WAL Batcher & Zero-Lock RCU UI Broadcaster**: Non-blocking `<100 ns` `mpsc` enqueue with batched SQLite WAL commits on `spawn_blocking`, plus a pre-serialized shared `Arc<String>` WebSocket snapshot cache serving 100+ browser tabs with zero trading-lock contention.
 
-### 2. Granular Routing Rules & Dynamic Market Data Subscription Governor
-- **Per-Symbol × Per-Account × Direction Rule Matrix (`src/rules/mod.rs`)**: Choose exact trading pairs (`BTC/USDT`, `ETH/USDT`, `SOL/USDT`, `ARB/USDT`, `XRP/USDT`, `DOGE/USDT`, cross pairs), bind specific exchange accounts/sub-accounts per pair, block one-way directions (e.g., `okx->binance`), and set per-symbol spread/notional overrides.
-- **4 Configurable Depth Tiers & Auto-Sharding (`src/subscription/mod.rs`)**:
-  - `BBO` (`@bookTicker` / `bbo-tbt` / `orderbook.1`) for ultra-low-latency majors (~4 kbps/stream),
-  - `L2Top5` (`@depth5` / `books5`) for standard multi-level VWAP sweep,
-  - `L2Top20` (`@depth20` / `books`) for thinner altcoins,
-  - `L2Incremental50` (50-level incremental book with sequence validation).
-  - Automatically **UNSUBSCRIBES idle pairs**, batches control frames (`<= 10` topics/frame for Bybit compliance), and splits connections across **WebSocket Shards** when stream counts grow.
+### 2. Six Production Arbitrage Strategy Archetypes
+1. **Cross-CEX Spot Taker-Taker (`SpatialTakerTaker`)**: Simultaneous dual-leg IOC limit orders with Cross-Venue LCM step quantization and millisecond single-leg auto-rollback.
+2. **Cross-CEX Maker-Taker Rebate (`SpatialMakerTaker`)**: Rests passive Post-Only limit orders on follower venues to cut fees by 50%+ (or earn Maker rebates) with instant IOC hedging on fill.
+3. **UTA Delta-Neutral Funding Carry (`DerivativesFundingLifecycle`)**: Long Spot + Short 1x Perp to collect 8h/4h funding payouts with `<15%` liquidation distance auto-deleveraging.
+4. **Auto-Graph Triangular Cycle (`AutoGraphTriangular`)**: Single-exchange pure-USDT 3-leg cross-rate cycles (`USDT -> BTC -> ETH -> USDT`) discovered automatically.
+5. **Zero-Fee Inventory Rebalancer & VIP Assist (`VipVolumeRebalanceAssist`)**: Rebalances split coin/USDT inventory at net break-even after fees, saving withdrawal gas while climbing VIP tiers.
+6. **Anchor-Target Dislocation & Flash-Wick Sniper (`DislocationWickSniper`)**: Uses **Dual-Anchor Consensus** (`Binance + OKX` aligned within `<= 25 bps`) to detect genuine single-venue flash-wick liquidity vacuums (`160..1200 bps` / `1.6%..12%`), enforcing **4 Iron Safeguards**: ① Dual-anchor alignment, ② Mandatory open deposit/withdrawal wallet status, ③ `1,200 bps` exploit ceiling, and ④ Millisecond-zero `1x Perp` delta-lock hedge on the primary anchor.
 
-### 3. Real-World Exchange Precision, UTA & Execution Safeguards
-- **Cross-Venue LCM Lot Quantizer & Spot Fee-in-Base Gross-Up (`src/catalog/mod.rs`)**: Aligns order sizes across Spot lots (`0.00001 BTC`) and Perp contract multipliers (`0.01 BTC/contract` on OKX), automatically grossing up Spot Buy quantities when platform token discounts (BNB/OKB) are disabled so net received base assets match the short/sell leg without naked delta leakage, while sweeping fractional dust via `OmsAccountingEngine`.
-- **Unified Trading Account (UTA) & Negative Maker Rebates (`src/accounts/mod.rs`)**: Models `ClassicSplit` vs `UnifiedTradingAccount` shared collateral, negative Maker fee rebates (e.g., `-0.50 bps`), per-account token-bucket rate limiters reserving `15%` quota for emergency unwinds, and live **NTP Server Clock Offset Diagnostics**.
-- **5 Black-Swan Active Defense Shields (`src/risk/mod.rs` & `src/positions/mod.rs`)**:
-  1. **Suspended-Wallet Fake-Spread Trap Shield** (checks deposit/withdraw status & caps rational spatial spread at `150 bps`),
-  2. **Stablecoin Depeg Shield** (real-time BBO watch on `USDC/USDT` & `FDUSD/USDT`, halting above `35 bps` depeg),
-  3. **Volatility Toxicity Shield** (halts entry during flash-crash velocity spikes),
-  4. **Per-Venue Fault Isolation Pod** (isolates a single degraded exchange while healthy venues continue trading),
-  5. **Perp Liquidation Distance Auto-Deleverage** (triggers synchronized dual-leg unwind if `distance_to_liq_pct < 15%`).
-- **Protected NAV Cross-Chain Treasury & Macro Base-Inventory Beta Hedger (`src/treasury/mod.rs`)**:
-  - Tracks **In-Flight Cross-Chain Transfers** inside `total_protected_nav_usd` (`wallet_equity + in_flight_usd`) so withdrawals never false-trigger the Daily Drawdown Kill-Switch, while routing via the cheapest open blockchain (`Arbitrum One` \$0.10 vs `TRC20` \$1.00).
-  - **Macro Base-Inventory Perp Hedger** neutralizes `100%` of Spot working inventory Beta (`BTC`, `ETH`, `SOL`).
+### 3. Enterprise Execution, Treasury & Risk Safeguards
+- **Cross-Venue LCM Lot Quantizer & Spot Fee-in-Base Gross-Up (`src/catalog/mod.rs`)**: Aligns Spot lots and Perp contract multipliers while grossing up Spot Buy orders when BNB/OKB fee discounts are disabled to eliminate naked short delta leakage.
+- **Protected In-Flight NAV & Macro Spot Inventory Beta Hedger (`src/treasury/mod.rs`)**: Prevents cross-chain rebalancing withdrawals from false-triggering Daily Drawdown Kill-Switches and locks 100% of working Spot inventory USD value via 1x Perp shorts.
+- **4-Role RBAC (`SuperAdmin`, `RiskOfficer`, `QuantOperator`, `Viewer`)**, **AES-256-GCM Secret Vault**, **4-Tier Market Depth Governor (`BBO / L2-5 / L2-20 / L2-50`)**, and **1-Click SQLite Config Version Rollback**.
 
 ---
 
-## Architecture Diagram
+## Architecture Diagram (ArbitrageOS v2.0)
 
 ```mermaid
 flowchart TB
-    subgraph Portals["Dual-Portal Web Application (中文 / EN + 4-Role RBAC)"]
-        Desk["Portal A: Observation Desk (/desk · 8 Apple HIG Views)"]
-        Admin["Portal B: Admin Control Console (/admin · 13 Config Views)"]
+    subgraph Portals["Dual-Portal Web Console (EN / 中文 + 4-Role RBAC)"]
+        Desk["Portal A: Observation Desk (/desk · 9 Apple HIG Views)"]
+        Admin["Portal B: Admin & Cluster Console (/admin · 14 Governance Views)"]
     end
 
-    subgraph ControlPlane["Axum Enterprise Control Plane & Observability"]
-        RBAC["RbacManager + AES-256-GCM SecretCipher"]
-        CFG["ConfigManager (SQLite Version History & 1-Click Rollback)"]
-        PROM["Prometheus OpenMetrics Exporter (GET /metrics)"]
-        DB[("SQLite WAL (data/arbitrage.db)")]
+    subgraph Runtime["crates/arb-runtime — 4-Plane High-Concurrency Kernel"]
+        IDX["Plane 1: MD-Gateway + O(1) FNV-1a InvertedSymbolIndex"]
+        SHD["Plane 2: Consistent-Hash Shards (1..32) + Conflating Mailboxes + catch_unwind Sandboxes"]
+        OMS["Plane 3: Atomic OMS Coordinator + LCM Quantizer + 6 Risk Shields"]
+        PIP["Plane 4: Async Write-Behind WAL Batcher + RCU Shared Arc<String> WS Broadcaster"]
     end
 
-    subgraph Core["ArbitrageOS v1.0 Rust Core (rust_decimal)"]
-        SUB["SubscriptionGovernor (BBO / L2Top5 / L2Top20 / L2Inc50 + WS Shards)"]
-        CAT["InstrumentCatalog (Tick/Lot Sync + LCM Quantizer + Base-Fee Gross-Up)"]
-        RUL["RuleAndInstanceEngine (Symbol×Account Matrix + Shadow/Canary/Live)"]
-        RSK["RiskEngine (RiskOfficer Ceilings + 5 Black-Swan Shields)"]
-        OMS["ExecutionCoordinator + OmsAccountingEngine (Waterfall & Dust Sweeper)"]
-        TRS["TreasuryEngine (Protected In-Flight NAV + Macro Beta Perp Hedger)"]
-        LAB["BacktestAndDecayLab (50ms/150ms Alpha Decay + Event Replay)"]
+    subgraph Domains["Enterprise Domain Engines & Storage"]
+        STR["6 Arbitrage Engines (Spatial / Maker-Taker / Funding / Triangular / VIP / Wick Sniper)"]
+        SUB["SubscriptionGovernor (BBO..L2-50 + Idle Topic Pruning + WS Shards)"]
+        TRS["TreasuryEngine (Protected In-Flight NAV + Macro 1x Perp Hedger)"]
+        DB[("SQLite WAL (Batched Commits & Config Rollback)")]
     end
 
-    Desk & Admin <--> RBAC & CFG & PROM
-    RUL --> SUB & CAT
-    SUB --> RSK
-    CAT --> OMS
-    RUL --> RSK --> OMS --> DB
-    TRS --> RSK
-    LAB <--> RUL
+    IDX --> SHD --> STR --> OMS --> PIP
+    PIP --> DB
+    PIP <--> Desk & Admin
+    SUB --> IDX
+    TRS --> OMS
 ```
 
 ---
@@ -116,26 +103,33 @@ flowchart TB
 git clone https://github.com/dhlyf666666/cex-arbitrage-system.git
 cd cex-arbitrage-system
 
-# Launch ArbitrageOS v1.0 (serves /desk, /admin, /ws, and /metrics on port 8080)
-cargo run --release
+# 1. Launch ArbitrageOS v2.0 All-in-One Multi-Shard Runtime (serves /desk, /admin, /ws, and /metrics on 8080)
+cargo run --release -- --role all-in-one --shards 8
 
-# Configure custom AES-256-GCM master key & enforce RBAC login
+# 2. Or launch dedicated distributed plane roles
+cargo run --release -- --role strategy-shard --shards 12 --port 8082
+
+# 3. Production mode with custom AES-256-GCM master key & enforced RBAC login
 ARB_MASTER_KEY="your-32-char-production-master-key" ARB_REQUIRE_LOGIN=true cargo run --release
 ```
 
-### Docker Compose Deployment
+### Docker Compose Deployment (Single-Node or Distributed Multi-Plane)
 
 ```bash
 cp .env.example .env
+# Single-node multi-shard deployment
 docker compose up --build -d
+
+# Distributed multi-container planes (md-gateway + strategy-shard + control-plane)
+docker compose --profile distributed up --build -d
 ```
 
-### Automated Quality & Integration Suite (19 End-to-End Tests)
+### Automated Quality & Workspace Integration Suite (22 End-to-End Tests)
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
-cargo test --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --all-targets
 ```
 
 ---

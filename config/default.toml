@@ -98,6 +98,23 @@ leg1_symbol = "ETH/USDT"
 leg2_symbol = "SOL/ETH"
 leg3_symbol = "SOL/USDT"
 
+[strategies.dislocation]
+enabled = true
+max_anchor_divergence_bps = "25.0"
+min_dislocation_bps = "160.0"
+max_dislocation_bps = "1200.0"
+target_notional_usd = "800"
+hedge_with_anchor_perp = true
+symbols = ["BTC/USDT", "ETH/USDT", "SOL/USDT", "ARB/USDT"]
+
+[cluster]
+worker_shards = 4
+wal_queue_capacity = 8192
+wal_batch_size = 64
+wal_flush_interval_ms = 40
+strategy_sla_budget_us = 8000
+rcu_books_cap = 48
+
 [risk]
 max_order_notional_usd = "5000"
 max_total_exposure_usd = "50000"

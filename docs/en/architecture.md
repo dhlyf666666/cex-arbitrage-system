@@ -1,38 +1,87 @@
-# ArbitrageOS v1.0 — System & 12-Domain Quantitative Architecture
+# ArbitrageOS v2.0 — Multi-Crate Sharded High-Concurrency Architecture & 6-Strategy Engine
 
 **English** | **[简体中文](../zh-CN/architecture.md)**
 
-## 1. Architectural Philosophy: Commercial Product vs. Toy Demo
+## 1. Eliminating Monolith Demo Bottlenecks at 500+ Pairs × 100+ Strategies
 
-Most open-source CEX arbitrage repositories stop at a toy script that polls BBO prices and fires two market orders without accounting for **contract multipliers**, **Spot Fee-in-Base delta leakage**, **WebSocket stream quotas**, **frozen-wallet fake spreads**, or **in-flight withdrawal drawdown traps**.
-
-**ArbitrageOS v1.0** is engineered around 12 decoupled Rust domain engines (`Tokio` + `rust_decimal` + `DashMap` + `rusqlite` SQLite WAL + `aes-gcm`) and a **Dual-Portal Web Architecture (`/desk` + `/admin`)**:
-
-| Module | Source Path | Core Quantitative & Engineering Responsibility |
-|--------|-------------|------------------------------------------------|
-| **Security & RBAC** | `src/security/mod.rs` | `AES-256-GCM` authenticated secret encryption (`ARB_MASTER_KEY`), masked API key views, 4-role RBAC (`Viewer`, `QuantOperator`, `RiskOfficer`, `SuperAdmin`). |
-| **Multi-Account Registry** | `src/accounts/mod.rs` | Named exchange sub-accounts, `Mainnet` / `ExchangeTestnet` / `LocalPaper`, `ClassicSplit` vs `UnifiedTradingAccount (UTA)`, negative Maker rebates, per-account token-bucket rate limiter (`15%` unwind reserve), and NTP server clock offset calibration. |
-| **Instrument Catalog & Quantizer** | `src/catalog/mod.rs` | Live REST precision sync (OKX V5 & Binance Vision), `contract_multiplier` (`0.01 BTC/ct`), dynamic `1h/4h/8h` funding cycles, multi-chain fee/status router, Cross-Venue LCM Lot Quantizer, and **Spot Fee-in-Base Gross-Up**. |
-| **Subscription Governor** | `src/subscription/mod.rs` | 4 configurable depth tiers (`Bbo`, `L2Top5`, `L2Top20`, `L2Incremental50`), push speed tiers, dynamic `SUBSCRIBE/UNSUBSCRIBE` topic diff pruning, Bybit `<=10` batch framing, and multi-connection WS sharding. |
-| **Rules & Strategy Factory** | `src/rules/mod.rs` | Per-symbol × per-account × directional block rule matrix, 5 strategy archetypes (`SpatialTakerTaker`, `SpatialMakerTaker`, `DerivativesFundingLifecycle`, `AutoGraphTriangular`, `VipVolumeRebalanceAssist`), and 4-stage Canary lifecycle (`Backtest -> ShadowPaper -> CanaryLive -> ProductionLive`). |
-| **OMS, Dust & Waterfall** | `src/oms/mod.rs` | Residual fractional dust ledger & `sweep_ready_dust`, plus institutional PnL Waterfall attribution (`+Gross Spread +Funding +Maker Rebates +Basis -Taker Fees -Slippage -Rollback Friction`). |
-| **Treasury & Macro Hedger** | `src/treasury/mod.rs` | **Protected In-Flight NAV** (`wallet_equity + in_flight_usd` preventing false drawdown stops during withdrawals), **Macro Base-Inventory Beta Perp Hedger**, and Local vs. Exchange Ledger Reconciler. |
-| **Backtest & Alpha Decay Lab** | `src/backtest/mod.rs` | Real-time 50ms & 150ms post-signal orderbook survival measurement + deterministic event-driven network RTT latency replay backtester. |
-| **Risk & 5 Black-Swan Shields** | `src/risk/mod.rs` | `RiskOfficer` `MasterRiskCeiling` enforcement + 5 Active Shields (Frozen-Wallet/150bps Spread Cap, USDC/FDUSD Depeg Guard, Volatility Toxicity, Per-Venue Isolation, Perp `<15%` Liq Distance Auto-Deleverage). |
-| **Persistence & Rollback** | `src/persistence/mod.rs` | Embedded SQLite WAL (`executions`, `hedged_positions`, `system_alerts`, `audit_logs`, `config_versions`) with **1-Click Historical Config Rollback**. |
+Toy arbitrage repositories typically cram market ingestion, full-universe strategy loops, order execution, synchronous SQLite writes, and per-tab WebSocket JSON serialization into a single monolithic loop. Scaling to **500+ trading pairs × 60–100+ active strategy instances** immediately triggers four failure modes:
+1. **$O(\text{Pairs} \times \text{Strategies})$ Redundant Full-Universe Scans**: A single tick on `DOGE/USDT` forces a full scan across all 500 pairs and 60 strategies, wasting hundreds of millions of CPU evaluations per minute.
+2. **Unbounded Queue Lag Under Market Bursts**: Volatility spikes push 50,000+ depth events/sec; naive FIFO channels accumulate multi-second lag, causing strategies to trade on stale prices.
+3. **Single-Strategy Panic Blast Radius & Synchronous Disk `fsync` Stalls**: One unhandled panic in an experimental strategy crashes the entire binary, while synchronous SQLite writes stall hot worker threads for milliseconds.
+4. **UI Observer Lock Contention**: Every open browser dashboard tab repeatedly clones thousands of orderbooks and serializes multi-megabyte JSON snapshots directly on trading locks.
 
 ---
 
-## 2. Key Quantitative Formulas & Safeguards
+## 2. ArbitrageOS v2.0 Multi-Crate Workspace & 4 Decoupled Runtime Planes
 
-### 2.1 Cross-Venue LCM Step Alignment & Spot Fee-in-Base Gross-Up
-When buying Spot on an account without platform-token fee deduction (no BNB/OKB discount), the exchange deducts the Taker fee $f_{\text{buy}}$ directly from the purchased Base Asset. If Leg A buys $Q$ and Leg B shorts/sells $Q$, the trader is left with a naked net short delta of $-Q \cdot f_{\text{buy}}$ after every trade.
+ArbitrageOS v2.0 splits the codebase into a **3-Crate Cargo Workspace** (`crates/arb-types`, `crates/arb-runtime`, and the root execution/control-plane crate) and decouples runtime execution into **4 Isolated Planes** (deployable either in-process via `--role all-in-one` or horizontally across separate containers/processes via `--role md-gateway | strategy-shard | oms-executor | control-plane`):
 
-`quantize_dual_leg` computes:
+```mermaid
+flowchart LR
+    subgraph P1["Plane 1: MD-Gateway & O(1) Router"]
+        WS["Sharded Exchange WS Feeds (Binance / OKX / Bybit)"]
+        IDX["O(1) FNV-1a InvertedSymbolIndex"]
+        WS --> IDX
+    end
+
+    subgraph P2["Plane 2: Consistent-Hash Strategy Shards (1..32)"]
+        MB0["Shard-0 ConflatingShardMailbox"]
+        MB1["Shard-1..N ConflatingShardMailbox"]
+        SB["Per-Strategy catch_unwind Sandbox + µs SLA Watchdog"]
+        MB0 & MB1 --> SB
+    end
+
+    subgraph P3["Plane 3: OMS Executor & 6-Shield Risk Gate"]
+        QNT["Cross-Venue LCM Quantizer + Base-Fee Gross-Up"]
+        RSK["6 Black-Swan Shields + Mandatory Open-Wallet Gate"]
+        EXE["Atomic Dual-Leg IOC / Maker-Taker / Auto-Rollback"]
+        QNT --> RSK --> EXE
+    end
+
+    subgraph P4["Plane 4: Async WAL & Zero-Lock RCU Control Plane"]
+        WAL["AsyncBatchWriter (<100ns try_enqueue + Batched WAL)"]
+        RCU["RcuSnapshotBroadcaster (Shared Arc<String> Frame)"]
+        UI["/desk Observation Desk & /admin Control Console"]
+        WAL --> DB[("SQLite WAL")]
+        RCU --> UI
+    end
+
+    IDX -->|"FNV-1a Base-Asset Hash"| MB0 & MB1
+    SB -->|"Net-Positive Signals Only"| QNT
+    EXE -->|"Bounded Non-Blocking mpsc"| WAL
+    EXE --> RCU
+```
+
+### Core Systems Engineering Primitives (`crates/arb-runtime`)
+- **$O(1)$ Inverted Dirty-Symbol Index (`InvertedSymbolIndex`)**: Pre-indexes `Symbol -> { shard_id, strategy_ids, triangle_indices }`. Under 500 pairs × 60 strategies, **>99%** of redundant strategy scans are pruned automatically.
+- **Consistent-Hash Partitioned Shards + Latest-Tick Conflation (`ConflatingShardMailbox`)**: Hashes base assets via FNV-1a so related pairs and triangular cycles stay lock-free on a single shard. Under 25,000+ tick bursts, if a symbol is already marked dirty before the shard drains, intermediate stale ticks are **coalesced in $O(1)$**, bounding memory to $O(\text{Unique Symbols})$ with zero queue lag.
+- **Per-Strategy Fault Sandbox (`StrategySandboxSupervisor`)**: Wraps every strategy evaluation inside `std::panic::catch_unwind` + microsecond latency budget tracking. A panicking or runaway strategy is quarantined (`QuarantinedPanic` / `QuarantinedLatencySla`) in isolation while sibling strategies and worker shards keep trading uninterrupted.
+- **Async Write-Behind WAL Batcher (`AsyncBatchWriter`)**: Hot execution paths perform a `< 100 ns` non-blocking `try_enqueue`, while a dedicated `spawn_blocking` task commits batched SQLite WAL transactions off the hot path.
+- **RCU Pre-Serialized UI Snapshot Broadcaster (`RcuSnapshotBroadcaster`)**: Publishes a single shared `Arc<String>` JSON frame (capping serialized orderbooks at `48` out of `1,500+` in-memory books) so 100+ concurrent WebSocket tabs add zero lock contention to trading shards.
+
+---
+
+## 3. Six Production Arbitrage Strategy Archetypes (New 6th Dislocation & Flash-Wick Sniper)
+
+| # | Archetype | Execution Alpha & Risk Safeguards |
+|---|-----------|-----------------------------------|
+| **1** | **Cross-CEX Spot Taker-Taker (`SpatialTakerTaker`)** | Simultaneous buy-cheap / sell-rich IOC limit orders with Cross-Venue LCM quantization and millisecond single-leg auto-rollback. |
+| **2** | **Cross-CEX Maker-Taker Rebate (`SpatialMakerTaker`)** | Rests passive Post-Only orders on follower venues to cut fees by 50%+ (or earn Maker rebates), firing instant IOC hedges upon fill. |
+| **3** | **UTA Delta-Neutral Funding Carry (`DerivativesFundingLifecycle`)** | Long Spot + Short 1x Perp to harvest 8h/4h funding yield with zero directional Beta and `<15%` liquidation distance auto-deleveraging. |
+| **4** | **Auto-Graph Triangular Cycle (`AutoGraphTriangular`)** | Single-exchange pure-USDT 3-leg graph cycles (`USDT -> BTC -> ETH -> USDT`) discovered automatically from enabled pairs. |
+| **5** | **Zero-Fee Rebalancer & VIP Assist (`VipVolumeRebalanceAssist`)** | Rebalances split cross-exchange inventory at net break-even (`>= +0.1 bps` after fees), saving on-chain withdrawal fees while building VIP volume. |
+| **6** | **Anchor-Target Dislocation & Wick Sniper (`DislocationWickSniper`)** | **Captures thin-venue liquidity vacuums & flash wicks (`160..1200 bps` / `1.6%..12%`)**: requires **Dual-Anchor Consensus** (`Binance + OKX` agreeing within $\le 25\text{ bps}$), enforces **mandatory open deposits/withdrawals** + a `1,200 bps` exploit ceiling, snipes the dislocated Spot book on L2 VWAP, and **locks 100% directional Beta on millisecond zero with a 1x Perp hedge on the primary anchor**. |
+
+---
+
+## 4. Quantitative Formulas & Safeguards
+
+### 4.1 Cross-Venue LCM Step Alignment & Spot Fee-in-Base Gross-Up
+When buying Spot on an account without platform-token fee deduction (no BNB/OKB discount), the exchange deducts the Taker fee $f_{\text{buy}}$ from the purchased Base Asset. `quantize_dual_leg` computes:
 1. Shared base step $S_{\text{common}} = \operatorname{LCM}(S_{\text{buy}} \cdot M_{\text{buy}},\; S_{\text{sell}} \cdot M_{\text{sell}})$
 2. Matched hedged net quantity $Q_{\text{net}} = \lfloor \frac{\text{Notional}}{P_{\text{ask}} \cdot S_{\text{common}}} \rfloor \cdot S_{\text{common}}$
-3. Grossed-up buy order quantity $Q_{\text{buy}} = \lceil \frac{Q_{\text{net}}}{(1 - f_{\text{buy}}) \cdot S_{\text{buy,eff}}} \rceil \cdot S_{\text{buy,eff}}$, recording any micro excess $(Q_{\text{buy}}(1 - f_{\text{buy}}) - Q_{\text{net}})$ into `OmsAccountingEngine` for periodic dust sweeping.
+3. Grossed-up buy quantity $Q_{\text{buy}} = \lceil \frac{Q_{\text{net}}}{(1 - f_{\text{buy}}) \cdot S_{\text{buy,eff}}} \rceil \cdot S_{\text{buy,eff}}$, recording any micro excess into `OmsAccountingEngine` for 1-click dust sweeping.
 
-### 2.2 Protected NAV During Cross-Chain Rebalancing
+### 4.2 Protected NAV During Cross-Chain Rebalancing
 $$\text{Protected NAV}_{\text{USD}} = \sum_{v \in \text{Venues}} \text{WalletEquity}_v + \sum_{t \in \text{InFlight}} Q_{t,\text{net}} \cdot P_{\text{mid}}(t.\text{asset})$$
-Daily Drawdown validation references Protected NAV & realized trading drawdown rather than raw wallet equity drops, eliminating false emergency halts when \$25,000+ is in transit across Arbitrum or TRON.
+Daily Drawdown validation references Protected NAV rather than raw wallet drops, preventing false emergency halts when \$25,000+ is confirming on-chain.

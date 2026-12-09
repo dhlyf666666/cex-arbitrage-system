@@ -68,7 +68,12 @@ const ADMIN_PAGE_META = {
         title: '极端行情安全保护盾与告警中心',
         desc: '全天候监控暂停充提假差价陷阱、稳定币暴跌脱锚与单所故障自动隔离状态，查阅风控自动拒单原因。'
     },
-    // ================= 系统管理后台 (/admin · 13 个二级菜单页面) =================
+    'desk-cluster': {
+        path: '实时观测端 / 收益与安全 / 集群分片与并发',
+        title: 'v2.0 集群分片与高并发实时负载监控',
+        desc: '实时观测四大解耦运行平面、O(1) 币对倒排索引裁剪率、洪峰背压旧行情合并数、单策略崩溃沙箱与异步 WAL 落盘流水线。'
+    },
+    // ================= 系统管理后台 (/admin · 14 个二级菜单页面) =================
     'adm-wizard': {
         path: '系统管理后台 / 快速开始 / 新手配置向导',
         title: '新手配置向导',
@@ -124,13 +129,18 @@ const ADMIN_PAGE_META = {
         title: '飞书 / Telegram / Slack 告警通知',
         desc: '配置群机器人通知，当发生单边异常平仓或触发风控停机时第一时间推送到您的手机。'
     },
+    'adm-cluster': {
+        path: '系统管理后台 / 架构与权限管理 / 集群分片与高并发引擎',
+        title: '集群分片与 500+ 币对高并发架构治理',
+        desc: '在线弹性调整策略 Worker 一致性哈希分片数、演练单策略崩溃沙箱隔离 (catch_unwind)，以及一键运行 500 币对 × 60 策略洪峰吞吐压测。'
+    },
     'adm-users': {
-        path: '系统管理后台 / 系统与权限管理 / 角色与账号权限',
+        path: '系统管理后台 / 架构与权限管理 / 角色与账号权限',
         title: '后台账号与角色权限管理',
         desc: '通过超级管理员、风控总监、交易操作员、只读观察员四级角色分工，防止误操作与越权改参数。'
     },
     'adm-system': {
-        path: '系统管理后台 / 系统与权限管理 / 配置备份与操作日志',
+        path: '系统管理后台 / 架构与权限管理 / 配置备份与操作日志',
         title: '配置历史备份回滚与操作日志',
         desc: '每次修改配置都会自动保存历史版本，改错参数可随时一键恢复到之前的任意版本。'
     }
@@ -176,6 +186,11 @@ const ADMIN_PAGE_META_EN = {
         path: 'Observation Desk / Analytics & Safety / Safety Shields & Alerts',
         title: 'Black-Swan Defense Shields & Alert Center',
         desc: '24/7 active guards against suspended-wallet fake-spread traps, stablecoin depegs, and single-venue outages, plus risk rejection logs.'
+    },
+    'desk-cluster': {
+        path: 'Observation Desk / Analytics & Safety / Cluster Shards & Load',
+        title: 'v2.0 4-Plane Cluster Shards & Concurrency Telemetry',
+        desc: 'Monitor decoupled runtime planes, O(1) inverted symbol index pruning, latest-tick conflation backpressure, strategy sandboxes, and async WAL pipelines.'
     },
     'adm-wizard': {
         path: 'Admin Backend / Quick Start / Setup Guide',
@@ -232,13 +247,18 @@ const ADMIN_PAGE_META_EN = {
         title: 'Feishu / Telegram / Slack Webhook Alerts',
         desc: 'Push real-time mobile alerts whenever an emergency single-leg rollback, inventory skew, or risk circuit breaker occurs.'
     },
+    'adm-cluster': {
+        path: 'Admin Backend / Architecture & Permissions / Cluster & High-Concurrency Engine',
+        title: 'Partitioned Shard Runtime & 500+ Pair Stress Lab',
+        desc: 'Hot-resize consistent-hash worker shards, drill catch_unwind per-strategy panic isolation, and benchmark 500 pairs x 60 strategies x 25,000 burst ticks.'
+    },
     'adm-users': {
-        path: 'Admin Backend / System & Permissions / Roles & Accounts',
+        path: 'Admin Backend / Architecture & Permissions / Roles & Accounts',
         title: '4-Tier RBAC Roles & Operator Accounts',
         desc: 'Enforce separation of duties across SuperAdmin, RiskOfficer, QuantOperator, and Viewer roles.'
     },
     'adm-system': {
-        path: 'Admin Backend / System & Permissions / Config Backup & Audit Logs',
+        path: 'Admin Backend / Architecture & Permissions / Config Backup & Audit Logs',
         title: 'Config Snapshot Rollback & Immutable Audit Trail',
         desc: 'Every configuration mutation is versioned in SQLite — roll back to any historical snapshot in one click.'
     }
@@ -246,7 +266,7 @@ const ADMIN_PAGE_META_EN = {
 
 const I18N = {
     zh: {
-        brand_sub: '多交易所量化套利系统',
+        brand_sub: '多所分片高并发量化套利系统',
         portal_desk: '实时观测端',
         portal_admin: '系统管理后台',
         dg_overview: '总览与机会',
@@ -261,6 +281,7 @@ const I18N = {
         dg_analytics: '收益与安全',
         d_waterfall: '收益构成分析',
         d_shields: '安全保护与告警',
+        d_cluster: '集群分片与并发',
         g_start: '快速开始',
         m_wizard: '新手配置向导',
         g_ex: '交易所与行情',
@@ -277,12 +298,13 @@ const I18N = {
         g_risk: '风控与消息通知',
         m_risk: '风控限额设置',
         m_alerts: '消息通知设置',
-        g_sys: '系统与权限管理',
+        g_sys: '架构与权限管理',
+        m_cluster: '集群分片与高并发引擎',
         m_users: '角色与账号权限',
         m_system: '配置备份与操作日志'
     },
     en: {
-        brand_sub: 'Multi-CEX Arbitrage Platform',
+        brand_sub: 'Partitioned Multi-CEX Arbitrage OS',
         portal_desk: 'Observation Desk',
         portal_admin: 'Admin Backend',
         dg_overview: 'Overview & Signals',
@@ -297,6 +319,7 @@ const I18N = {
         dg_analytics: 'Analytics & Safety',
         d_waterfall: 'PnL Breakdown',
         d_shields: 'Safety Shields & Alerts',
+        d_cluster: 'Cluster Shards & Load',
         g_start: 'Quick Start',
         m_wizard: 'Setup Guide',
         g_ex: 'Exchanges & Market Data',
@@ -313,7 +336,8 @@ const I18N = {
         g_risk: 'Risk & Notifications',
         m_risk: 'Risk Limits',
         m_alerts: 'Webhook Notifications',
-        g_sys: 'System & Permissions',
+        g_sys: 'Architecture & Permissions',
+        m_cluster: 'Cluster & High-Concurrency Engine',
         m_users: 'Roles & Accounts',
         m_system: 'Config Backup & Audit Logs'
     }
@@ -360,7 +384,8 @@ const ARCH_LABELS = {
     spatial_maker_taker: '跨所一挂一吃返佣套利',
     derivatives_funding_lifecycle: '期现对冲吃资金费率',
     auto_graph_triangular: '单交易所三角循环套利',
-    vip_volume_rebalance_assist: 'VIP 刷量与零费率搬仓'
+    vip_volume_rebalance_assist: 'VIP 刷量与零费率搬仓',
+    dislocation_wick_sniper: '主从盘插针脱钩狙击套利'
 };
 
 const ARCH_LABELS_EN = {
@@ -368,7 +393,8 @@ const ARCH_LABELS_EN = {
     spatial_maker_taker: 'Cross-CEX Maker-Taker Rebate',
     derivatives_funding_lifecycle: 'Delta-Neutral Funding Carry',
     auto_graph_triangular: 'Single-Venue Triangular Cycle',
-    vip_volume_rebalance_assist: 'Zero-Fee Rebalance & VIP Assist'
+    vip_volume_rebalance_assist: 'Zero-Fee Rebalance & VIP Assist',
+    dislocation_wick_sniper: 'Anchor-Target Dislocation & Wick Sniper'
 };
 
 function archLabel(k) {
@@ -468,6 +494,27 @@ const STRATEGY_GUIDES = {
 • 平时仓位挺平衡、也不急着刷 VIP 的时候，把它设成<strong>「已暂停」</strong>关掉就行。`,
         pitfalls: `• <strong>会不会为了刷量一直亏手续费？</strong><br/>
 不会，系统算死了一定要覆盖掉两边手续费（不亏钱）才会动手，而且同样受全局每日最大亏损停机线保护，放心用。`
+    },
+    dislocation_wick_sniper: {
+        title: '主从盘插针脱钩狙击（抓小所流动性真空大针，大所同步锁仓吃大肉）',
+        oneLiner: '拿币安和欧易两家大所当真实价格标尺，趁某个薄盘交易所被砸出大针或做市商撤单脱钩时瞬间抄底，同一秒在币安开空单把风险锁死，等价格恢复平仓吃大肉。',
+        example: `平时第 1 种跨所搬砖策略看到差价超过 <strong>1.5%</strong> 会自动拒单（怕是黑客盗币或暂停充提的假差价）。但币圈经常有<strong>真送钱的插针</strong>：某个二线所挂单薄，大户一脚市价单把 <strong>SOL 从 100 刀砸到 96.8 刀（跌了 3.2%）</strong>，而同一秒<strong>币安和欧易都稳稳停在 100 刀</strong>！<br/>
+系统靠<strong>「双大所比对」</strong>一眼认出这是单所插针，1 秒内干两件事：<br/>
+• <strong>第 1 步（抄底针尖）</strong>：立马在插针的那家交易所花 <strong>968 U 抄底买进 10 个 SOL 现货</strong>；<br/>
+• <strong>第 2 步（大所锁死风险）</strong>：<strong>同一毫秒在币安开出 10 个 SOL 的 1 倍永续空单（开在 100 刀）</strong>！<br/>
+<strong>最终结果：</strong>哪怕下一秒大盘真崩到 80 刀，你币安空单赚的钱也完全兜底！而几秒钟后小所价格弹回 100 刀，两边一平仓，<strong>单笔直接净赚 30 多刀（3%+ 暴利）</strong>！`,
+        prepAndParams: `<strong>1. 开跑前要放什么钱？</strong><br/>
+• 在容易出插针的目标交易所放好 <strong>USDT</strong>（专门用来接下插针抄底；如果手头也有现货，遇到向上暴拉插针也能高价卖掉并在大所买回）；<br/>
+• 在<strong>币安主账户</strong>放好 <strong>USDT 合约保证金</strong>，用来在抄底的同一毫秒开 1 倍对冲空单锁住利润。<br/><br/>
+<strong>2. 参数怎么填？</strong><br/>
+• <strong>脱钩触发区间</strong>：默认 <strong>1.6% ~ 12%（160 ~ 1200 bps）</strong>才出手，既避开普通小差价，又防住暴雷归零币；<br/>
+• <strong>单笔下单金额</strong>：薄盘交易所针尖挂单有限，填 <strong>600 ~ 2500 刀</strong>最容易一口气吃满针尖；<br/>
+• <strong>行情深度</strong>：必须选 <strong>20 档深度 (L2Top20)</strong>，系统算完针尖真实可成交均价依然暴赚才会扣扳机。`,
+        pitfalls: `• <strong>怎么防止买到交易所暴雷、黑客增发或关门停提的“死币”？（四道保命铁律）</strong><br/>
+1. <strong>双大所铁锚校验</strong>：必须<strong>币安 + 欧易</strong>两家大所价格完全一致（差距 &lt; 0.25%），证明全网基本面没崩，纯粹是那一家小所流动性断档；<br/>
+2. <strong>充提开放硬校验</strong>：一旦目标交易所暂停了该币种的充币或提币，风控当场一票否决绝不抄底；<br/>
+3. <strong>12% 暴雷熔断顶</strong>：如果偏离超过 12%（比如跌了 40%），极可能是合约漏洞增发或交易所跑路，系统自动放弃不接飞刀；<br/>
+4. <strong>币安 1 倍空单秒锁</strong>：绝不裸拿现货赌反弹，抄底同时币安空单已经锁死利润！`
     }
 };
 
@@ -564,6 +611,27 @@ The coordinator immediately exits the intermediate coin back to USDT at market s
 • Keep it <strong>Paused</strong> whenever your inventory is already balanced and you aren't farming a VIP tier.`,
         pitfalls: `• <strong>Could it bleed fees trying to farm volume?</strong><br/>
 No — the engine strictly requires gross spread to cover 100% of dual-leg fees (net >= +0.1 bps) and remains bound by the global Daily Drawdown Kill-Switch.`
+    },
+    dislocation_wick_sniper: {
+        title: 'Anchor-Target Dislocation & Flash-Wick Sniper (Dual-Anchor Consensus + 1x Perp Lock)',
+        oneLiner: 'Use Binance + OKX dual-anchor consensus as your true fair-price ruler: when a thin/lagging exchange suffers a 1.6%~12% flash wick, snipe the discounted Spot and simultaneously lock 100% directional risk with a 1x Perp short on Binance.',
+        example: `Standard spatial arbitrage blocks spreads above <strong>1.5% (150 bps)</strong> to avoid frozen-wallet traps. Yet crypto venues frequently suffer genuine <strong>single-venue liquidity vacuums</strong>: suppose a whale market-sells on a thinner exchange, wicking <strong>SOL from $100.00 down to $96.80 (-3.2%)</strong> while <strong>both Binance and OKX stand rock-solid at $100.00</strong>!<br/>
+Using <strong>Dual-Anchor Consensus</strong>, the sniper verifies global fair value hasn't broken and fires two legs in the same millisecond:<br/>
+• <strong>Leg 1 (Snipe the Wick)</strong>: Spend <strong>968 USDT</strong> on the dislocated exchange to <strong>buy 10 SOL Spot</strong> at the wick tip;<br/>
+• <strong>Leg 2 (Lock Delta on Primary Anchor)</strong>: Simultaneously open a <strong>10 SOL 1x Perp Short at $100.00 on Binance</strong>!<br/>
+<strong>Net Result:</strong> Even if the entire market crashes to $80 a second later, your Binance Perp short protects 100% of principal! Once the thin book mean-reverts back to $100, unwinding both legs pockets <strong>+$30+ net profit (>3% capture in one shot)</strong>!`,
+        prepAndParams: `<strong>1. Capital Preparation</strong><br/>
+• Hold <strong>USDT</strong> on thinner/secondary exchanges to snipe downward flash wicks (and optional working Spot inventory to sell upward short-squeeze spikes);<br/>
+• Hold <strong>USDT Perp margin on your Primary Anchor (Binance)</strong> so the instant 1x short hedge executes without margin rejection.<br/><br/>
+<strong>2. Recommended Parameters</strong><br/>
+• <strong>Dislocation Band</strong>: Default <strong>160 ~ 1,200 bps (1.6% ~ 12.0%)</strong> — above normal spatial spreads, capped below catastrophic exploit drops;<br/>
+• <strong>Order Notional</strong>: Thin-book wicks have limited tip liquidity — <strong>$600 ~ $2,500</strong> fills cleanly without self-slippage;<br/>
+• <strong>Market Depth</strong>: Always use <strong>L2 Top-20</strong> so L2 VWAP confirms real fillable depth at the wick price.`,
+        pitfalls: `• <strong>How do we avoid catching a "falling knife" from an exchange hack, token exploit, or frozen wallet? (4 Iron Safeguards)</strong><br/>
+1. <strong>Dual-Anchor Consensus (&le; 25 bps)</strong>: Both <strong>Binance AND OKX</strong> must agree tightly on fair value, proving the move is an isolated single-venue liquidity vacuum rather than a fundamental crash;<br/>
+2. <strong>Mandatory Open-Wallet Gate</strong>: If deposits or withdrawals on the target exchange are suspended in [Coin Precision & Wallets], RiskEngine vetoes the snipe immediately;<br/>
+3. <strong>1,200 bps (12%) Exploit Ceiling</strong>: Deviations >12% (e.g., -40% infinite-mint exploit or insolvency) are automatically blocked;<br/>
+4. <strong>Instant 1x Perp Delta Lock</strong>: Never holds naked Spot hoping for a bounce — directional Beta is neutralized on millisecond zero!`
     }
 };
 
@@ -607,7 +675,7 @@ function updateGuideModalHeaderTitle() {
     if (activeGuideCustomTitle) {
         titleEl.textContent = t(`策略详解：${activeGuideCustomTitle}`, `Strategy Guide: ${activeGuideCustomTitle}`);
     } else {
-        titleEl.textContent = t('策略详解：这 5 种策略到底是怎么赚钱的？', 'Strategy Guide: How Each of the 5 Arbitrage Strategies Works');
+        titleEl.textContent = t('策略详解：这 6 种策略到底是怎么赚钱的？', 'Strategy Guide: How Each of the 6 Arbitrage Strategies Works');
     }
 }
 
@@ -652,6 +720,9 @@ const BUILTIN_ZH_NAMES = {
     'Altcoin Lead-Lag Maker-Taker': '山寨币一挂一吃返佣策略',
     'UTA Delta-Neutral Funding Carry (TWAP)': '统一账户期现吃资金费率策略',
     'Binance Auto-Graph Triangular': '币安单所三角循环套利策略',
+    'Anchor-Target Wick & Dislocation Sniper': '主从盘插针脱钩回归狙击策略',
+    'Anchor-Target Dislocation & Wick Sniper': '主从盘插针脱钩回归狙击策略',
+    'Anchor-Target Flash-Wick & Dislocation Sniper': '主从盘极端插针与价格脱钩狙击策略',
     'Conservative UTA Cash & Carry Yield': '稳健期现吃资金费率策略',
     'Majors BBO Ultra-Low-Latency Spatial': '主流币一档极速跨所吃单策略',
     'VIP Volume Farming & Zero-Fee Rebalancer': 'VIP 晋升刷量与零费率搬仓策略',
@@ -671,12 +742,14 @@ function localizeStrategyLabel(raw) {
     if (!raw) return '--';
     const key = String(raw).toLowerCase();
     if (isEn()) {
+        if (key.includes('dislocation') || key.includes('wick')) return 'Wick Dislocation';
         if (key.includes('maker')) return 'Maker-Taker Rebate';
         if (key.includes('spatial')) return 'Cross-CEX Spatial';
         if (key.includes('funding')) return 'Funding Carry';
         if (key.includes('triangular')) return 'Triangular Cycle';
         return raw;
     }
+    if (key.includes('dislocation') || key.includes('wick')) return '插针脱钩狙击';
     if (key.includes('spatial')) return '跨所现货搬砖';
     if (key.includes('funding')) return '期现吃资金费';
     if (key.includes('triangular')) return '单所三角循环';
@@ -686,6 +759,7 @@ function localizeStrategyLabel(raw) {
 
 function strategyTagClass(raw) {
     const key = String(raw || '').toLowerCase();
+    if (key.includes('dislocation') || key.includes('wick')) return 'tag-negative';
     if (key.includes('funding')) return 'tag-positive';
     if (key.includes('triangular')) return 'tag-warning';
     return 'tag-cyan';
@@ -694,6 +768,8 @@ function strategyTagClass(raw) {
 function localizeTradeSummary(raw) {
     if (!raw || isEn()) return raw || '';
     return String(raw)
+        .replace(/Dislocation Wick Snipe/gi, '插针脱钩狙击')
+        .replace(/Dislocation Spike Sell/gi, '暴拉脱钩高抛')
         .replace(/Cash & Carry/gi, '期现对冲吃息')
         .replace(/Spot Buy/gi, '现货买入')
         .replace(/Perp Short/gi, '永续做空')
@@ -727,7 +803,8 @@ const CALLOUT_EN_MAP = [
     ['不同交易所对同一个币', '<strong>Precision &amp; Wallet Health Note:</strong> Exchanges define different lot steps and Perp contract multipliers (e.g., 1 OKX BTC Perp contract = 0.01 BTC). Orders are automatically quantized to cross-venue LCM steps. If an exchange suspends deposits/withdrawals, mark it paused on the right to halt spatial arbitrage on that asset.'],
     ['核心配置页', '<strong>Core Routing Matrix:</strong> Govern <strong>which trading pairs are allowed, which exchange accounts trade each pair, and per-symbol market depth overrides</strong>. Use the toggle switch to enable/unsubscribe pairs on the fly, or click <strong>[Edit]</strong> to bind accounts and thresholds.'],
     ['为什么要用系统的跨所划转登记', '<strong>Why Use Protected Cross-Exchange Transfers?</strong> Spatial arbitrage eventually shifts USDT to Venue A and Coins to Venue B. Initiating transfers below: 1) Auto-selects the cheapest open blockchain on both venues (e.g., Arbitrum at $0.10 fee); 2) <strong>In-Flight NAV Protection:</strong> funds confirming on-chain remain counted in Protected Total NAV so withdrawals never false-trigger the Daily Drawdown Kill-Switch.'],
-    ['什么是现货底仓保值对冲', '<strong>What Is Macro Spot Working-Inventory Hedging?</strong> Cross-exchange spatial arbitrage requires holding working BTC/ETH/SOL spot inventory ready to sell. Click <strong>[Sync 100% Base-Inventory Hedge]</strong> below to open matching 1x Perp shorts against your aggregate spot holdings — locking in USD principal value even if the crypto market drops 20%.']
+    ['什么是现货底仓保值对冲', '<strong>What Is Macro Spot Working-Inventory Hedging?</strong> Cross-exchange spatial arbitrage requires holding working BTC/ETH/SOL spot inventory ready to sell. Click <strong>[Sync 100% Base-Inventory Hedge]</strong> below to open matching 1x Perp shorts against your aggregate spot holdings — locking in USD principal value even if the crypto market drops 20%.'],
+    ['为什么跑 500 个币对', '<strong>How ArbitrageOS v2.0 Scales to 500+ Pairs &times; 100+ Strategies Without Monolith Bottlenecks:</strong> Built as a decoupled <strong>Multi-Crate Rust Workspace</strong> with <strong>4 Isolated Runtime Planes + O(1) FNV-1a Inverted Symbol Index + Consistent-Hash Partitioned Shards + Latest-Tick Conflation Mailboxes + Per-Strategy <code>catch_unwind</code> Fault Sandboxes + Async Write-Behind WAL Batching + Zero-Lock RCU UI Snapshots</strong>. Run all-in-one or split horizontally via <code>--role md-gateway | strategy-shard | oms-executor | control-plane</code>.']
 ];
 
 const STATIC_ATTR_EN = {
@@ -766,6 +843,7 @@ const STATIC_TEXT_EN = {
     '模拟跨所搬砖 (ETH)': 'Inject Spatial Spread (ETH)',
     '模拟高费率吃息 (SOL)': 'Inject High Funding (SOL)',
     '模拟三角循环 (ETH/BTC)': 'Inject Triangular Cycle (ETH/BTC)',
+    '模拟小所插针狙击 (SOL)': 'Inject Wick Snipe (SOL)',
     '测试单边失败自动平仓': 'Drill Single-Leg Rollback',
     '测试假差价陷阱拦截': 'Drill Fake-Spread Trap',
     '总资产净值（含跨所提币在途）': 'Total Protected NAV (Incl. In-Flight)',
@@ -806,6 +884,66 @@ const STATIC_TEXT_EN = {
     '跨所现货搬砖': 'Cross-CEX Spatial',
     '期现吃资金费': 'Funding Carry',
     '单所三角循环': 'Triangular Cycle',
+    '插针脱钩狙击': 'Wick Dislocation',
+    '6. 插针脱钩狙击': '6. Wick Sniper',
+    '策略详解：这 6 种策略到底是怎么赚钱的？': 'Strategy Guide: How Each of the 6 Arbitrage Strategies Works',
+    '一致性哈希策略分片数': 'Consistent-Hash Strategy Shards',
+    'O(1) 倒排索引冗余扫描裁剪率': 'O(1) Inverted Index Scan Pruning',
+    '拒绝全量轮询': 'Zero Full-Scan',
+    '仅唤醒发生盘口变动的币对所属分片与策略': 'Wakes strictly the owning shard & bound strategies per dirty tick',
+    '洪峰背压自动合并旧行情数': 'Burst Backpressure Conflated Ticks',
+    '零队列积压': 'Zero Queue Lag',
+    'ArbitrageOS v2.0 四大解耦运行平面健康监控': 'ArbitrageOS v2.0 4-Plane Decoupled Runtime Topology',
+    '去后台扩缩分片与 500 币对压测 →': 'Resize Shards & Run 500-Pair Stress Benchmark →',
+    '各一致性哈希 Worker 分片实时吞吐与合并监控': 'Partitioned Shard Worker Throughput & Conflation Telemetry',
+    '分片编号': 'Shard ID',
+    '分配币对': 'Assigned Pairs',
+    '当前待扫脏币对': 'Pending Dirty',
+    '已处理批次': 'Batches',
+    '自动合并旧Tick': 'Conflated Ticks',
+    '单批耗时 (当前/峰值)': 'Batch Latency (Last/Max)',
+    '单策略故障隔离沙箱 (catch_unwind) 与微秒耗时看门狗': 'Per-Strategy Fault Sandbox (catch_unwind) & Microsecond Watchdog',
+    '策略引擎沙箱': 'Strategy Sandbox',
+    '健康状态': 'Sandbox Status',
+    '累计计算': 'Evals',
+    '拦截崩溃': 'Panics Caught',
+    '耗时 (当前 / 峰值)': 'Eval Time (Last / Max)',
+    '一、在线弹性调整策略计算分片数（零停机热重分片）': '1. Online Hot-Resize Strategy Worker Shards (Zero-Downtime Repartition)',
+    '策略 Worker 一致性哈希分片核数 (1 ~ 32)': 'Consistent-Hash Worker Shard Count (1 ~ 32)',
+    '2 个分片（轻量双核云服务器）': '2 Shards (2-vCPU Light Cloud VM)',
+    '4 个分片（标准 4~8 核推荐）': '4 Shards (Recommended 4-8 Core Standard)',
+    '8 个分片（高频 150~300 币对）': '8 Shards (High-Freq 150-300 Pairs)',
+    '12 个分片（重度 300~500 币对）': '12 Shards (Heavy 300-500 Pairs)',
+    '16 个分片（机构级专用裸金属）': '16 Shards (Dedicated Bare-Metal Server)',
+    '按基础币种哈希路由，保证同一币种与三角环路落入同一分片，无跨线程锁竞争。': 'FNV-1a base-asset hashing routes same-asset & triangular legs to one shard with zero cross-shard lock contention.',
+    '异步落盘与前端零锁广播状态': 'Async Write-Behind WAL & RCU Zero-Lock UI Broadcast',
+    '立即在线热重分片': 'Hot-Resize Shards Now',
+    '二、高并发极限压测实验室（实测多币对 × 多策略洪峰吞吐）': '2. High-Concurrency Stress Lab (Benchmark Multi-Pair × Multi-Strategy Bursts)',
+    '模拟同时监控币对数': 'Simulated Active Trading Pairs',
+    '并发运行策略实例数': 'Concurrent Strategy Instances',
+    '压测分片核数': 'Benchmark Worker Shards',
+    '突发注入行情洪峰条数': 'Injected Burst Market Ticks',
+    '一键运行 500 币对 × 60 策略洪峰压测': 'Run 500-Pair × 60-Strategy Burst Benchmark',
+    '三、单策略故障隔离沙箱 (catch_unwind) 与微秒级 SLA 看门狗': '3. Per-Strategy Panic Sandbox (std::panic::catch_unwind) & Microsecond SLA Watchdog',
+    '任一策略就算发生代码崩溃 (Panic) 或卡死，也会被瞬间单独隔离，绝不连累其他策略和主程序！': 'If any strategy panics or breaches its latency budget, it is instantly quarantined alone — zero crash impact on sibling strategies!',
+    '策略沙箱 ID': 'Sandbox ID',
+    '策略引擎名称': 'Strategy Engine',
+    '运行状态': 'Health Status',
+    '累计安全执行': 'Safe Evals',
+    '捕获崩溃次数': 'Panics Caught',
+    '超时告警': 'SLA Breaches',
+    '单次耗时 (当前 / 峰值 / 预算)': 'Latency (Last / Max / SLA)',
+    '最近异常信息': 'Last Caught Fault',
+    '容灾演练与操作': 'Fault Drill & Recovery',
+    '四、各一致性哈希 Worker 分片信箱负载与最新行情合并明细': '4. Partitioned Shard Conflation Mailboxes & Queue Backpressure',
+    '分片 ID': 'Shard ID',
+    '负责币对数': 'Owned Pairs',
+    '当前待处理队列': 'Pending Dirty',
+    '累计排空批次': 'Drained Batches',
+    '累计评估行情': 'Evaluated Ticks',
+    '自动合并丢弃过时旧行情': 'Coalesced Stale Ticks',
+    '最近单批耗时': 'Last Batch µs',
+    '历史峰值耗时': 'Peak Batch µs',
     '模拟触发一条差价信号': 'Inject Spatial Signal',
     '永续合约资金费率与年化收益排行': 'Perpetual Funding Rate & Annualized Yield Leaderboard',
     '年化 > 25% 自动高亮提示期现吃息机会': 'Auto-highlights Cash & Carry opportunities > 25% APR',
@@ -1481,6 +1619,9 @@ function renderGlobalChrome(s) {
     setText('badge-execs', s.recent_executions.length);
     setText('badge-accounts', s.accounts.length);
     setText('badge-instances', s.instances.length);
+    if (s.cluster) {
+        setText('badge-shards', s.cluster.worker_shards_count);
+    }
 
     setText('badge-alerts', st.unacknowledged_alerts_count);
     setClass('badge-alerts', st.unacknowledged_alerts_count > 0 ? 'nav-count alert' : 'nav-count');
@@ -1572,7 +1713,7 @@ function renderOverviewKpis(s) {
     setClass('tag-dd-safe', `tag ${ddPct < 50 ? 'tag-positive' : (ddPct < 80 ? 'tag-warning' : 'tag-negative')}`);
 }
 
-// Render ONLY the currently visible view-pane instead of rebuilding all 21 hidden pages
+// Render ONLY the currently visible view-pane instead of rebuilding all 23 hidden pages
 function renderActiveView(s) {
     const st = s.stats;
     switch (currentView) {
@@ -1603,6 +1744,9 @@ function renderActiveView(s) {
         case 'desk-shields':
             renderShieldsAndAlerts(s.risk, s.alerts);
             break;
+        case 'desk-cluster':
+            renderDeskClusterView(s.cluster);
+            break;
         case 'adm-accounts':
             renderAccountsTable(s.accounts);
             break;
@@ -1618,6 +1762,9 @@ function renderActiveView(s) {
         case 'adm-treasury':
         case 'adm-hedge':
             renderTreasuryView(s.treasury);
+            break;
+        case 'adm-cluster':
+            renderAdminClusterView(s.cluster);
             break;
         default:
             break;
@@ -2697,6 +2844,206 @@ async function resetFactoryDefaults() {
         await apiFetch('/api/admin/config/reset', { method: 'POST' });
         showToast('已恢复出厂默认配置');
         refreshAdminExtras();
+    } catch (e) { showToast(e.message, true); }
+}
+
+// ================= v2.0 4-PLANE CLUSTER SHARDS, FAULT SANDBOX & 500-PAIR BENCHMARK =================
+
+function sandboxStatusBadge(status) {
+    if (status === 'healthy') {
+        return `<span class="tag tag-positive">${t('健康运行', 'HEALTHY')}</span>`;
+    }
+    if (status === 'quarantined_panic') {
+        return `<span class="tag tag-negative">${t('已隔离 (捕获Panic)', 'QUARANTINED (PANIC)')}</span>`;
+    }
+    if (status === 'quarantined_latency_sla') {
+        return `<span class="tag tag-warning">${t('已隔离 (耗时超限)', 'QUARANTINED (SLA)')}</span>`;
+    }
+    return `<span class="tag">${status}</span>`;
+}
+
+function renderDeskClusterView(cl) {
+    if (!cl) return;
+    const totalConflated = (cl.shards || []).reduce((acc, s) => acc + Number(s.conflated_ticks_total || 0), 0);
+
+    setText('desk-cl-role', cl.active_node_role || 'all-in-one');
+    setText('desk-cl-shards', t(`${cl.worker_shards_count} 个独立分片`, `${cl.worker_shards_count} Shards`));
+    setText('desk-cl-syms', t(
+        `O(1) 倒排索引路由币对: ${cl.indexed_symbols_count} · 策略绑定: ${cl.indexed_strategy_bindings}`,
+        `O(1) Indexed Pairs: ${cl.indexed_symbols_count} · Strategy Bindings: ${cl.indexed_strategy_bindings}`
+    ));
+    setText('desk-cl-pruned', `${cl.inverted_index_pruned_pct}%`);
+    setText('desk-cl-conflated', fmtNum(totalConflated, 0));
+    setText('desk-cl-wal', t(
+        `异步 WAL 已落盘批次: ${cl.wal_writer.flushed_batches_total} · 队列积压: ${cl.wal_writer.pending_queue_depth}`,
+        `Async WAL Batches: ${cl.wal_writer.flushed_batches_total} · Pending Queue: ${cl.wal_writer.pending_queue_depth}`
+    ));
+
+    setHtml('desk-planes-grid', (cl.planes || []).map(p => `
+        <div class="step-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+                <strong class="mono cyan-text">${p.plane_id} (${p.role})</strong>
+                <span class="tag tag-positive">${p.status}</span>
+            </div>
+            <div style="font-size:13px;margin-bottom:4px;">${p.detail}</div>
+            <div class="muted" style="font-size:12px;">${p.isolation_mode}</div>
+        </div>
+    `).join(''));
+
+    setHtml('desk-shards-tbody', (cl.shards || []).map(sh => `
+        <tr>
+            <td class="mono cyan-text"><strong>shard-${sh.shard_id}</strong></td>
+            <td class="num">${sh.assigned_symbols_count}</td>
+            <td class="num">${sh.pending_dirty_symbols}</td>
+            <td class="num">${fmtNum(sh.batches_drained_total, 0)}</td>
+            <td class="num pos">${fmtNum(sh.conflated_ticks_total, 0)}</td>
+            <td class="num mono">${sh.last_batch_eval_us} µs / ${sh.max_batch_eval_us} µs</td>
+        </tr>
+    `).join(''));
+
+    setHtml('desk-sandboxes-tbody', (cl.sandboxes || []).map(sb => `
+        <tr>
+            <td><strong>${sb.label}</strong><div class="mono muted" style="font-size:11px;">${sb.strategy_id}</div></td>
+            <td>${sandboxStatusBadge(sb.status)}</td>
+            <td class="num">${fmtNum(sb.evaluations_total, 0)}</td>
+            <td class="num ${sb.panics_caught_total > 0 ? 'neg' : 'muted'}"><strong>${sb.panics_caught_total}</strong></td>
+            <td class="num mono">${sb.last_eval_us} µs / ${sb.max_eval_us} µs</td>
+        </tr>
+    `).join(''));
+}
+
+function formatBenchmarkReportHtml(rep) {
+    if (!rep) return '';
+    return t(
+        `<strong>实测通过 (${rep.simulated_pairs} 币对 × ${rep.simulated_strategies} 策略 × ${fmtNum(rep.burst_ticks_injected, 0)} 条突发洪峰 / ${rep.worker_shards} 分片)：</strong><br/>` +
+        `• 总耗时仅 <strong>${rep.elapsed_ms} ms</strong>，折合吞吐量 <strong>${fmtNum(rep.throughput_ticks_per_sec, 0)} Ticks/秒</strong>；<br/>` +
+        `• O(1) 倒排索引裁剪了 <strong>${rep.inverted_index_pruned_pct}%</strong> 的无效全量扫描（传统单体需扫 ${fmtNum(rep.naive_monolith_evals, 0)} 次 → 实测仅精准唤醒 ${fmtNum(rep.actual_strategy_evals, 0)} 次）；<br/>` +
+        `• 洪峰背压自动覆盖合并过时旧行情 <strong>${fmtNum(rep.conflated_stale_ticks, 0)} 条 (${rep.conflation_ratio_pct}%)</strong>，内存零暴涨；分片单批耗时 <strong>P50=${rep.p50_shard_eval_us} µs / P99=${rep.p99_shard_eval_us} µs</strong>。`,
+        `<strong>Benchmark Passed (${rep.simulated_pairs} Pairs &times; ${rep.simulated_strategies} Strategies &times; ${fmtNum(rep.burst_ticks_injected, 0)} Burst Ticks across ${rep.worker_shards} Shards):</strong><br/>` +
+        `• Completed in <strong>${rep.elapsed_ms} ms</strong> — sustained throughput <strong>${fmtNum(rep.throughput_ticks_per_sec, 0)} ticks/sec</strong>;<br/>` +
+        `• O(1) Inverted Symbol Index pruned <strong>${rep.inverted_index_pruned_pct}%</strong> of redundant scans (Naive Monolith ${fmtNum(rep.naive_monolith_evals, 0)} evals &rarr; Sharded ${fmtNum(rep.actual_strategy_evals, 0)} evals);<br/>` +
+        `• Latest-Tick Conflation coalesced <strong>${fmtNum(rep.conflated_stale_ticks, 0)} stale ticks (${rep.conflation_ratio_pct}%)</strong> with zero queue lag; Shard batch latency <strong>P50=${rep.p50_shard_eval_us} &micro;s / P99=${rep.p99_shard_eval_us} &micro;s</strong>.`
+    );
+}
+
+function renderAdminClusterView(cl) {
+    if (!cl) return;
+    const shardSel = document.getElementById('adm-shard-count');
+    if (shardSel && document.activeElement !== shardSel) {
+        const strVal = String(cl.worker_shards_count);
+        if ([...shardSel.options].some(o => o.value === strVal)) {
+            shardSel.value = strVal;
+        }
+    }
+
+    const wal = cl.wal_writer || {};
+    const rcu = cl.rcu_broadcaster || {};
+    setHtml('adm-wal-rcu-summary', t(
+        `• <strong>Async WAL 批量写盘：</strong>已异步落盘 <strong>${wal.flushed_records_total || 0}</strong> 条 (${wal.flushed_batches_total || 0} 批，单批 ${wal.last_batch_flush_us || 0} µs，待写队列 ${wal.pending_queue_depth || 0}/${wal.queue_capacity || 8192})<br/>` +
+        `• <strong>RCU 零锁共享广播：</strong>活跃前端连接 <strong>${rcu.active_ws_subscribers || 0}</strong> 个，共享 JSON 帧 ${(Number(rcu.last_payload_bytes || 0) / 1024).toFixed(1)} KB（盘口序列化上限保护 ${rcu.serialized_books_capped_at || 48} 本）`,
+        `• <strong>Async Write-Behind WAL:</strong> Flushed <strong>${wal.flushed_records_total || 0}</strong> records (${wal.flushed_batches_total || 0} batches, last ${wal.last_batch_flush_us || 0} &micro;s, queue ${wal.pending_queue_depth || 0}/${wal.queue_capacity || 8192})<br/>` +
+        `• <strong>RCU Shared JSON Broadcast:</strong> <strong>${rcu.active_ws_subscribers || 0}</strong> WS subscribers sharing ${(Number(rcu.last_payload_bytes || 0) / 1024).toFixed(1)} KB frame (capped at ${rcu.serialized_books_capped_at || 48} books)`
+    ));
+
+    if (cl.last_benchmark) {
+        setHtml('bench-report-box', formatBenchmarkReportHtml(cl.last_benchmark));
+    }
+
+    setHtml('adm-sandboxes-tbody', (cl.sandboxes || []).map(sb => {
+        const isQuarantined = sb.status !== 'healthy';
+        const actions = isQuarantined
+            ? `<button class="btn btn-xs btn-admin" onclick="resetSandbox('${sb.strategy_id}')">${t('解除隔离恢复运行', 'Reset & Restore')}</button>`
+            : `<button class="btn btn-xs btn-danger" onclick="triggerSandboxFaultDrill('${sb.strategy_id}')">${t('注入 Panic 测试隔离', 'Inject Panic Drill')}</button>`;
+        return `<tr>
+            <td class="mono cyan-text"><strong>${sb.strategy_id}</strong></td>
+            <td><strong>${sb.label}</strong></td>
+            <td>${sandboxStatusBadge(sb.status)}</td>
+            <td class="num">${fmtNum(sb.evaluations_total, 0)}</td>
+            <td class="num ${sb.panics_caught_total > 0 ? 'neg' : 'muted'}"><strong>${sb.panics_caught_total}</strong></td>
+            <td class="num">${sb.sla_breaches_total}</td>
+            <td class="num mono">${sb.last_eval_us} / ${sb.max_eval_us} / ${sb.sla_budget_us} µs</td>
+            <td class="mono ${sb.last_error ? 'neg' : 'muted'}" style="max-width:240px;overflow:hidden;text-overflow:ellipsis;">${sb.last_error || '--'}</td>
+            <td>${actions}</td>
+        </tr>`;
+    }).join(''));
+
+    setHtml('adm-shards-tbody', (cl.shards || []).map(sh => `
+        <tr>
+            <td class="mono cyan-text"><strong>shard-${sh.shard_id}</strong></td>
+            <td class="num">${sh.assigned_symbols_count}</td>
+            <td class="num">${sh.pending_dirty_symbols}</td>
+            <td class="num">${fmtNum(sh.batches_drained_total, 0)}</td>
+            <td class="num">${fmtNum(sh.evaluated_ticks_total, 0)}</td>
+            <td class="num pos"><strong>${fmtNum(sh.conflated_ticks_total, 0)}</strong></td>
+            <td class="num mono">${sh.last_batch_eval_us} µs</td>
+            <td class="num mono">${sh.max_batch_eval_us} µs</td>
+        </tr>
+    `).join(''));
+}
+
+async function applyClusterShardResize() {
+    try {
+        const count = Number(document.getElementById('adm-shard-count').value || 4);
+        const r = await apiFetch('/api/admin/cluster/shards', {
+            method: 'PUT',
+            body: JSON.stringify({ worker_shards: count })
+        });
+        if (latestState && r.cluster) latestState.cluster = r.cluster;
+        renderAdminClusterView(r.cluster);
+        setText('badge-shards', r.worker_shards);
+        showToast(t(
+            `已完成零停机在线重分片：当前运行 ${r.worker_shards} 个一致性哈希策略 Worker 分片`,
+            `Zero-downtime shard resize complete: running ${r.worker_shards} partitioned worker shards`
+        ));
+    } catch (e) { showToast(e.message, true); }
+}
+
+async function triggerSandboxFaultDrill(strategyId) {
+    try {
+        const r = await apiFetch('/api/admin/cluster/fault-drill', {
+            method: 'POST',
+            body: JSON.stringify({ strategy_id: strategyId })
+        });
+        if (latestState && r.cluster) latestState.cluster = r.cluster;
+        renderAdminClusterView(r.cluster);
+        showToast(t(
+            `容灾演练成功：${strategyId} 崩溃已被 catch_unwind 瞬间隔离，其余策略与主线程零影响！`,
+            `Fault drill verified: ${strategyId} panic isolated by catch_unwind — sibling strategies unaffected!`
+        ));
+    } catch (e) { showToast(e.message, true); }
+}
+
+async function resetSandbox(strategyId) {
+    try {
+        const r = await apiFetch(`/api/admin/cluster/sandbox/${encodeURIComponent(strategyId)}/reset`, {
+            method: 'POST'
+        });
+        if (latestState && r.cluster) latestState.cluster = r.cluster;
+        renderAdminClusterView(r.cluster);
+        showToast(t(
+            `已解除 ${strategyId} 沙箱隔离，策略恢复正常调度`,
+            `Cleared quarantine for ${strategyId} — sandbox restored to HEALTHY`
+        ));
+    } catch (e) { showToast(e.message, true); }
+}
+
+async function runHighScaleBenchmark() {
+    try {
+        const num_pairs = Number(document.getElementById('bench-pairs').value || 500);
+        const num_strategies = Number(document.getElementById('bench-strats').value || 60);
+        const num_shards = Number(document.getElementById('bench-shards').value || 8);
+        const burst_ticks = Number(document.getElementById('bench-ticks').value || 25000);
+        const r = await apiFetch('/api/admin/cluster/benchmark', {
+            method: 'POST',
+            body: JSON.stringify({ num_pairs, num_strategies, num_shards, burst_ticks })
+        });
+        if (latestState && r.cluster) latestState.cluster = r.cluster;
+        renderAdminClusterView(r.cluster);
+        setHtml('bench-report-box', formatBenchmarkReportHtml(r.report));
+        showToast(t(
+            `压测完成：${fmtNum(r.report.throughput_ticks_per_sec, 0)} Ticks/秒，倒排索引裁剪 ${r.report.inverted_index_pruned_pct}% 无效扫描！`,
+            `Benchmark complete: ${fmtNum(r.report.throughput_ticks_per_sec, 0)} ticks/s, ${r.report.inverted_index_pruned_pct}% redundant scans pruned!`
+        ));
     } catch (e) { showToast(e.message, true); }
 }
 
