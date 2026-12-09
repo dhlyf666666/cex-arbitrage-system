@@ -1,6 +1,6 @@
 [package]
 name = "arb-worker"
-version = "3.0.0"
+version = "4.0.0"
 edition = "2021"
 license = "MIT"
 description = "Pure headless high-frequency CEX arbitrage execution worker node with autonomous fencing leases, RTT affinity reporting, and O(1) multi-shard execution."

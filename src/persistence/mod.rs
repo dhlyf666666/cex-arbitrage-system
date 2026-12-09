@@ -133,6 +133,11 @@ impl SqliteStore {
                 note TEXT NOT NULL,
                 toml_snapshot TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS rbac_users (
+                username TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL
+            );
             ",
         )?;
         Ok(())
@@ -381,6 +386,32 @@ impl SqliteStore {
                 toml_snapshot: r.get::<_, String>(4)?,
             })
         })?;
+        Ok(rows.flatten().collect())
+    }
+
+    pub fn upsert_rbac_user_json(&self, username: &str, payload_json: &str) -> Result<()> {
+        let guard = self.conn.lock();
+        guard.execute(
+            "INSERT OR REPLACE INTO rbac_users (username, payload_json) VALUES (?1, ?2)",
+            params![username, payload_json],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_rbac_user(&self, username: &str) -> Result<bool> {
+        let guard = self.conn.lock();
+        let rows = guard.execute(
+            "DELETE FROM rbac_users WHERE username = ?1",
+            params![username],
+        )?;
+        Ok(rows > 0)
+    }
+
+    pub fn load_rbac_users_json(&self) -> Result<Vec<String>> {
+        let guard = self.conn.lock();
+        let mut stmt =
+            guard.prepare("SELECT payload_json FROM rbac_users ORDER BY username ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         Ok(rows.flatten().collect())
     }
 }

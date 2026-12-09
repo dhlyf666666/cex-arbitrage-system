@@ -21,7 +21,7 @@ use cex_arbitrage_system::web::{build_desk_readonly_router, build_router};
 #[command(
     name = "cex-arbitrage-system",
     version,
-    about = "ArbitrageOS v3.0 — Local Multi-Service Developer Launcher (For production multi-process deployment use `arb-control-api` + `arb-worker` + `frontend/`)"
+    about = "ArbitrageOS v4.0 — Quick Backend Dev Harness (For full 7-process separated deployment run `./scripts/start-cluster.sh`: `arb-admin-api` + `arb-desk-api` + `arb-worker` × 3 + `apps/admin-web` + `apps/desk-web`)"
 )]
 struct CliArgs {
     #[arg(short, long)]
@@ -226,7 +226,7 @@ async fn main() -> Result<()> {
     let bind_addr: SocketAddr = format!("0.0.0.0:{}", args.port).parse()?;
     let listener = TcpListener::bind(bind_addr).await?;
     info!(
-        "Admin-API listening on http://{} | Separated Frontends -> run `node frontend/server.mjs` (Admin :3000 / Desk :3001) or `./scripts/start-cluster.sh`",
+        "Admin-API listening on http://{} | For full 7-process separated deployment run `./scripts/start-cluster.sh` (apps/admin-web :3000 + apps/desk-web :3001)",
         bind_addr
     );
 

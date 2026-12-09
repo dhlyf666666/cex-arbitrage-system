@@ -1,62 +1,43 @@
-# ArbitrageOS v3.0 — 前后端彻底分离、分布式执行节点集群与单节点多核无锁分片架构
+# ArbitrageOS v4.0 — 五服务物理隔离、企业级 PBKDF2 认证权限与分布式无锁执行架构
 
 **[English](../en/architecture.md)** | **简体中文**
 
-## 1. 商业级量化系统的核心矛盾：如何既拥有「分布式集群管控与异地容灾」，又不损失「0.1 微秒高频执行速度」？
+## 1. 商业级量化系统的双重铁律：「网络与权限边界 100% 物理隔离」+「节点内 0.1 微秒零跨网执行」
 
-在传统企业（如 Java 微服务）架构中，人们习惯把「网关、配置后台、策略服务、订单服务」拆成多进程通过网络调用；但高频套利若把每一跳盘口行情也通过跨进程 RPC 转发，每次序列化与网络往返就会白白损失 `50~500 µs` 甚至数毫秒，导致套利差价被对手抢光。
+真正的商业级自营与机构量化平台必须同时满足两项严苛要求：
+1. **组织与网络安全边界物理隔离**：管理后台（含交易所 API 密钥金库、风控红线、策略启停与节点调度）绝不能与面向财务审计、股东 LP 或大厅投屏的「只读观测台」混在同一个前端包或同一个后端服务进程里运行；更不能依赖任何前端模拟权限切换，必须具备真实的密码学账号登录、角色越权拦截与会话吊销体系。
+2. **高频执行热路径零跨网损耗**：控制面与观测面的拆分绝不能侵入交易热路径——各区域机房的交易节点必须直连交易所 WebSocket 并在单进程无锁内存中完成微秒级双腿发单。
 
-**ArbitrageOS v3.0** 采用华尔街与顶级加密自营交易台标准的 **「管控与执行分层解耦 + 节点自治热路径不跨网」** 三层商业架构：
-1. **第一层（独立前端工程 `frontend/`）**：Rust 后端 **零内嵌 HTML/CSS/JS**。**管理后台前端 (`:3000/admin`)** 与 **实时观测端前端 (`:3001/desk`)** 独立部署运行，支持通过 `/runtime-config.js` 或顶栏网关按钮动态对接任意远程后端集群。
-2. **第二层（双端口物理隔离后端 API 与集群调度管控面 `crates/arb-control-api`）**：
-   - **`Admin-API (:8080)`**：承载 4 级 RBAC 权限、`AES-256-GCM` 密钥金库、币对/深度/策略规则配置、**分布式节点策略调度器 (`ClusterFleetCoordinator`)** 以及带 `X-Cluster-Node-Token` 认证的节点内部心跳与遥测汇报接口。
-   - **`Desk-API (:8081)`**：**物理级只读路由 (`build_desk_readonly_router`)**——代码层面根本未挂载任何 `/api/admin/*` 或写操作 Handler（任何写请求直接返回 `404 Not Found`），可安全暴露给交易监控大屏或只读网络分区。
-   - 管控进程自身完全暂停本地交易循环，100% 订单与行情计算均在下方已注册的 `arb-worker` 节点集群上执行。
-3. **第三层（跨机房纯血无头交易执行节点集群 `crates/arb-worker`）**：
-   - 部署在离各交易所撮合机房最近的云服务器（如东京 AWS `ap-northeast-1` 跑币安策略、香港 `ap-east-1` 跑 OKX 策略、新加坡 `ap-southeast-1` 跑 Bybit 策略）。
-   - **热路径零跨网开销**：每个 `arb-worker` 直连交易所 WebSocket（并自动裁剪退订非本节点租约内的闲置币对），节点内部通过 `crates/arb-runtime` 在**单进程共享内存**中完成「行情解析 → $O(1)$ 倒排路由 → 一致性哈希多核分片 → 双腿原子发单」，内部延迟仅 **`~0.1 µs` (`100 ns`)**！
+**ArbitrageOS v4.0** 将系统彻底解耦为 **5 类物理独立的可部署服务（本地集群一键拉起 7 个独立 OS 进程 / 容器）**：
+
+| 服务组件 | 目录 / Crate | 默认端口 | 部署网络分区与核心安全边界 |
+|---------|-------------|---------|--------------------------|
+| **1. 独立管理后台前端** | `apps/admin-web/` | `:3000` | **内网管控区**：纯管理与集群调度工程（零观测视图、零门户切换、零角色下拉框），强制登录认证，`Viewer` 只读账号拒绝登录。 |
+| **2. 独立只读观测台前端** | `apps/desk-web/` | `:3001` | **办公 / 审计隔离区 (DMZ)**：纯只读观测工程（零后台配置 HTML/JS、零修改或演练按钮），仅对接 `arb-desk-api (:8081)`。 |
+| **3. 独立管控与调度后端** | `crates/arb-admin-api` | `:8080` | **内网管控区**：承载 `PBKDF2-HMAC-SHA256` 认证、SQLite 用户库、`AES-256-GCM` 密钥金库、`ClusterFleetCoordinator` 与内部集群 RPC。 |
+| **4. 独立物理只读观测后端** | `crates/arb-desk-api` | `:8081` | **办公 / 审计隔离区 (DMZ)**：**独立 Rust 进程**，代码层未引入任何下单、密钥或后台修改模块；从管控面同步已剥离 `accounts` 与 `rules` 的脱敏快照并通过 RCU WebSocket 广播。 |
+| **5. 跨机房无头执行节点** | `crates/arb-worker` | `:9091..` | **交易所就近机房（东京/香港/新加坡）**：采集真实 OS 内存/CPU 与交易所 RTT 上报心跳，凭防脑裂单调租约锁 (`lease_epoch`) 执行策略，节点内保持 `0.1 µs` 无锁分片速度。 |
 
 ---
 
-## 2. 5 子包 Cargo 工作区结构与五大主动式分布式容灾机制
+## 2. 企业级身份认证、SQLite 账号持久化与会话治理 (`src/security/mod.rs`)
 
-### 2.1 Cargo 5-Crate 工作区职责划分
+1. **加盐 10,000 轮 PBKDF2-HMAC-SHA256 密码存储**：所有账号密码均结合 128-bit 密码学随机盐经 10,000 轮迭代哈希（`pbkdf:v2:<salt>:<hash>`）并采用常量时间比对 (`constant_time_eq`)，持久化在 SQLite `rbac_users` 表中，重启零丢失。
+2. **防暴力破解锁定机制**：同一账号连续 5 次密码错误自动触发 60 秒临时冻结 (`HTTP 429 Too Many Requests`)。
+3. **门户级登录隔离 (`can_access_admin_portal`)**：`Viewer`（只读观察员，如 `auditor`）尝试调用 `arb-admin-api` 的 `/api/auth/login` 时直接在协议层返回 `HTTP 403 Forbidden` 并写入安全审计日志，仅允许登录 `arb-desk-api (:8081)`。
+4. **账号全生命周期与在线会话强踢**：`SuperAdmin` 可在 `apps/admin-web` 的「角色与账号权限」页新增/编辑员工账号、重置他人密码、禁用离职员工账号（**禁用瞬间自动吊销该员工在 Admin 与 Desk 双端的全部活跃会话**），或对任意在线会话执行一键「强制踢下线」；系统同时内置「最后一名启用态超级管理员防误删/防降权保护」。
 
-| 子包 / 目录 | 类型 | 核心职责 |
-|------------|------|---------|
-| `frontend/` | 独立前端工程 (Node / Nginx) | 独立部署的 `/admin` (`:3000`) 与 `/desk` (`:3001`) Web 前端，零后端耦合。 |
-| `crates/arb-types` | 纯数据结构协议库 | 盘口 VWAP、订单、6 大策略模型，以及 `WorkerNodeInfo`、`StrategyAssignmentLease`、`NodeRiskQuota` 等分布式集群契约。 |
-| `crates/arb-runtime` | 单节点内高并发无锁分片内核 | `$O(1)$ InvertedSymbolIndex`、`ConflatingShardMailbox`、`catch_unwind` `StrategySandboxSupervisor`、`AsyncBatchWriter`、`RcuSnapshotBroadcaster`。 |
-| `crates/arb-control-api` | 独立后端 API 与集群管控服务 | 同时绑定 `Admin-API (:8080)` 与物理只读 `Desk-API (:8081)`，驱动节点租约调度、风控配额切分与宕机巡检看门狗。 |
-| `crates/arb-worker` | 纯血无头分布式交易执行节点 | 自动注册上报机器负载与交易所 RTT，严格按单调租约锁 (`lease_epoch`) 执行被分配的策略实例，暴露 `/worker/health` 与 `/metrics`。 |
+---
 
-### 2.2 五大主动式分布式生产护栏 (`src/fleet/mod.rs`)
+## 3. 五大主动式分布式执行容灾机制 (`src/fleet/mod.rs`)
 
 1. **防脑裂单调递增租约锁 (`Split-Brain Fencing Lease Epoch`)**：
-   - 每个节点与每条策略分配都绑定单调递增的 `lease_epoch` 与 `lease_expires_at_ms`（默认 `10s` TTL，每 `1.5s` 续期）。
-   - 一旦某台 Worker 因机房断网失联超过 `heartbeat_timeout_ms` (`6s`)：
-     - **管控侧**：立即将其标为 `Offline`，递增 `lease_epoch` 将策略迁移到健康节点，并对该失联节点后续任何携带旧 `lease_epoch` 的残留请求直接返回 **`HTTP 409 Conflict` (`stale_lease_fenced: true`)**；
-     - **节点侧**：失联 Worker 发现本地时钟超过 `lease_expires_at_ms` 未能续租，立即触发**本地自治冻结 (`Autonomous Lease-Expiry Safe-Hold`)** 暂停新开仓，从双向彻底消灭“断网双节点同时下单”的脑裂灾难！
-2. **三模式策略调度器 (`LatencyAffinity` / `LeastLoaded` / `ManualPin`)**：
-   - **交易所最低延迟自动亲和 (`LatencyAffinity`)**：自动计算每条策略的主亲和交易所，将其调度到对该交易所实测 RTT 最低的在线 Worker；
-   - **最低负载自动均衡 (`LeastLoaded`)**：按 `CPU 使用率 + 已承载策略数 × 12` 评分自动均衡；
-   - **手动固定与一键热迁移 (`ManualPin`)**：支持管理员在后台一键将任意策略热迁移到指定 `worker_id`（热迁移自动递增 `lease_epoch`）。
-3. **跨节点全局风控敞口与日内回撤配额动态切分 (`NodeRiskQuota`)**：
-   - 假设全局最大总持仓限额为 `\$25,000`、日最大亏损停机线为 `\$500`，当集群有 `3` 台活跃 Worker 时，管控面自动按权重切分下发每台节点的独立风控配额，保证 `N` 台机器满载并发也绝不可能合计击穿全局风控总上限；一旦集群汇总回撤触线，立即向所有节点广播 `global_kill_switch = true`。
-4. **服务器升级优雅排空 (`Graceful Maintenance Drain`)**：
-   - 支持一键将节点置为 `Draining -> Drained`，立即将该节点上的策略平滑迁往其他在线节点，待在途订单全部完成后即可零损停机维护。
-5. **管控面重启交易不中断 (`Control-Plane Outage Resilience & Local Outbox`)**：
-   - 若 `arb-control-api` 短暂重启升级，各 `arb-worker` 将期间产生的成交单与信号暂存于本地有界 `Outbox` 环形队列（上限 512 条），待管控面恢复后自动批量补传并同步最新租约。
-
----
-
-## 3. 单节点内部多核高并发架构 (`crates/arb-runtime`)
-
-在每一台 `arb-worker` 进程内部，依然保留全套极致低延迟的四平面无锁设计，轻松支撑单机 **500+ 币对 × 100+ 策略**：
-- **$O(1)$ 币对倒排索引 (`InvertedSymbolIndex`)**：盘口变动仅唤醒关联分片与策略，裁剪 **>99%** 无效扫描。
-- **最新行情覆盖合并信箱 (`ConflatingShardMailbox`)**：突发数万条行情洪峰下在 $O(1)$ 内覆盖未消费旧 Tick，零队列积压。
-- **单策略崩溃隔离沙箱 (`std::panic::catch_unwind`)**：任一策略异常崩溃仅单独隔离该策略，绝不连累同进程其他策略。
-- **异步批量 WAL 落盘 (`AsyncBatchWriter`) + RCU 零锁快照广播 (`RcuSnapshotBroadcaster`)**：热路径 `<100 ns` 无锁入队，零磁盘阻塞。
+   - 每个节点与策略分配均绑定单调递增的 `lease_epoch` 与 `lease_expires_at_ms`（`10s` TTL，`1.5s` 心跳续租）。
+   - 节点断网超时后：管控侧递增 `lease_epoch` 漂移策略并以 **`HTTP 409 Conflict` (`stale_lease_fenced: true`)** 拒绝旧节点残留上报；节点侧超时后自动进入**本地自治冻结 (`Autonomous Safe-Hold`)** 停止开新仓，双向杜绝双节点重复下单。
+2. **三模式策略调度器 (`LatencyAffinity` / `LeastLoaded` / `ManualPin`)**：支持按实测最低交易所 RTT 自动亲和、最低机器负载自动均衡，或后台一键热迁移到指定服务器。
+3. **全局风控额度跨节点动态切分 (`NodeRiskQuota`)**：将全局总敞口（如 `\$25,000`）与日回撤红线动态切分至各在线 Worker，集群汇总回撤触线立即广播 `global_kill_switch = true`。
+4. **服务器维护优雅排空 (`Graceful Maintenance Drain`)**：维护前一键排空，在途双腿对冲完成后零中断迁出全部策略。
+5. **节点内 `0.1 µs` 四平面高并发内核 (`crates/arb-runtime`) + 本地 Outbox 断线续传**：每个 `arb-worker` 内部运行 `$O(1)$ 倒排索引 + 一致性哈希分片 + 最新行情覆盖合并 + catch_unwind 策略沙箱 + 异步 WAL 落盘`，轻松承载 **500+ 币对 × 100+ 策略**。
 
 ---
 

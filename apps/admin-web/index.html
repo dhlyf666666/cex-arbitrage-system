@@ -3,112 +3,78 @@
 <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>ArbitrageOS v3.0 — 前后端分离量化观测端 &amp; 分布式节点调度后台</title>
+    <title>ArbitrageOS Admin Console v4.0 — 独立企业级系统管理与集群调度后台</title>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
     <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-    <div id="app-shell" class="app-shell">
-        <!-- Left Navigation Sidebar -->
+    <!-- ================= v4.0 Enterprise Admin Authentication Gate ================= -->
+    <div id="auth-login-screen" class="auth-login-screen">
+        <div class="auth-card">
+            <div class="auth-brand-row">
+                <div>
+                    <div class="auth-title">ArbitrageOS Admin <span class="brand-version">v4.0</span></div>
+                    <div class="auth-subtitle">独立系统管理与分布式节点调度后台 · 对接 <code>arb-admin-api (:8080)</code></div>
+                </div>
+                <div style="display:flex;gap:6px;">
+                    <button type="button" class="btn btn-xs" onclick="toggleAdminTheme()">🌓</button>
+                    <button type="button" class="btn btn-xs" onclick="toggleLanguage()">EN/中</button>
+                </div>
+            </div>
+
+            <div id="login-error" class="auth-error-box hidden"></div>
+
+            <form onsubmit="submitAdminLogin(event)" style="display:flex;flex-direction:column;gap:14px;">
+                <div class="field">
+                    <label>管理员 / 交易员登录账号</label>
+                    <input id="login-username" type="text" autocomplete="username" placeholder="请输入账号 (如 admin / risk / trader)" required />
+                </div>
+                <div class="field">
+                    <label>登录密码</label>
+                    <input id="login-password" type="password" autocomplete="current-password" placeholder="请输入登录密码" required />
+                </div>
+                <button id="btn-login-submit" type="submit" class="btn btn-admin auth-submit-btn">登录企业管理后台</button>
+            </form>
+
+            <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;">
+                <span class="muted">目标管控网关: <strong id="login-api-label" class="mono">127.0.0.1:8080</strong></span>
+                <button type="button" class="btn btn-xs" onclick="configureApiGatewayPrompt()">修改 API 地址</button>
+            </div>
+
+            <details class="auth-bootstrap-note">
+                <summary>首次部署初始内置账号说明（登录后请及时修改密码）</summary>
+                <div style="margin-top:8px;">
+                    • 超级管理员：<code class="mono">admin</code> / <code class="mono">admin123</code>（全部权限与密钥金库）<br/>
+                    • 风控总监：<code class="mono">risk</code> / <code class="mono">risk123</code>（管控最高安全红线）<br/>
+                    • 量化交易员：<code class="mono">trader</code> / <code class="mono">trader123</code>（管理币对/策略/节点调度）<br/>
+                    • 安全隔离：<code class="mono">auditor</code> 只读观察员账号严格禁止登录管理后台 (HTTP 403)，请访问独立观测端服务 (<code>:3001</code>)。
+                </div>
+            </details>
+        </div>
+    </div>
+
+    <!-- ================= Authenticated Standalone Admin Console Shell ================= -->
+    <div id="app-shell" class="app-shell admin-mode hidden">
         <aside class="sidebar">
             <div>
                 <div class="sidebar-brand">
                     <div class="brand-title">
-                        <span>ArbitrageOS</span>
-                        <span class="brand-version">v3.0</span>
+                        <span>ArbitrageOS Admin</span>
+                        <span class="brand-version">v4.0</span>
                     </div>
-                    <div class="brand-sub" data-i18n="brand_sub">分布式集群量化套利平台</div>
+                    <div class="brand-sub">独立系统管理与调度后台</div>
                 </div>
 
-                <!-- Dual-Portal Switcher -->
-                <div class="portal-switcher">
-                    <button id="btn-portal-desk" class="portal-tab active-desk" onclick="switchPortal('desk')" data-i18n="portal_desk">实时观测端</button>
-                    <button id="btn-portal-admin" class="portal-tab" onclick="switchPortal('admin')" data-i18n="portal_admin">系统管理后台</button>
-                </div>
-
-                <!-- ================= PORTAL A: 实时观测端二级菜单 (/desk · 4 大分类 10 个页面) ================= -->
-                <div id="nav-portal-desk">
-                    <div class="menu-section">
-                        <button class="menu-group-header" onclick="toggleMenuGroup('dgrp-overview')">
-                            <span data-i18n="dg_overview">总览与机会</span><span>▾</span>
-                        </button>
-                        <nav id="dgrp-overview" class="side-nav">
-                            <button class="side-btn active" data-view="desk-overview" onclick="switchView('desk-overview')">
-                                <span data-i18n="d_overview">实时收益总览</span>
-                            </button>
-                            <button class="side-btn" data-view="desk-opportunities" onclick="switchView('desk-opportunities')">
-                                <span data-i18n="d_opps">实时套利机会</span>
-                                <span id="badge-opps" class="nav-count">0</span>
-                            </button>
-                        </nav>
-                    </div>
-
-                    <div class="menu-section">
-                        <button class="menu-group-header" onclick="toggleMenuGroup('dgrp-market')">
-                            <span data-i18n="dg_market">行情与连接</span><span>▾</span>
-                        </button>
-                        <nav id="dgrp-market" class="side-nav">
-                            <button class="side-btn" data-view="desk-market" onclick="switchView('desk-market')">
-                                <span data-i18n="d_market">实时盘口与费率</span>
-                            </button>
-                            <button class="side-btn" data-view="desk-ws" onclick="switchView('desk-ws')">
-                                <span data-i18n="d_ws">行情连接与流量</span>
-                                <span id="badge-topics" class="nav-count">0</span>
-                            </button>
-                        </nav>
-                    </div>
-
-                    <div class="menu-section">
-                        <button class="menu-group-header" onclick="toggleMenuGroup('dgrp-trade')">
-                            <span data-i18n="dg_trade">持仓与成交</span><span>▾</span>
-                        </button>
-                        <nav id="dgrp-trade" class="side-nav">
-                            <button class="side-btn" data-view="desk-derivatives" onclick="switchView('desk-derivatives')">
-                                <span data-i18n="d_deriv">期现对冲持仓</span>
-                                <span id="badge-positions" class="nav-count">0</span>
-                            </button>
-                            <button class="side-btn" data-view="desk-oms" onclick="switchView('desk-oms')">
-                                <span data-i18n="d_oms">成交记录与碎币</span>
-                                <span id="badge-execs" class="nav-count">0</span>
-                            </button>
-                        </nav>
-                    </div>
-
-                    <div class="menu-section">
-                        <button class="menu-group-header" onclick="toggleMenuGroup('dgrp-analytics')">
-                            <span data-i18n="dg_analytics">收益与安全</span><span>▾</span>
-                        </button>
-                        <nav id="dgrp-analytics" class="side-nav">
-                            <button class="side-btn" data-view="desk-waterfall" onclick="switchView('desk-waterfall')">
-                                <span data-i18n="d_waterfall">收益构成分析</span>
-                            </button>
-                            <button class="side-btn" data-view="desk-shields" onclick="switchView('desk-shields')">
-                                <span data-i18n="d_shields">安全保护与告警</span>
-                                <span id="badge-alerts" class="nav-count">0</span>
-                            </button>
-                            <button class="side-btn" data-view="desk-fleet" onclick="switchView('desk-fleet')">
-                                <span data-i18n="d_fleet">执行节点集群拓扑</span>
-                                <span id="badge-workers" class="nav-count">0</span>
-                            </button>
-                            <button class="side-btn" data-view="desk-cluster" onclick="switchView('desk-cluster')">
-                                <span data-i18n="d_cluster">单节点分片与并发</span>
-                                <span id="badge-shards" class="nav-count">4</span>
-                            </button>
-                        </nav>
-                    </div>
-                </div>
-
-                <!-- ================= PORTAL B: 传统二级分组管理后台菜单 (/admin) ================= -->
-                <div id="nav-portal-admin" class="hidden">
+                <div id="nav-admin-menu">
                     <!-- 一级菜单 1：快速开始 -->
                     <div class="menu-section">
                         <button class="menu-group-header" onclick="toggleMenuGroup('grp-start')">
                             <span data-i18n="g_start">快速开始</span><span>▾</span>
                         </button>
                         <nav id="grp-start" class="side-nav">
-                            <button class="side-btn" data-view="adm-wizard" onclick="switchView('adm-wizard')">
+                            <button class="side-btn active" data-view="adm-wizard" onclick="switchView('adm-wizard')">
                                 <span data-i18n="m_wizard">新手配置向导</span>
                             </button>
                         </nav>
@@ -213,562 +179,82 @@
             </div>
         </aside>
 
-        <!-- Right Main Content -->
         <div class="main-area">
             <header class="topbar">
                 <div class="gateway-strip">
                     <span id="badge-ws" class="tag tag-positive"><span class="dot"></span>实时连接正常</span>
-                    <button id="badge-api-origin" type="button" class="tag tag-cyan" style="cursor:pointer;border:none;" onclick="configureApiGatewayPrompt()" title="点击配置独立后端 Control-API / Desk-API 地址">API: 127.0.0.1:8080</button>
+                    <button id="badge-api-origin" type="button" class="tag tag-cyan" style="cursor:pointer;border:none;" onclick="configureApiGatewayPrompt()" title="点击配置独立后端 arb-admin-api 地址">Admin-API: 127.0.0.1:8080</button>
                     <span id="badge-exec-mode" class="tag tag-cyan">当前模式: 模拟盘</span>
                     <span id="badge-feed-mode" class="tag">行情源: 自动混合</span>
                     <div id="gateway-pills" class="gateway-strip"></div>
                 </div>
                 <div class="topbar-controls">
-                    <select id="rbac-role-select" class="role-select" onchange="changeSimulatedRole(this.value)" title="当前登录角色权限">
-                        <option value="super_admin">当前身份: 超级管理员 (全部权限)</option>
-                        <option value="risk_officer">当前身份: 风控总监 (管风控红线)</option>
-                        <option value="quant_operator">当前身份: 交易操作员 (管币对/策略)</option>
-                        <option value="viewer">当前身份: 只读观察员 (仅可查看)</option>
-                    </select>
+                    <span id="auth-user-pill" class="user-profile-pill">admin · 超级管理员</span>
+                    <button class="btn btn-xs" onclick="openChangePasswordModal()">修改密码</button>
+                    <button id="btn-pause" class="btn" data-perm="strategy_edit" onclick="togglePause()">暂停自动下单</button>
+                    <button id="btn-kill" class="btn btn-danger" data-perm="strategy_edit" onclick="tripCircuitBreaker()">紧急停机</button>
                     <button id="btn-admin-theme" class="btn" onclick="toggleAdminTheme()">深色外观</button>
-                    <button id="btn-pause" class="btn" onclick="togglePause()">暂停自动下单</button>
-                    <button id="btn-kill" class="btn btn-danger" onclick="tripCircuitBreaker()">紧急停机</button>
                     <button id="btn-lang" class="btn" onclick="toggleLanguage()">EN / 中文</button>
+                    <button class="btn btn-xs btn-danger" onclick="logoutAdmin()">退出登录</button>
                 </div>
             </header>
 
-            <!-- Unified Apple HIG Page Header (Shown across both /desk and /admin) -->
             <div id="admin-breadcrumb-bar" class="admin-page-header">
-                <div id="adm-breadcrumb-path" class="breadcrumb">实时观测端 / 总览与机会 / 实时收益总览</div>
+                <div id="adm-breadcrumb-path" class="breadcrumb">系统管理后台 / 快速开始 / 新手配置向导</div>
                 <div class="admin-page-title-row">
                     <div>
-                        <div id="adm-page-title" class="admin-page-title">实时收益总览</div>
-                        <div id="adm-page-desc" class="admin-page-desc">集中查看总资产受保护净值、扣除手续费后的累计落袋净利润、正在运行的套利策略与最新成交信号。</div>
+                        <div id="adm-page-title" class="admin-page-title">新手配置向导</div>
+                        <div id="adm-page-desc" class="admin-page-desc">按顺序完成「1. 添加交易所账户 → 2. 选择套利币对与深度 → 3. 开启套利策略」三步即可运行。</div>
                     </div>
-                    <div id="desk-header-actions" class="topbar-controls">
-                        <button id="btn-toggle-drills" class="btn btn-xs" onclick="toggleSimDrawer()">模拟演练工具 ▾</button>
-                        <button class="btn btn-xs btn-primary" onclick="switchPortal('admin');switchView('adm-rules');">去后台配币对与策略 →</button>
-                    </div>
-                    <div id="rbac-hint" class="tag tag-cyan hidden">超级管理员权限</div>
+                    <div id="rbac-hint" class="tag tag-cyan">已认证会话</div>
                 </div>
             </div>
 
             <div id="cb-banner" class="banner">
                 <span id="cb-reason">全局紧急风控停机已开启，系统已停止一切自动下单。</span>
-                <button class="btn btn-xs" onclick="resetCircuitBreaker()">解除停机恢复运行</button>
+                <button class="btn btn-xs" data-perm="strategy_edit" onclick="resetCircuitBreaker()">解除停机恢复运行</button>
             </div>
 
             <main class="workspace">
-                <!-- ================= PORTAL A: 实时观测端 (/desk · 4 大分类 8 个苹果 HIG 页面) ================= -->
-
-                <!-- 1.1 总览与机会 -> 实时收益总览 -->
-                <section id="view-desk-overview" class="view-pane active">
-                    <!-- Collapsible Simulation Drill Toolbar (Cleanly hidden until needed) -->
-                    <div id="sim-drill-drawer" class="drill-drawer hidden">
-                        <div>
-                            <strong>模拟盘场景演练工具</strong>
-                            <span class="muted">（仅在模拟盘下生效：一键触发套利机会、单边失败应急平仓或假差价风控拦截）</span>
-                        </div>
-                        <div class="topbar-controls">
-                            <button class="btn btn-xs btn-primary" onclick="injectScenario('spatial')">模拟跨所搬砖 (ETH)</button>
-                            <button class="btn btn-xs btn-primary" onclick="injectScenario('funding')">模拟高费率吃息 (SOL)</button>
-                            <button class="btn btn-xs btn-primary" onclick="injectScenario('triangular')">模拟三角循环 (ETH/BTC)</button>
-                            <button class="btn btn-xs btn-primary" onclick="injectScenario('wick_sniper')">模拟小所插针狙击 (SOL)</button>
-                            <button class="btn btn-xs btn-danger" onclick="injectScenario('rollback')">测试单边失败自动平仓</button>
-                            <button class="btn btn-xs btn-danger" onclick="injectScenario('frozen_wallet_trap')">测试假差价陷阱拦截</button>
-                        </div>
-                    </div>
-
-                    <!-- Apple Stocks 3x2 Spacious Hero KPI Cards -->
-                    <div class="kpi-strip">
-                        <div class="kpi-card">
-                            <div class="kpi-top">
-                                <span class="kpi-label">总资产净值（含跨所提币在途）</span>
-                                <span class="tag tag-cyan">在途保护</span>
-                            </div>
-                            <div id="kpi-nav" class="kpi-value cyan-text">$0.00</div>
-                            <div id="kpi-inflight" class="kpi-sub">账户余额: $0 · 提币在途: $0</div>
-                        </div>
-                        <div class="kpi-card">
-                            <div class="kpi-top">
-                                <span class="kpi-label">累计落袋净利润（已扣全部费用）</span>
-                                <span class="tag tag-positive">实收净利</span>
-                            </div>
-                            <div id="kpi-pnl" class="kpi-value pos">+$0.0000</div>
-                            <div id="kpi-fees" class="kpi-sub">累计交易手续费: $0.0000</div>
-                        </div>
-                        <div class="kpi-card">
-                            <div class="kpi-top">
-                                <span class="kpi-label">交易胜率与盈亏比</span>
-                                <span class="tag">成交质量</span>
-                            </div>
-                            <div id="kpi-winrate" class="kpi-value">0.0%</div>
-                            <div id="kpi-pf" class="kpi-sub">盈亏比: 0.00 · 理论利润捕获率: 0%</div>
-                        </div>
-                        <div class="kpi-card">
-                            <div class="kpi-top">
-                                <span class="kpi-label">信号 50 毫秒存活率</span>
-                                <span class="tag tag-positive">手速优势</span>
-                            </div>
-                            <div id="kpi-decay" class="kpi-value pos">100.0%</div>
-                            <div class="progress-track"><div id="bar-survival" class="progress-fill green" style="width:100%;"></div></div>
-                            <div id="kpi-decay-sub" class="kpi-sub">50毫秒后平均滑落: 0.00 bps</div>
-                        </div>
-                        <div class="kpi-card">
-                            <div class="kpi-top">
-                                <span class="kpi-label">双边成功成交 / 异常自动平仓</span>
-                                <span class="tag">执行可靠性</span>
-                            </div>
-                            <div id="kpi-fills" class="kpi-value">0 / 0</div>
-                            <div id="kpi-lat" class="kpi-sub">平均双边执行耗时: 0 微秒</div>
-                        </div>
-                        <div class="kpi-card">
-                            <div class="kpi-top">
-                                <span class="kpi-label">今日最大回撤 / 停机安全水位</span>
-                                <span id="tag-dd-safe" class="tag tag-positive">水位安全</span>
-                            </div>
-                            <div id="kpi-dd" class="kpi-value">$0.00</div>
-                            <div class="progress-track"><div id="bar-drawdown" class="progress-fill green" style="width:2%;"></div></div>
-                            <div id="kpi-dd-cap" class="kpi-sub">每日最高亏损停机线: $500</div>
-                        </div>
-                    </div>
-
-                    <div class="grid-chart">
-                        <div class="panel">
-                            <div class="panel-header">
-                                <div>
-                                    <span class="panel-title">累计净利润增长曲线 (USD)</span>
-                                    <span id="chart-range-meta" class="panel-meta" style="margin-left:8px;"></span>
-                                </div>
-                                <span id="chart-meta" class="tag">0 个采样点</span>
-                            </div>
-                            <div class="panel-body">
-                                <div class="chart-box">
-                                    <svg id="pnl-svg" viewBox="0 0 640 175" preserveAspectRatio="none" style="width:100%;height:100%;">
-                                        <defs>
-                                            <linearGradient id="pnl-grad" x1="0" y1="0" x2="0" y2="1">
-                                                <stop offset="0%" stop-color="var(--apple-blue)" stop-opacity="0.22" />
-                                                <stop offset="100%" stop-color="var(--apple-blue)" stop-opacity="0.01" />
-                                            </linearGradient>
-                                        </defs>
-                                        <line x1="0" y1="35" x2="640" y2="35" stroke="var(--chart-grid)" stroke-dasharray="3 3" />
-                                        <line x1="0" y1="88" x2="640" y2="88" stroke="var(--chart-grid)" stroke-dasharray="4 4" />
-                                        <line x1="0" y1="140" x2="640" y2="140" stroke="var(--chart-grid)" stroke-dasharray="3 3" />
-                                        <path id="pnl-area" d="" fill="url(#pnl-grad)" />
-                                        <path id="pnl-line" d="" fill="none" stroke="var(--apple-blue)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
-                                    </svg>
-                                </div>
-                            </div>
-                        </div>
-
-                        <div class="panel">
-                            <div class="panel-header">
-                                <span class="panel-title">运行中的套利策略看板</span>
-                                <button class="btn btn-xs" onclick="switchPortal('admin');switchView('adm-instances');">管理策略 →</button>
-                            </div>
-                            <div class="panel-body flush table-scroll">
-                                <table>
-                                    <thead><tr><th>策略名称与覆盖币对</th><th>运行阶段</th><th class="num">成交 / 试跑</th><th class="num">累计净盈亏</th></tr></thead>
-                                    <tbody id="desk-instances-tbody"></tbody>
-                                </table>
-                            </div>
-                        </div>
-                    </div>
-
+                <section id="view-adm-wizard" class="view-pane active">
+                    <!-- v4.0 Executive Cluster Status & Paper-Mode Operations Bar -->
                     <div class="panel">
                         <div class="panel-header">
                             <div>
-                                <span class="panel-title">最新捕捉到的净赚钱套利信号</span>
-                                <span id="opps-overview-meta" class="panel-meta" style="margin-left:8px;">已自动扣除双边手续费与深度滑点</span>
-                            </div>
-                            <button class="btn btn-xs" onclick="switchView('desk-opportunities')">查看全部机会与分类筛选 →</button>
-                        </div>
-                        <div class="panel-body flush table-scroll">
-                            <table>
-                                <thead>
-                                    <tr><th>发现时间</th><th>套利类型</th><th>买卖执行路径</th><th class="num">毛差价</th><th class="num">净赚比例</th><th class="num">建议本金</th><th class="num">预计净赚</th></tr>
-                                </thead>
-                                <tbody id="opps-preview-tbody"></tbody>
-                            </table>
-                        </div>
-                    </div>
-                </section>
-
-                <!-- 1.2 总览与机会 -> 实时套利机会 (Dedicated Apple Segmented Filter View) -->
-                <section id="view-desk-opportunities" class="view-pane">
-                    <div class="panel">
-                        <div class="toolbar">
-                            <div class="toolbar-left">
-                                <div class="inline-seg" id="seg-opp-filter">
-                                    <button class="inline-seg-btn active" data-val="all" onclick="setOppFilter('all')">全部机会</button>
-                                    <button class="inline-seg-btn" data-val="spatial" onclick="setOppFilter('spatial')">跨所现货搬砖</button>
-                                    <button class="inline-seg-btn" data-val="funding" onclick="setOppFilter('funding')">期现吃资金费</button>
-                                    <button class="inline-seg-btn" data-val="triangular" onclick="setOppFilter('triangular')">单所三角循环</button>
-                                    <button class="inline-seg-btn" data-val="dislocation" onclick="setOppFilter('dislocation')">插针脱钩狙击</button>
-                                </div>
-                                <input id="filter-opp-sym" class="search-input" type="text" placeholder="按币种搜索 (如 BTC、ETH、SOL)..." oninput="if(latestState)renderOpportunities(latestState.recent_opportunities, latestState.stats.opportunities_detected)" />
+                                <span class="panel-title">集群运行实况与模拟盘演练台（无需切出管理后台即可执行演练与日常运维）</span>
                             </div>
                             <div class="topbar-controls">
-                                <span id="opps-meta" class="panel-meta">0 条</span>
-                                <button class="btn btn-xs btn-primary" onclick="injectScenario('spatial')">模拟触发一条差价信号</button>
+                                <button class="btn btn-xs btn-primary" data-perm="strategy_edit" onclick="injectScenario('spatial')">演练跨所搬砖</button>
+                                <button class="btn btn-xs btn-primary" data-perm="strategy_edit" onclick="injectScenario('funding')">演练高息期现</button>
+                                <button class="btn btn-xs btn-primary" data-perm="strategy_edit" onclick="injectScenario('triangular')">演练三角循环</button>
+                                <button class="btn btn-xs btn-primary" data-perm="strategy_edit" onclick="injectScenario('wick_sniper')">演练插针狙击</button>
+                                <button class="btn btn-xs btn-danger" data-perm="strategy_edit" onclick="injectScenario('rollback')">测试单边回滚</button>
+                                <button class="btn btn-xs btn-danger" data-perm="strategy_edit" onclick="injectScenario('frozen_wallet_trap')">测试假差价拦截</button>
+                                <button class="btn btn-xs" data-perm="strategy_edit" onclick="settleFundingCycle()">结算一次资金费</button>
+                                <button class="btn btn-xs btn-success" data-perm="strategy_edit" onclick="sweepDust()">一键归集碎币</button>
                             </div>
-                        </div>
-                        <div class="panel-body flush table-scroll">
-                            <table>
-                                <thead>
-                                    <tr><th>发现时间</th><th>套利类型</th><th>买卖执行路径说明</th><th class="num">盘口毛差价</th><th class="num">双边手续费</th><th class="num">扣费净赚比例</th><th class="num">投入本金</th><th class="num">预计落袋净赚</th></tr>
-                                </thead>
-                                <tbody id="opps-tbody"></tbody>
-                            </table>
-                        </div>
-                    </div>
-                </section>
-
-                <!-- 2.1 行情与连接 -> 实时盘口与费率 -->
-                <section id="view-desk-market" class="view-pane">
-                    <div class="panel">
-                        <div class="panel-header">
-                            <div>
-                                <span class="panel-title">永续合约资金费率与年化收益排行</span>
-                                <span class="panel-meta" style="margin-left:8px;">年化 &gt; 25% 自动高亮提示期现吃息机会</span>
-                            </div>
-                            <button class="btn btn-xs" onclick="injectScenario('funding')">模拟高费率行情 (SOL)</button>
-                        </div>
-                        <div class="panel-body flush table-scroll">
-                            <table>
-                                <thead><tr><th>交易币对</th><th>交易所</th><th class="num">单次资金费率</th><th class="num">折合年化收益 (APR)</th><th class="num">合约标记价格</th><th>数据源</th></tr></thead>
-                                <tbody id="funding-tbody"></tbody>
-                            </table>
-                        </div>
-                    </div>
-
-                    <div class="panel">
-                        <div class="toolbar">
-                            <div class="toolbar-left">
-                                <span class="panel-title" style="margin-right:6px;">各交易所实时买卖盘口对比</span>
-                                <div class="inline-seg" id="seg-book-filter">
-                                    <button class="inline-seg-btn active" data-val="all" onclick="setBookFilter('all')">全部市场</button>
-                                    <button class="inline-seg-btn" data-val="spot" onclick="setBookFilter('spot')">仅看现货</button>
-                                    <button class="inline-seg-btn" data-val="perp" onclick="setBookFilter('perp')">仅看永续合约</button>
-                                </div>
-                                <input id="filter-book-sym" class="search-input" type="text" placeholder="搜索币对或交易所 (如 ETH、OKX)..." oninput="if(latestState)renderBooksAndFunding(latestState.books, latestState.funding)" />
-                            </div>
-                        </div>
-                        <div class="panel-body flush table-scroll">
-                            <table>
-                                <thead><tr><th>交易币对</th><th>市场类型</th><th>交易所</th><th class="num">买一价 (Bid)</th><th class="num">卖一价 (Ask)</th><th class="num">盘口内点差</th><th class="num">买盘前档挂单额</th><th class="num">卖盘前档挂单额</th><th>数据源</th></tr></thead>
-                                <tbody id="books-tbody"></tbody>
-                            </table>
-                        </div>
-                    </div>
-                </section>
-
-                <!-- 2.2 行情与连接 -> 行情连接与流量 (Dedicated WS Shards & Bandwidth View) -->
-                <section id="view-desk-ws" class="view-pane">
-                    <div class="kpi-strip">
-                        <div class="kpi-card">
-                            <div class="kpi-top"><span class="kpi-label">当前活跃订阅行情流</span><span class="tag tag-cyan">按需订阅</span></div>
-                            <div id="ws-kpi-active" class="kpi-value cyan-text">0</div>
-                            <div class="kpi-sub">仅订阅已启用币对与策略所需的盘口</div>
-                        </div>
-                        <div class="kpi-card">
-                            <div class="kpi-top"><span class="kpi-label">已自动退订闲置频道</span><span class="tag tag-positive">零浪费</span></div>
-                            <div id="ws-kpi-pruned" class="kpi-value pos">0</div>
-                            <div class="kpi-sub">后台停用币对后立即自动释放连接</div>
-                        </div>
-                        <div class="kpi-card">
-                            <div class="kpi-top"><span class="kpi-label">已为服务器节省流量带宽</span><span class="tag tag-positive">省流加速</span></div>
-                            <div id="ws-kpi-saved" class="kpi-value pos">0%</div>
-                            <div class="progress-track"><div id="bar-ws-saved" class="progress-fill green" style="width:0%;"></div></div>
-                            <div id="ws-gov-meta" class="kpi-sub">自动连接分片保护防交易所封 IP</div>
-                        </div>
-                    </div>
-
-                    <div class="panel">
-                        <div class="panel-header">
-                            <span class="panel-title">WebSocket 连接池分片负载明细</span>
-                            <button class="btn btn-xs" onclick="switchPortal('admin');switchView('adm-subscriptions');">去后台调整盘口深度档位 →</button>
-                        </div>
-                        <div class="panel-body flush table-scroll">
-                            <table>
-                                <thead><tr><th>连接分片编号</th><th>所属交易所</th><th>连接负载占比</th><th class="num">已承载频道 / 单连接上限</th><th class="num">预估实时带宽</th><th>当前承载频道示例</th></tr></thead>
-                                <tbody id="ws-shards-tbody"></tbody>
-                            </table>
-                        </div>
-                    </div>
-                </section>
-
-                <!-- 3.1 持仓与成交 -> 期现对冲持仓 -->
-                <section id="view-desk-derivatives" class="view-pane">
-                    <div class="help-callout">
-                        <strong>期现对冲稳健收息说明：</strong> 系统买入现货的同时做空等量永续合约，币价涨跌互相对冲归零，稳赚每 8 小时（或 4 小时）结算一次的资金费利息。当合约距强平安全距离低于 <strong>15%</strong> 时，系统会自动双边减仓防止爆仓。
-                    </div>
-                    <div class="panel">
-                        <div class="panel-header">
-                            <span class="panel-title">当前持仓中的期现对冲仓位</span>
-                            <div class="topbar-controls">
-                                <button class="btn btn-xs" onclick="injectScenario('funding')">模拟新建一笔期现仓位</button>
-                                <button class="btn btn-xs btn-primary" onclick="settleFundingCycle()">模拟结算一次资金费利息</button>
-                            </div>
-                        </div>
-                        <div class="panel-body flush table-scroll">
-                            <table>
-                                <thead><tr><th>交易所 / 币对</th><th>状态</th><th class="num">持仓规模</th><th class="num">杠杆 / 保证金率</th><th>距强平安全距离</th><th>ADL 队列灯</th><th class="num">回本天数</th><th class="num">当前年化</th><th class="num">已收利息</th><th class="num">总净利</th><th>操作</th></tr></thead>
-                                <tbody id="positions-tbody"></tbody>
-                            </table>
-                        </div>
-                    </div>
-                </section>
-
-                <!-- 3.2 持仓与成交 -> 成交记录与碎币 -->
-                <section id="view-desk-oms" class="view-pane">
-                    <div class="panel">
-                        <div class="toolbar">
-                            <div class="toolbar-left">
-                                <span class="panel-title" style="margin-right:6px;">历史成交与异常自动平仓对账单</span>
-                                <div class="inline-seg" id="seg-exec-filter">
-                                    <button class="inline-seg-btn active" data-val="all" onclick="setExecFilter('all')">全部记录</button>
-                                    <button class="inline-seg-btn" data-val="filled" onclick="setExecFilter('filled')">双边成功成交</button>
-                                    <button class="inline-seg-btn" data-val="rolled_back" onclick="setExecFilter('rolled_back')">单边失败已自动平仓</button>
-                                </div>
-                            </div>
-                            <a class="btn btn-xs" href="/api/admin/export/executions.csv" target="_blank">导出 Excel / CSV 对账单</a>
-                        </div>
-                        <div class="panel-body flush table-scroll">
-                            <table>
-                                <thead><tr><th>成交时间</th><th>策略类型</th><th>执行结果</th><th>交易路径详情</th><th class="num">成交本金</th><th class="num">双边手续费</th><th class="num">实际落袋净盈亏</th><th class="num">执行耗时</th></tr></thead>
-                                <tbody id="execs-tbody"></tbody>
-                            </table>
-                        </div>
-                    </div>
-
-                    <div class="grid-2">
-                        <div class="panel">
-                            <div class="panel-header">
-                                <span class="panel-title">零散碎币余额归集（满 $5 可一键换回 USDT）</span>
-                                <button class="btn btn-xs btn-success" onclick="sweepDust()">一键把碎币换成 USDT</button>
-                            </div>
-                            <div class="panel-body flush table-scroll">
-                                <table>
-                                    <thead><tr><th>交易所</th><th>币种</th><th class="num">碎币数量</th><th class="num">折合美元</th><th>归集状态</th></tr></thead>
-                                    <tbody id="dust-tbody"></tbody>
-                                </table>
-                            </div>
-                        </div>
-                        <div class="panel">
-                            <div class="panel-header"><span class="panel-title">自动识别的单所三角套利闭环</span></div>
-                            <div class="panel-body flush table-scroll">
-                                <table>
-                                    <thead><tr><th>闭环编号</th><th>计价本金</th><th>第 1 步换币</th><th>第 2 步过渡</th><th>第 3 步回本金</th></tr></thead>
-                                    <tbody id="triangles-tbody"></tbody>
-                                </table>
-                            </div>
-                        </div>
-                    </div>
-                </section>
-
-                <!-- 4.1 收益与安全 -> 收益构成分析 -->
-                <section id="view-desk-waterfall" class="view-pane">
-                    <div class="panel">
-                        <div class="panel-header">
-                            <span class="panel-title">收益与成本构成账单（每一分钱怎么赚、怎么扣的一目了然）</span>
-                            <span id="wf-net-banner" class="tag tag-positive">最终落袋净利润: +$0.0000</span>
                         </div>
                         <div class="panel-body">
-                            <div class="grid-2">
-                                <div id="wf-income-col" style="display:flex;flex-direction:column;gap:10px;"></div>
-                                <div id="wf-cost-col" style="display:flex;flex-direction:column;gap:10px;"></div>
-                            </div>
-                        </div>
-                    </div>
-
-                    <div class="grid-2">
-                        <div class="panel">
-                            <div class="panel-header">
-                                <span class="panel-title">多维净利润贡献榜</span>
-                                <div class="inline-seg" id="seg-attr-dim">
-                                    <button class="inline-seg-btn active" data-val="all" onclick="setAttrDim('all')">全部维度</button>
-                                    <button class="inline-seg-btn" data-val="按套利策略" onclick="setAttrDim('按套利策略')">按策略</button>
-                                    <button class="inline-seg-btn" data-val="按交易币对" onclick="setAttrDim('按交易币对')">按币对</button>
-                                    <button class="inline-seg-btn" data-val="按交易所" onclick="setAttrDim('按交易所')">按交易所</button>
+                            <div class="grid-4">
+                                <div class="wf-item">
+                                    <div class="muted" style="font-size:12px;">在线执行节点 (arb-worker)</div>
+                                    <div id="adm-ov-workers" class="mono cyan-text" style="font-size:20px;font-weight:600;margin-top:4px;">0 台在线</div>
+                                </div>
+                                <div class="wf-item">
+                                    <div class="muted" style="font-size:12px;">受保护总资产净值 (NAV)</div>
+                                    <div id="adm-ov-nav" class="mono" style="font-size:20px;font-weight:600;margin-top:4px;">$0.00</div>
+                                </div>
+                                <div class="wf-item">
+                                    <div class="muted" style="font-size:12px;">累计落袋净利润 (已扣双边费)</div>
+                                    <div id="adm-ov-pnl" class="mono pos" style="font-size:20px;font-weight:600;margin-top:4px;">+$0.0000</div>
+                                </div>
+                                <div class="wf-item">
+                                    <div class="muted" style="font-size:12px;">双边成交 / 对冲持仓 / 未读告警</div>
+                                    <div id="adm-ov-pos" class="mono" style="font-size:20px;font-weight:600;margin-top:4px;">0 / 0 / 0</div>
                                 </div>
                             </div>
-                            <div class="panel-body flush table-scroll">
-                                <table>
-                                    <thead><tr><th>统计维度</th><th>名称</th><th class="num">累计净盈亏 (USD)</th></tr></thead>
-                                    <tbody id="attribution-tbody"></tbody>
-                                </table>
-                            </div>
-                        </div>
-                        <div class="panel">
-                            <div class="panel-header"><span class="panel-title">信号 50 毫秒 / 150 毫秒后差价存活率实测</span></div>
-                            <div class="panel-body flush table-scroll">
-                                <table>
-                                    <thead><tr><th>套利路径</th><th class="num">发现时净利</th><th class="num">50ms 后残余</th><th class="num">150ms 后残余</th><th>实测评估</th></tr></thead>
-                                    <tbody id="decay-tbody"></tbody>
-                                </table>
-                            </div>
                         </div>
                     </div>
-                </section>
-
-                <!-- 4.2 收益与安全 -> 安全保护与告警 -->
-                <section id="view-desk-shields" class="view-pane">
-                    <div class="panel">
-                        <div class="panel-header">
-                            <span class="panel-title">极端行情三大自动保护盾（全天候防假差价陷阱、稳定币脱锚与单所故障）</span>
-                            <span id="peg-strip" class="tag tag-positive">USDC: 1.0000 · FDUSD: 0.9999</span>
-                        </div>
-                        <div class="panel-body"><div id="shields-grid" class="grid-3"></div></div>
-                    </div>
-                    <div class="grid-2">
-                        <div class="panel">
-                            <div class="panel-header">
-                                <span class="panel-title">风控自动拦截拒单记录</span>
-                                <button class="btn btn-xs btn-danger" onclick="injectScenario('frozen_wallet_trap')">测试触发一次假差价拦截</button>
-                            </div>
-                            <div class="panel-body flush table-scroll">
-                                <table>
-                                    <thead><tr><th>拦截时间</th><th>策略类型</th><th>涉及路径</th><th>拦截原因说明</th></tr></thead>
-                                    <tbody id="risk-rejects-tbody"></tbody>
-                                </table>
-                            </div>
-                        </div>
-                        <div class="panel">
-                            <div class="panel-header">
-                                <span class="panel-title">系统安全通知与告警历史</span>
-                                <button class="btn btn-xs" onclick="ackAllAlerts()">全部标为已读</button>
-                            </div>
-                            <div class="panel-body flush table-scroll">
-                                <table>
-                                    <thead><tr><th>时间</th><th>级别</th><th>事件标题</th><th>详细说明</th></tr></thead>
-                                    <tbody id="alerts-tbody"></tbody>
-                                </table>
-                            </div>
-                        </div>
-                    </div>
-                </section>
-
-                <!-- 4.3 收益与安全 -> 集群分片与并发负载 (v2.0 4-Plane Partitioned Runtime Telemetry) -->
-                <section id="view-desk-cluster" class="view-pane">
-                    <div class="kpi-strip">
-                        <div class="kpi-card">
-                            <div class="kpi-top">
-                                <span class="kpi-label">一致性哈希策略分片数</span>
-                                <span id="desk-cl-role" class="tag tag-cyan">all-in-one</span>
-                            </div>
-                            <div id="desk-cl-shards" class="kpi-value cyan-text">4 分片</div>
-                            <div id="desk-cl-syms" class="kpi-sub">O(1) 倒排索引路由币对: 0 · 策略绑定: 0</div>
-                        </div>
-                        <div class="kpi-card">
-                            <div class="kpi-top">
-                                <span class="kpi-label">O(1) 倒排索引冗余扫描裁剪率</span>
-                                <span class="tag tag-positive">拒绝全量轮询</span>
-                            </div>
-                            <div id="desk-cl-pruned" class="kpi-value pos">0.0%</div>
-                            <div class="kpi-sub">仅唤醒发生盘口变动的币对所属分片与策略</div>
-                        </div>
-                        <div class="kpi-card">
-                            <div class="kpi-top">
-                                <span class="kpi-label">洪峰背压自动合并旧行情数</span>
-                                <span class="tag">零队列积压</span>
-                            </div>
-                            <div id="desk-cl-conflated" class="kpi-value">0</div>
-                            <div id="desk-cl-wal" class="kpi-sub">异步 WAL 落盘批次: 0 · 队列深度: 0</div>
-                        </div>
-                    </div>
-
-                    <div class="panel">
-                        <div class="panel-header">
-                            <span class="panel-title">ArbitrageOS v2.0 四大解耦运行平面健康监控</span>
-                            <button class="btn btn-xs btn-primary" onclick="switchPortal('admin');switchView('adm-cluster');">去后台扩缩分片与 500 币对压测 →</button>
-                        </div>
-                        <div class="panel-body"><div id="desk-planes-grid" class="grid-2"></div></div>
-                    </div>
-
-                    <div class="grid-2">
-                        <div class="panel">
-                            <div class="panel-header"><span class="panel-title">各一致性哈希 Worker 分片实时吞吐与合并监控</span></div>
-                            <div class="panel-body flush table-scroll">
-                                <table>
-                                    <thead><tr><th>分片编号</th><th class="num">分配币对</th><th class="num">当前待扫脏币对</th><th class="num">已处理批次</th><th class="num">自动合并旧Tick</th><th class="num">单批耗时 (当前/峰值)</th></tr></thead>
-                                    <tbody id="desk-shards-tbody"></tbody>
-                                </table>
-                            </div>
-                        </div>
-                        <div class="panel">
-                            <div class="panel-header"><span class="panel-title">单策略故障隔离沙箱 (catch_unwind) 与微秒耗时看门狗</span></div>
-                            <div class="panel-body flush table-scroll">
-                                <table>
-                                    <thead><tr><th>策略引擎沙箱</th><th>健康状态</th><th class="num">累计计算</th><th class="num">拦截崩溃</th><th class="num">耗时 (当前 / 峰值)</th></tr></thead>
-                                    <tbody id="desk-sandboxes-tbody"></tbody>
-                                </table>
-                            </div>
-                        </div>
-                    </div>
-                </section>
-
-                <!-- 4.4 收益与安全 -> 分布式执行节点集群拓扑 (v3.0 Autonomous Worker Fleet Telemetry) -->
-                <section id="view-desk-fleet" class="view-pane">
-                    <div class="kpi-strip">
-                        <div class="kpi-card">
-                            <div class="kpi-top">
-                                <span class="kpi-label">在线 arb-worker 交易节点</span>
-                                <span class="tag tag-positive">自动心跳上报</span>
-                            </div>
-                            <div id="desk-fl-online" class="kpi-value pos">0 台在线</div>
-                            <div id="desk-fl-sub" class="kpi-sub">排空维护: 0 · 离线已隔离: 0</div>
-                        </div>
-                        <div class="kpi-card">
-                            <div class="kpi-top">
-                                <span class="kpi-label">防脑裂租约锁与自动漂移</span>
-                                <span id="desk-fl-fo-badge" class="tag tag-cyan">自动故障转移已开启</span>
-                            </div>
-                            <div id="desk-fl-ttl" class="kpi-value cyan-text">10.0s 租约</div>
-                            <div class="kpi-sub">单调递增 Lease Epoch 杜绝断网双节点重复发单</div>
-                        </div>
-                        <div class="kpi-card">
-                            <div class="kpi-top">
-                                <span class="kpi-label">跨节点全局敞口配额使用</span>
-                                <span class="tag">额度动态切分</span>
-                            </div>
-                            <div id="desk-fl-exp" class="kpi-value">$0 / $25,000</div>
-                            <div id="desk-fl-api" class="kpi-sub">观测端只读接口: Desk-API :8081</div>
-                        </div>
-                    </div>
-
-                    <div class="panel">
-                        <div class="panel-header">
-                            <span class="panel-title">各机房 arb-worker 执行节点实时心跳、交易所网络延迟与承载策略</span>
-                            <button class="btn btn-xs btn-primary" onclick="switchPortal('admin');switchView('adm-fleet');">去管理后台分配策略到节点 →</button>
-                        </div>
-                        <div class="panel-body flush table-scroll">
-                            <table>
-                                <thead>
-                                    <tr><th>执行节点 ID / 机房</th><th>状态</th><th class="num">防脑裂租约代次</th><th>各交易所实测 RTT 延迟</th><th class="num">CPU / 分片核</th><th class="num">分摊敞口配额</th><th>当前承载策略实例</th><th class="num">成交 / 净盈亏</th></tr>
-                                </thead>
-                                <tbody id="desk-fleet-nodes-tbody"></tbody>
-                            </table>
-                        </div>
-                    </div>
-
-                    <div class="panel">
-                        <div class="panel-header"><span class="panel-title">最近节点故障自动漂移与策略热迁移记录</span></div>
-                        <div class="panel-body flush table-scroll">
-                            <table>
-                                <thead>
-                                    <tr><th>发生时间</th><th>策略名称</th><th>原执行节点 → 新接管节点</th><th class="num">新租约代次</th><th>迁移触发原因</th></tr>
-                                </thead>
-                                <tbody id="desk-fleet-failovers-tbody"></tbody>
-                            </table>
-                        </div>
-                    </div>
-                </section>
-
-                <!-- ================= PORTAL B: 传统清晰企业级管理后台 (/admin · 15 个标准二级菜单页面) ================= -->
-
-                <!-- 1.1 快速开始 -> 新手配置向导 -->
-                <section id="view-adm-wizard" class="view-pane">
                     <div class="help-callout">
                         <strong>欢迎使用套利系统管理后台！</strong> 平时您只需要配置好以下 3 件事，系统就会自动盯盘套利：
                         ① 在<strong>【交易所账户管理】</strong>填好交易所账号和手续费 → ② 在<strong>【套利币对管理】</strong>勾选要跑哪些币对、用哪几个交易所和什么深度 → ③ 在<strong>【套利策略管理】</strong>开启想要运行的策略。
@@ -825,7 +311,7 @@
                                     <option value="bybit">仅看 Bybit</option>
                                 </select>
                             </div>
-                            <button class="btn btn-admin" onclick="openAccountModal(null)">+ 新增交易所账户</button>
+                            <button class="btn btn-admin" data-perm="super_admin" onclick="openAccountModal(null)">+ 新增交易所账户</button>
                         </div>
                         <div class="panel-body flush table-scroll">
                             <table>
@@ -1138,7 +624,7 @@
                         <div class="panel-header">
                             <span class="panel-title">二、风控总监最高安全红线与黑天鹅保护（仅「风控总监 / 超级管理员」可修改）</span>
                             <div class="topbar-controls">
-                                <button class="btn btn-xs btn-danger" onclick="toggleVenueIsolation('bybit')">临时隔离/恢复 Bybit 交易所</button>
+                                <button class="btn btn-xs btn-danger" data-perm="risk_ceiling" onclick="toggleVenueIsolation('bybit')">临时隔离/恢复 Bybit 交易所</button>
                             </div>
                         </div>
                         <div class="panel-body">
@@ -1173,7 +659,7 @@
                                 </div>
                             </div>
                             <div class="form-actions">
-                                <button class="btn btn-admin" onclick="saveMasterCeiling()">保存最高安全红线</button>
+                                <button class="btn btn-admin" data-perm="risk_ceiling" onclick="saveMasterCeiling()">保存最高安全红线</button>
                             </div>
                         </div>
                     </div>
@@ -1211,7 +697,7 @@
                                 <label class="check-pill"><input id="al-on-sk" type="checkbox" checked /> 跨所余额严重失衡需要划转时提醒我</label>
                             </div>
                             <div class="form-actions">
-                                <button class="btn btn-admin" onclick="saveAlertsConfig()">保存通知设置</button>
+                                <button class="btn btn-admin" data-perm="super_admin" onclick="saveAlertsConfig()">保存通知设置</button>
                             </div>
                         </div>
                     </div>
@@ -1368,40 +854,63 @@
                     </div>
                 </section>
 
-                <!-- 6.1 系统与权限管理 -> 角色与账号权限 -->
+
+                <!-- 6.2 集群调度与权限 -> 角色与账号权限 (v4.0 Enterprise RBAC & Session Governance) -->
                 <section id="view-adm-users" class="view-pane">
+                    <div class="help-callout">
+                        <strong>物理隔离与企业级账号权限架构 (v4.0)：</strong> 管理后台 (<code>admin-web :3000</code> &rarr; <code>arb-admin-api :8080</code>) 与实时观测台 (<code>desk-web :3001</code> &rarr; <code>arb-desk-api :8081</code>) 已彻底拆分为两套独立运行的前后端服务。所有密码均采用 <code>10,000 轮 PBKDF2-HMAC-SHA256 + 128-bit 随机盐</code> 持久化存储于 SQLite；<strong>只读观察员 (Viewer) 账号在协议层严格禁止登录本管理后台 (HTTP 403)</strong>，仅可登录独立只读观测台！
+                    </div>
+
                     <div class="panel">
-                        <div class="panel-header"><span class="panel-title">四级岗位权限对照说明表</span></div>
+                        <div class="panel-header"><span class="panel-title">四级岗位角色与独立服务端访问边界矩阵</span></div>
                         <div class="panel-body flush table-scroll">
                             <table>
-                                <thead><tr><th>角色名称</th><th>适用人员</th><th>查看实时行情与报表</th><th>配置套利币对与策略参数</th><th>修改最高风控红线</th><th>添加/修改交易所 API 私钥</th></tr></thead>
+                                <thead><tr><th>角色名称</th><th>适用岗位</th><th>独立只读观测台 (:3001 / :8081)</th><th>独立系统管理后台 (:3000 / :8080)</th><th>配置币对 / 策略 / 节点调度</th><th>修改最高风控红线</th><th>管理交易所 API 私钥与系统账号</th></tr></thead>
                                 <tbody>
-                                    <tr><td><strong>超级管理员 (SuperAdmin)</strong></td><td>系统负责人 / 老板</td><td class="pos">✓ 允许</td><td class="pos">✓ 允许</td><td class="pos">✓ 允许</td><td class="pos">✓ 允许</td></tr>
-                                    <tr><td><strong>风控总监 (RiskOfficer)</strong></td><td>独立风控专员</td><td class="pos">✓ 允许</td><td class="pos">✓ 允许</td><td class="pos">✓ 允许</td><td class="neg">✕ 禁止</td></tr>
-                                    <tr><td><strong>交易操作员 (QuantOperator)</strong></td><td>日常盯盘交易员</td><td class="pos">✓ 允许</td><td class="pos">✓ 允许 (受红线约束)</td><td class="neg">✕ 禁止突破红线</td><td class="neg">✕ 禁止</td></tr>
-                                    <tr><td><strong>只读观察员 (Viewer)</strong></td><td>财务对账 / 股东查看</td><td class="pos">✓ 允许</td><td class="neg">✕ 禁止任何修改</td><td class="neg">✕ 禁止</td><td class="neg">✕ 禁止</td></tr>
+                                    <tr><td><strong>超级管理员 (SuperAdmin)</strong></td><td>系统负责人 / CTO</td><td class="pos">✓ 允许登录查看</td><td class="pos">✓ 允许登录管控</td><td class="pos">✓ 全部允许</td><td class="pos">✓ 允许</td><td class="pos">✓ 允许 (AES-256 金库 &amp; 账号管理)</td></tr>
+                                    <tr><td><strong>风控总监 (RiskOfficer)</strong></td><td>独立风控合规官</td><td class="pos">✓ 允许登录查看</td><td class="pos">✓ 允许登录管控</td><td class="pos">✓ 允许</td><td class="pos">✓ 允许设置红线</td><td class="neg">✕ 禁止触碰私钥与账号</td></tr>
+                                    <tr><td><strong>交易操作员 (QuantOperator)</strong></td><td>量化交易员 / 运维</td><td class="pos">✓ 允许登录查看</td><td class="pos">✓ 允许登录管控</td><td class="pos">✓ 允许 (受红线硬约束)</td><td class="neg">✕ 禁止突破红线</td><td class="neg">✕ 禁止触碰私钥与账号</td></tr>
+                                    <tr><td><strong>只读观察员 (Viewer)</strong></td><td>财务审计 / LP 股东 / 投委会</td><td class="pos">✓ 仅允许访问独立观测台</td><td class="neg">✕ 协议层拒绝登录 (HTTP 403)</td><td class="neg">✕ 零写接口暴露</td><td class="neg">✕ 禁止</td><td class="neg">✕ 物理隔离无私钥字段</td></tr>
                                 </tbody>
                             </table>
                         </div>
                     </div>
 
                     <div class="panel">
-                        <div class="panel-header"><span class="panel-title">系统内置后台账号列表</span></div>
+                        <div class="toolbar">
+                            <div class="toolbar-left">
+                                <span class="panel-title">系统账号管理（SQLite 持久化 · PBKDF2-HMAC-SHA256 盐值加密）</span>
+                            </div>
+                            <button class="btn btn-admin" data-perm="super_admin" onclick="openUserModal(null)">+ 新增系统账号</button>
+                        </div>
                         <div class="panel-body flush table-scroll">
                             <table>
-                                <thead><tr><th>登录账号</th><th>姓名 / 岗位</th><th>所属角色</th><th>账号状态</th></tr></thead>
+                                <thead><tr><th>登录账号</th><th>姓名 / 岗位</th><th>所属角色</th><th>允许访问的服务端</th><th>最近登录时间</th><th>账号状态</th><th>操作</th></tr></thead>
                                 <tbody id="users-tbody"></tbody>
                             </table>
                         </div>
                     </div>
-                </section>
 
-                <!-- 6.2 系统与权限管理 -> 配置备份与操作日志 -->
+                    <div class="panel">
+                        <div class="toolbar">
+                            <div class="toolbar-left">
+                                <span class="panel-title">当前在线登录会话监控（支持一键强制踢下线）</span>
+                            </div>
+                            <button class="btn btn-xs" onclick="refreshAdminExtras()">刷新会话</button>
+                        </div>
+                        <div class="panel-body flush table-scroll">
+                            <table>
+                                <thead><tr><th>会话 ID</th><th>登录账号</th><th>角色</th><th>登录门户</th><th>登录时间</th><th>过期时间</th><th>操作</th></tr></thead>
+                                <tbody id="sessions-tbody"></tbody>
+                            </table>
+                        </div>
+                    </div>
+                </section>
                 <section id="view-adm-system" class="view-pane">
                     <div class="panel">
                         <div class="panel-header">
                             <span class="panel-title">配置修改历史备份（改错参数可随时点「恢复此版本」一键还原）</span>
-                            <button class="btn btn-xs btn-danger" onclick="resetFactoryDefaults()">恢复出厂默认配置</button>
+                            <button class="btn btn-xs btn-danger" data-perm="super_admin" onclick="resetFactoryDefaults()">恢复出厂默认配置</button>
                         </div>
                         <div class="panel-body flush table-scroll">
                             <table>
@@ -1681,8 +1190,97 @@
         </div>
     </div>
 
+    <!-- ================= 弹窗 5：新增 / 编辑系统 RBAC 账号 Modal ================= -->
+    <div id="modal-user" class="modal-backdrop">
+        <div class="modal-card">
+            <div class="modal-header">
+                <span id="modal-user-title">新增系统账号</span>
+                <button class="btn btn-xs" onclick="closeModal('modal-user')">✕ 关闭</button>
+            </div>
+            <div class="modal-body">
+                <input id="usr-edit-mode" type="hidden" value="create" />
+                <div class="form-grid-2">
+                    <div class="field">
+                        <label>登录账号名 (英文/数字，如 trader_hk)</label>
+                        <input id="usr-username" type="text" placeholder="例如 auditor_lp01" />
+                    </div>
+                    <div class="field">
+                        <label>真实姓名 / 岗位备注</label>
+                        <input id="usr-display" type="text" placeholder="例如 香港组量化交易员" />
+                    </div>
+                    <div class="field">
+                        <label>分配岗位角色权限</label>
+                        <select id="usr-role">
+                            <option value="quant_operator">交易操作员 (QuantOperator — 管理币对/策略/调度，受红线约束)</option>
+                            <option value="risk_officer">风控总监 (RiskOfficer — 管理最高安全红线，不可改 API 私钥)</option>
+                            <option value="super_admin">超级管理员 (SuperAdmin — 全部系统权限与密钥金库)</option>
+                            <option value="viewer">只读观察员 (Viewer — 仅允许登录独立观测台 :3001，禁止进后台)</option>
+                        </select>
+                    </div>
+                    <div class="field">
+                        <label id="usr-pwd-label">初始登录密码 (至少 6 位)</label>
+                        <input id="usr-password" type="password" placeholder="至少 6 位字符" />
+                        <span class="field-hint">采用 10,000 轮 PBKDF2-HMAC-SHA256 加盐哈希不可逆存储。</span>
+                    </div>
+                </div>
+                <div class="checkbox-group">
+                    <label class="check-pill"><input id="usr-enabled" type="checkbox" checked /> 允许该账号正常登录（取消勾选后将立即吊销该账号所有在线会话）</label>
+                </div>
+                <div class="form-actions">
+                    <button class="btn" onclick="closeModal('modal-user')">取消</button>
+                    <button class="btn btn-admin" onclick="saveUserModal()">保存系统账号</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- ================= 弹窗 6：超级管理员重置他人密码 Modal ================= -->
+    <div id="modal-reset-pwd" class="modal-backdrop">
+        <div class="modal-card" style="max-width:460px;">
+            <div class="modal-header">
+                <span id="modal-reset-pwd-title">重置账号密码</span>
+                <button class="btn btn-xs" onclick="closeModal('modal-reset-pwd')">✕ 关闭</button>
+            </div>
+            <div class="modal-body">
+                <input id="rst-username" type="hidden" />
+                <div class="field">
+                    <label>输入新登录密码 (至少 6 位)</label>
+                    <input id="rst-new-pwd" type="password" placeholder="输入新密码（保存后该用户旧会话将强制下线）" />
+                </div>
+                <div class="form-actions">
+                    <button class="btn" onclick="closeModal('modal-reset-pwd')">取消</button>
+                    <button class="btn btn-admin" onclick="submitAdminResetPassword()">确认重置密码</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- ================= 弹窗 7：修改当前登录账号密码 Modal ================= -->
+    <div id="modal-change-pwd" class="modal-backdrop">
+        <div class="modal-card" style="max-width:460px;">
+            <div class="modal-header">
+                <span>修改我的登录密码</span>
+                <button class="btn btn-xs" onclick="closeModal('modal-change-pwd')">✕ 关闭</button>
+            </div>
+            <div class="modal-body">
+                <div class="field">
+                    <label>当前旧密码</label>
+                    <input id="chg-old-pwd" type="password" autocomplete="current-password" />
+                </div>
+                <div class="field">
+                    <label>新密码 (至少 6 位，不可与旧密码相同)</label>
+                    <input id="chg-new-pwd" type="password" autocomplete="new-password" />
+                </div>
+                <div class="form-actions">
+                    <button class="btn" onclick="closeModal('modal-change-pwd')">取消</button>
+                    <button class="btn btn-admin" onclick="submitOwnPasswordChange()">更新密码</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <div id="toast" class="toast"></div>
     <script src="/runtime-config.js"></script>
-    <script src="/app.js"></script>
+    <script src="/admin.js"></script>
 </body>
 </html>

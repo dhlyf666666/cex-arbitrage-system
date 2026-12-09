@@ -1,0 +1,10 @@
+{
+  "name": "@arbitrageos/desk-web",
+  "version": "4.0.0",
+  "private": true,
+  "type": "module",
+  "description": "ArbitrageOS v4.0 Standalone Read-Only Observation Desk Web Application (:3001 -> arb-desk-api :8081)",
+  "scripts": {
+    "start": "node server.mjs"
+  }
+}

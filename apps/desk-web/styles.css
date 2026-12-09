@@ -186,44 +186,6 @@ h3,
     margin-top: 2px;
 }
 
-/* Apple macOS Segmented Control */
-.portal-switcher {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 2px;
-    margin: 4px 14px 10px;
-    padding: 3px;
-    background-color: var(--bg-segmented);
-    border-radius: 9px;
-}
-
-.portal-tab {
-    appearance: none;
-    border: none;
-    background: transparent;
-    color: var(--text-secondary);
-    font-family: var(--font-sans);
-    font-size: 12.5px;
-    font-weight: 500;
-    padding: 6px 8px;
-    border-radius: 7px;
-    cursor: pointer;
-    text-align: center;
-    transition: background-color 0.16s ease, color 0.16s ease;
-}
-
-.portal-tab:hover {
-    color: var(--text-primary);
-}
-
-.portal-tab.active-desk,
-.portal-tab.active-admin {
-    background-color: var(--bg-segmented-active);
-    color: var(--text-primary);
-    font-weight: 600;
-    box-shadow: var(--shadow-segment);
-}
-
 /* macOS Sidebar Section Headers & Navigation Rows */
 .menu-section {
     margin-top: 8px;
@@ -1185,4 +1147,106 @@ tbody tr:hover { background-color: var(--bg-hover); }
     .kpi-strip { grid-template-columns: repeat(3, 1fr); }
     .grid-chart, .grid-2, .grid-3, .grid-4, .waterfall-grid, .depth-cards, .guide-grid { grid-template-columns: 1fr; }
     .form-grid { grid-template-columns: 1fr 1fr; }
+}
+
+
+/* ================= v4.0 Observation Desk Login Gate ================= */
+.auth-login-screen {
+    min-height: 100vh;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    background: radial-gradient(circle at 22% 20%, rgba(29, 155, 94, 0.10), transparent 46%),
+                radial-gradient(circle at 80% 78%, rgba(0, 113, 227, 0.08), transparent 48%),
+                var(--bg-canvas);
+}
+
+.auth-login-screen.hidden {
+    display: none !important;
+}
+
+.auth-card {
+    width: 100%;
+    max-width: 430px;
+    background-color: var(--bg-surface);
+    border: 1px solid var(--border-hairline);
+    border-radius: 18px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.10);
+    padding: 32px 30px 26px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+}
+
+.auth-brand-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.auth-title {
+    font-size: 22px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    color: var(--text-primary);
+}
+
+.auth-subtitle {
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--text-muted);
+    margin-top: 4px;
+}
+
+.auth-error-box {
+    padding: 10px 12px;
+    border-radius: 10px;
+    font-size: 12.5px;
+    line-height: 1.45;
+    background-color: rgba(217, 48, 37, 0.10);
+    border: 1px solid rgba(217, 48, 37, 0.28);
+    color: var(--negative);
+}
+
+.hidden,
+.auth-error-box.hidden {
+    display: none !important;
+}
+
+.auth-submit-btn {
+    width: 100%;
+    height: 40px;
+    font-size: 14px;
+    font-weight: 600;
+    justify-content: center;
+}
+
+.auth-bootstrap-note {
+    border-top: 1px solid var(--border-hairline);
+    padding-top: 12px;
+    font-size: 12px;
+    color: var(--text-muted);
+    line-height: 1.55;
+}
+
+.auth-bootstrap-note summary {
+    cursor: pointer;
+    font-weight: 500;
+    color: var(--text-secondary);
+}
+
+.user-profile-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    background-color: var(--bg-elevated);
+    border: 1px solid var(--border-hairline);
+    color: var(--text-primary);
 }

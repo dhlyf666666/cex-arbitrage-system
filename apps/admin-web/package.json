@@ -1,0 +1,10 @@
+{
+  "name": "@arbitrageos/admin-web",
+  "version": "4.0.0",
+  "private": true,
+  "type": "module",
+  "description": "ArbitrageOS v4.0 Standalone Enterprise Admin Console Web Application (:3000 -> arb-admin-api :8080)",
+  "scripts": {
+    "start": "node server.mjs"
+  }
+}

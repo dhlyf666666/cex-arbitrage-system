@@ -53,6 +53,39 @@ fn make_book(
     }
 }
 
+async fn login_bearer(
+    app: &axum::Router,
+    login_uri: &str,
+    username: &str,
+    password: &str,
+) -> String {
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(login_uri)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "username": username, "password": password }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        res.status(),
+        StatusCode::OK,
+        "Expected login 200 OK for {} on {}",
+        username,
+        login_uri
+    );
+    let bytes = to_bytes(res.into_body(), 32768).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    let tok = body["session"]["token"].as_str().expect("session token");
+    format!("Bearer {}", tok)
+}
+
 #[test]
 fn test_l2_orderbook_vwap_depth_sweep() {
     let now = Utc::now().timestamp_millis();
@@ -369,12 +402,41 @@ async fn test_web_dashboard_and_control_endpoints() {
         .unwrap();
     assert_eq!(index_res.status(), StatusCode::OK);
 
+    // Unauthenticated /api/state & /api/control/circuit-breaker MUST return 401 Unauthorized!
+    let unauth_state = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/state")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_state.status(), StatusCode::UNAUTHORIZED);
+
+    let unauth_cb = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/control/circuit-breaker")
+                .header("content-type", "application/json")
+                .body(Body::from("{\"action\":\"trip\",\"reason\":\"test\"}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_cb.status(), StatusCode::UNAUTHORIZED);
+
+    let admin_auth = login_bearer(&app, "/api/auth/login", "admin", "admin123").await;
     let cb_res = app
         .oneshot(
             Request::builder()
                 .method("POST")
                 .uri("/api/control/circuit-breaker")
                 .header("content-type", "application/json")
+                .header("authorization", &admin_auth)
                 .body(Body::from("{\"action\":\"trip\",\"reason\":\"test\"}"))
                 .unwrap(),
         )
@@ -412,6 +474,7 @@ async fn test_admin_hot_reload_strategies_risk_and_audit_trail() {
     assert_eq!(engine.strategy_engine.scan_all(&engine.store, now).len(), 1);
 
     let app = build_router(engine.clone());
+    let admin_auth = login_bearer(&app, "/api/auth/login", "admin", "admin123").await;
 
     // 1. Hot-update min_net_spread_bps to 25.0 via Admin API
     let mut updated_strats = cfg.strategies.clone();
@@ -424,6 +487,7 @@ async fn test_admin_hot_reload_strategies_risk_and_audit_trail() {
                 .method("PUT")
                 .uri("/api/admin/config/strategies")
                 .header("content-type", "application/json")
+                .header("authorization", &admin_auth)
                 .body(Body::from(serde_json::to_string(&updated_strats).unwrap()))
                 .unwrap(),
         )
@@ -448,6 +512,7 @@ async fn test_admin_hot_reload_strategies_risk_and_audit_trail() {
                 .method("PUT")
                 .uri("/api/admin/config/risk")
                 .header("content-type", "application/json")
+                .header("authorization", &admin_auth)
                 .body(Body::from(serde_json::to_string(&updated_risk).unwrap()))
                 .unwrap(),
         )
@@ -456,11 +521,12 @@ async fn test_admin_hot_reload_strategies_risk_and_audit_trail() {
     assert_eq!(risk_res.status(), StatusCode::OK);
     assert_eq!(engine.config_mgr.version(), 3);
 
-    // 3. Verify Audit Trail logged both mutations
+    // 3. Verify Audit Trail logged login + both config mutations
     let audit_res = app
         .oneshot(
             Request::builder()
                 .uri("/api/admin/audit-logs")
+                .header("authorization", &admin_auth)
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -469,7 +535,7 @@ async fn test_admin_hot_reload_strategies_risk_and_audit_trail() {
     assert_eq!(audit_res.status(), StatusCode::OK);
     let body_bytes = to_bytes(audit_res.into_body(), 65536).await.unwrap();
     let audit_json: Value = serde_json::from_slice(&body_bytes).unwrap();
-    assert_eq!(audit_json["entries"].as_array().unwrap().len(), 2);
+    assert!(audit_json["entries"].as_array().unwrap().len() >= 3);
 }
 
 #[tokio::test]
@@ -477,6 +543,7 @@ async fn test_admin_live_mode_safety_guard_and_masked_credentials_vault() {
     let cfg = SystemConfig::default();
     let engine = ArbitrageEngine::new(cfg.clone());
     let app = build_router(engine.clone());
+    let admin_auth = login_bearer(&app, "/api/auth/login", "admin", "admin123").await;
 
     // Attempt switching to Live mode without API credentials -> must be blocked (400)!
     let bad_live_req = json!({
@@ -492,6 +559,7 @@ async fn test_admin_live_mode_safety_guard_and_masked_credentials_vault() {
                 .method("PUT")
                 .uri("/api/admin/config/exchanges")
                 .header("content-type", "application/json")
+                .header("authorization", &admin_auth)
                 .body(Body::from(bad_live_req.to_string()))
                 .unwrap(),
         )
@@ -507,6 +575,7 @@ async fn test_admin_live_mode_safety_guard_and_masked_credentials_vault() {
                 .method("PUT")
                 .uri("/api/admin/credentials")
                 .header("content-type", "application/json")
+                .header("authorization", &admin_auth)
                 .body(Body::from(
                     json!({
                         "binance_key": "ak_live_123456789",
@@ -526,6 +595,7 @@ async fn test_admin_live_mode_safety_guard_and_masked_credentials_vault() {
         .oneshot(
             Request::builder()
                 .uri("/api/admin/credentials")
+                .header("authorization", &admin_auth)
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -544,6 +614,7 @@ async fn test_admin_live_mode_safety_guard_and_masked_credentials_vault() {
                 .method("PUT")
                 .uri("/api/admin/config/exchanges")
                 .header("content-type", "application/json")
+                .header("authorization", &admin_auth)
                 .body(Body::from(bad_live_req.to_string()))
                 .unwrap(),
         )
@@ -598,11 +669,13 @@ async fn test_hedged_position_lifecycle_funding_settlement_and_dual_leg_unwind()
 
     // 3. Unwind hedged position via Admin API (`POST /api/admin/positions/:id/close`)
     let app = build_router(engine.clone());
+    let trader_auth = login_bearer(&app, "/api/auth/login", "trader", "trader123").await;
     let close_res = app
         .oneshot(
             Request::builder()
                 .method("POST")
                 .uri(format!("/api/admin/positions/{}/close", open_pos.id))
+                .header("authorization", &trader_auth)
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -675,12 +748,14 @@ async fn test_inventory_rebalancer_skew_bias_and_sqlite_blotter() {
     assert!(skew_report.has_high_skew);
     assert!(!skew_report.recommendations.is_empty());
 
-    // Verify SQLite execution query endpoint responds cleanly
+    // Verify SQLite execution query endpoint responds cleanly when authenticated
     let app = build_router(engine);
+    let admin_auth = login_bearer(&app, "/api/auth/login", "admin", "admin123").await;
     let sq_res = app
         .oneshot(
             Request::builder()
                 .uri("/api/admin/executions?strategy=all&status=all&limit=20")
+                .header("authorization", &admin_auth)
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -703,23 +778,42 @@ async fn test_aes256_gcm_vault_and_rbac_four_role_risk_ceiling_enforcement() {
     let engine = ArbitrageEngine::new(cfg.clone());
     let app = build_router(engine.clone());
 
-    // 1. Viewer role MUST be blocked (403 Forbidden) from any control/config mutation
-    let viewer_res = app
+    // 1. Viewer (`auditor`) MUST be blocked (403 Forbidden) from logging into Admin Console!
+    let viewer_login_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "username": "auditor", "password": "auditor123" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(viewer_login_res.status(), StatusCode::FORBIDDEN);
+
+    // Also verify legacy X-Simulated-Role spoofing header without valid Bearer token is 401!
+    let spoof_res = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
                 .uri("/api/control/pause")
                 .header("content-type", "application/json")
-                .header("x-simulated-role", "viewer")
+                .header("x-simulated-role", "super_admin")
                 .body(Body::from("{\"paused\":true}"))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(viewer_res.status(), StatusCode::FORBIDDEN);
+    assert_eq!(spoof_res.status(), StatusCode::UNAUTHORIZED);
 
-    // 2. QuantOperator attempting to raise max_order_notional_usd ($50,000) above RiskOfficer ceiling ($25,000) -> 403!
+    // 2. Real authenticated QuantOperator (`trader`) attempting to raise max_order_notional_usd ($50,000)
+    //    above RiskOfficer ceiling ($25,000) -> 403 Forbidden!
+    let trader_auth = login_bearer(&app, "/api/auth/login", "trader", "trader123").await;
     let mut excessive_risk = cfg.risk.clone();
     excessive_risk.max_order_notional_usd = dec!(50000);
     let trader_blocked = app
@@ -729,7 +823,7 @@ async fn test_aes256_gcm_vault_and_rbac_four_role_risk_ceiling_enforcement() {
                 .method("PUT")
                 .uri("/api/admin/config/risk")
                 .header("content-type", "application/json")
-                .header("x-simulated-role", "quant_operator")
+                .header("authorization", &trader_auth)
                 .body(Body::from(serde_json::to_string(&excessive_risk).unwrap()))
                 .unwrap(),
         )
@@ -737,7 +831,9 @@ async fn test_aes256_gcm_vault_and_rbac_four_role_risk_ceiling_enforcement() {
         .unwrap();
     assert_eq!(trader_blocked.status(), StatusCode::FORBIDDEN);
 
-    // 3. RiskOfficer CAN update MasterRiskCeiling to $60,000 (200 OK), after which QuantOperator's $50,000 is allowed!
+    // 3. Real authenticated RiskOfficer (`risk`) CAN update MasterRiskCeiling to $60,000 (200 OK),
+    //    after which QuantOperator's $50,000 operational risk limit is allowed!
+    let risk_auth = login_bearer(&app, "/api/auth/login", "risk", "risk123").await;
     let mut ceiling = engine.risk_engine.master_ceiling();
     ceiling.ceiling_max_order_usd = dec!(60000);
     let ro_ok = app
@@ -747,7 +843,7 @@ async fn test_aes256_gcm_vault_and_rbac_four_role_risk_ceiling_enforcement() {
                 .method("PUT")
                 .uri("/api/admin/risk/ceiling")
                 .header("content-type", "application/json")
-                .header("x-simulated-role", "risk_officer")
+                .header("authorization", &risk_auth)
                 .body(Body::from(serde_json::to_string(&ceiling).unwrap()))
                 .unwrap(),
         )
@@ -755,13 +851,31 @@ async fn test_aes256_gcm_vault_and_rbac_four_role_risk_ceiling_enforcement() {
         .unwrap();
     assert_eq!(ro_ok.status(), StatusCode::OK);
 
+    // RiskOfficer attempting to touch API key vault is still rejected with 403 Forbidden!
+    let ro_vault_blocked = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/admin/credentials")
+                .header("content-type", "application/json")
+                .header("authorization", &risk_auth)
+                .body(Body::from(
+                    json!({ "binance_key": "k", "binance_secret": "s" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ro_vault_blocked.status(), StatusCode::FORBIDDEN);
+
     let trader_now_ok = app
         .oneshot(
             Request::builder()
                 .method("PUT")
                 .uri("/api/admin/config/risk")
                 .header("content-type", "application/json")
-                .header("x-simulated-role", "quant_operator")
+                .header("authorization", &trader_auth)
                 .body(Body::from(serde_json::to_string(&excessive_risk).unwrap()))
                 .unwrap(),
         )
@@ -842,6 +956,7 @@ async fn test_dynamic_subscription_governor_topic_pruning_and_ws_sharding() {
     assert!(initial_sub.bandwidth_saved_pct > 20);
 
     let app = build_router(engine.clone());
+    let admin_auth = login_bearer(&app, "/api/auth/login", "admin", "admin123").await;
 
     // Enable XRP/USDT rule with L2Top20 override -> SubscriptionGovernor adds topics dynamically!
     let mut xrp_rule = engine.rule_engine.get_rule("XRP/USDT").unwrap();
@@ -853,6 +968,7 @@ async fn test_dynamic_subscription_governor_topic_pruning_and_ws_sharding() {
                 .method("PUT")
                 .uri("/api/admin/rules")
                 .header("content-type", "application/json")
+                .header("authorization", &admin_auth)
                 .body(Body::from(serde_json::to_string(&xrp_rule).unwrap()))
                 .unwrap(),
         )
@@ -870,6 +986,7 @@ async fn test_dynamic_subscription_governor_topic_pruning_and_ws_sharding() {
                 .method("PUT")
                 .uri("/api/admin/subscriptions/config")
                 .header("content-type", "application/json")
+                .header("authorization", &admin_auth)
                 .body(Body::from(serde_json::to_string(&gov_cfg).unwrap()))
                 .unwrap(),
         )
@@ -1058,6 +1175,7 @@ async fn test_event_driven_backtester_config_version_rollback_and_prometheus_met
     let orig_spread = cfg.strategies.spatial.min_net_spread_bps;
     let engine = ArbitrageEngine::new(cfg.clone());
     let app = build_router(engine.clone());
+    let admin_auth = login_bearer(&app, "/api/auth/login", "admin", "admin123").await;
 
     // 1. Run Event-Driven Latency Backtest via REST API
     let bt_res = app
@@ -1067,6 +1185,7 @@ async fn test_event_driven_backtester_config_version_rollback_and_prometheus_met
                 .method("POST")
                 .uri("/api/admin/backtest/run")
                 .header("content-type", "application/json")
+                .header("authorization", &admin_auth)
                 .body(Body::from(
                     json!({
                         "symbol": "ETH/USDT",
@@ -1099,6 +1218,7 @@ async fn test_event_driven_backtester_config_version_rollback_and_prometheus_met
                 .method("PUT")
                 .uri("/api/admin/config/strategies")
                 .header("content-type", "application/json")
+                .header("authorization", &admin_auth)
                 .body(Body::from(serde_json::to_string(&s2).unwrap()))
                 .unwrap(),
         )
@@ -1120,6 +1240,7 @@ async fn test_event_driven_backtester_config_version_rollback_and_prometheus_met
             Request::builder()
                 .method("POST")
                 .uri("/api/admin/config/rollback/1")
+                .header("authorization", &admin_auth)
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1289,6 +1410,7 @@ async fn test_v2_partitioned_shards_inverted_index_conflation_and_500_pair_bench
 
     // 2. Test REST API hot shard resize (4 -> 8 shards) and 500-Pair x 60-Strategy x 25,000-Tick Stress Benchmark
     let app = build_router(engine.clone());
+    let admin_auth = login_bearer(&app, "/api/auth/login", "admin", "admin123").await;
     let resize_res = app
         .clone()
         .oneshot(
@@ -1296,6 +1418,7 @@ async fn test_v2_partitioned_shards_inverted_index_conflation_and_500_pair_bench
                 .method("PUT")
                 .uri("/api/admin/cluster/shards")
                 .header("content-type", "application/json")
+                .header("authorization", &admin_auth)
                 .body(Body::from(json!({ "worker_shards": 8 }).to_string()))
                 .unwrap(),
         )
@@ -1310,6 +1433,7 @@ async fn test_v2_partitioned_shards_inverted_index_conflation_and_500_pair_bench
                 .method("POST")
                 .uri("/api/admin/cluster/benchmark")
                 .header("content-type", "application/json")
+                .header("authorization", &admin_auth)
                 .body(Body::from(
                     json!({
                         "num_pairs": 500,
@@ -1349,6 +1473,7 @@ async fn test_v2_partitioned_shards_inverted_index_conflation_and_500_pair_bench
 async fn test_strategy_sandbox_catch_unwind_panic_isolation_and_recovery() {
     let engine = ArbitrageEngine::new(SystemConfig::default());
     let app = build_router(engine.clone());
+    let admin_auth = login_bearer(&app, "/api/auth/login", "admin", "admin123").await;
 
     // 1. Trigger a REAL Rust panic! inside `core-triangular` sandbox via Fault Drill API
     let drill_res = app
@@ -1358,6 +1483,7 @@ async fn test_strategy_sandbox_catch_unwind_panic_isolation_and_recovery() {
                 .method("POST")
                 .uri("/api/admin/cluster/fault-drill")
                 .header("content-type", "application/json")
+                .header("authorization", &admin_auth)
                 .body(Body::from(
                     json!({ "strategy_id": "core-triangular" }).to_string(),
                 ))
@@ -1397,6 +1523,7 @@ async fn test_strategy_sandbox_catch_unwind_panic_isolation_and_recovery() {
             Request::builder()
                 .method("POST")
                 .uri("/api/admin/cluster/sandbox/core-triangular/reset")
+                .header("authorization", &admin_auth)
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1421,7 +1548,7 @@ async fn test_v3_readonly_desk_api_surface_blocks_admin_mutations() {
     let engine = ArbitrageEngine::new(SystemConfig::default());
     let desk_app = cex_arbitrage_system::web::build_desk_readonly_router(engine);
 
-    // 1. Read-only Desk-API endpoints (/api/desk/state, /api/desk/fleet, /) return 200 JSON (zero HTML)
+    // 1. Root discovery returns 200 JSON (`read_only: true`, `auth_required: true`)
     let root_res = desk_app
         .clone()
         .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
@@ -1432,7 +1559,8 @@ async fn test_v3_readonly_desk_api_surface_blocks_admin_mutations() {
     let root_json: Value = serde_json::from_slice(&root_bytes).unwrap();
     assert_eq!(root_json["read_only"].as_bool(), Some(true));
 
-    let state_res = desk_app
+    // Unauthenticated /api/desk/state MUST return 401 Unauthorized
+    let unauth_desk = desk_app
         .clone()
         .oneshot(
             Request::builder()
@@ -1442,13 +1570,40 @@ async fn test_v3_readonly_desk_api_surface_blocks_admin_mutations() {
         )
         .await
         .unwrap();
+    assert_eq!(unauth_desk.status(), StatusCode::UNAUTHORIZED);
+
+    // Viewer (`auditor / auditor123`) logs into Desk-API -> 200 OK & receives sanitized state (zero accounts/rules)!
+    let auditor_auth =
+        login_bearer(&desk_app, "/api/desk/auth/login", "auditor", "auditor123").await;
+    let state_res = desk_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/desk/state")
+                .header("authorization", &auditor_auth)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(state_res.status(), StatusCode::OK);
+    let state_bytes = to_bytes(state_res.into_body(), 131072).await.unwrap();
+    let state_json: Value = serde_json::from_slice(&state_bytes).unwrap();
+    assert!(
+        state_json.get("accounts").is_none(),
+        "Sanitized Desk-API snapshot must strip exchange account vault entries"
+    );
+    assert!(
+        state_json.get("rules").is_none(),
+        "Sanitized Desk-API snapshot must strip internal admin routing rules"
+    );
 
     let fleet_res = desk_app
         .clone()
         .oneshot(
             Request::builder()
                 .uri("/api/desk/fleet")
+                .header("authorization", &auditor_auth)
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1463,6 +1618,7 @@ async fn test_v3_readonly_desk_api_surface_blocks_admin_mutations() {
             Request::builder()
                 .method("GET")
                 .uri("/api/admin/accounts")
+                .header("authorization", &auditor_auth)
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1476,6 +1632,7 @@ async fn test_v3_readonly_desk_api_surface_blocks_admin_mutations() {
                 .method("POST")
                 .uri("/api/admin/fleet/assign")
                 .header("content-type", "application/json")
+                .header("authorization", &auditor_auth)
                 .body(Body::from(
                     json!({
                         "instance_id": "inst-triangular-bn",
@@ -1496,6 +1653,7 @@ async fn test_v3_distributed_worker_fleet_affinity_pinning_drain_failover_and_sp
     let engine = ArbitrageEngine::new(SystemConfig::default());
     let token = engine.fleet.cluster_secret().to_string();
     let app = build_router(engine.clone());
+    let admin_auth = login_bearer(&app, "/api/auth/login", "admin", "admin123").await;
 
     // 1. Unauthenticated internal worker registration MUST be rejected with 401 Unauthorized
     let unauth_reg = app
@@ -1515,7 +1673,7 @@ async fn test_v3_distributed_worker_fleet_affinity_pinning_drain_failover_and_sp
                         "worker_shards": 4,
                         "venue_latencies": [],
                         "tags": [],
-                        "binary_version": "3.0.0"
+                        "binary_version": "4.0.0"
                     })
                     .to_string(),
                 ))
@@ -1577,7 +1735,7 @@ async fn test_v3_distributed_worker_fleet_affinity_pinning_drain_failover_and_sp
                                 { "exchange": "bybit", "rtt_ms": byb_rtt }
                             ],
                             "tags": [region],
-                            "binary_version": "3.0.0"
+                            "binary_version": "4.0.0"
                         })
                         .to_string(),
                     ))
@@ -1648,6 +1806,7 @@ async fn test_v3_distributed_worker_fleet_affinity_pinning_drain_failover_and_sp
                 .method("POST")
                 .uri("/api/admin/fleet/assign")
                 .header("content-type", "application/json")
+                .header("authorization", &admin_auth)
                 .body(Body::from(
                     json!({
                         "instance_id": "inst-bn-graph-tri",
@@ -1677,6 +1836,7 @@ async fn test_v3_distributed_worker_fleet_affinity_pinning_drain_failover_and_sp
                 .method("POST")
                 .uri("/api/admin/fleet/nodes/worker-sg-03/drain")
                 .header("content-type", "application/json")
+                .header("authorization", &admin_auth)
                 .body(Body::from(json!({ "drain": true }).to_string()))
                 .unwrap(),
         )
@@ -1702,6 +1862,7 @@ async fn test_v3_distributed_worker_fleet_affinity_pinning_drain_failover_and_sp
             Request::builder()
                 .method("POST")
                 .uri("/api/admin/fleet/nodes/worker-tokyo-01/failover-drill")
+                .header("authorization", &admin_auth)
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1754,4 +1915,185 @@ async fn test_v3_distributed_worker_fleet_affinity_pinning_drain_failover_and_sp
         serde_json::from_slice(&zombie_bytes).unwrap();
     assert!(zombie_ack.stale_lease_fenced);
     assert!(zombie_ack.expected_lease_epoch > tokyo_initial_epoch);
+}
+
+#[tokio::test]
+async fn test_v4_pbkdf2_user_provisioning_password_reset_lockout_and_sqlite_persistence() {
+    use cex_arbitrage_system::persistence::ConfigManager;
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("arbitrageos_v4_rbac_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // 1. Boot persistent engine #1 and provision a new QuantOperator `alice_hk` via SuperAdmin API
+    {
+        let cfg_mgr = ConfigManager::new(SystemConfig::default(), None);
+        let engine = ArbitrageEngine::new_with_persistence(cfg_mgr, Some(&tmp_dir));
+        let app = build_router(engine.clone());
+        let admin_auth = login_bearer(&app, "/api/auth/login", "admin", "admin123").await;
+
+        let create_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/users")
+                    .header("content-type", "application/json")
+                    .header("authorization", &admin_auth)
+                    .body(Body::from(
+                        json!({
+                            "username": "alice_hk",
+                            "display_name": "Alice HK Quant",
+                            "role": "quant_operator",
+                            "password": "AliceStrongPwd#2026",
+                            "enabled": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::OK);
+
+        // Alice logs in and fetches `/api/state` -> 200 OK
+        let alice_auth =
+            login_bearer(&app, "/api/auth/login", "alice_hk", "AliceStrongPwd#2026").await;
+        let alice_state = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/state")
+                    .header("authorization", &alice_auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(alice_state.status(), StatusCode::OK);
+
+        // SuperAdmin disables `alice_hk` -> Alice's active session is IMMEDIATELY revoked (401)!
+        let disable_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/users")
+                    .header("content-type", "application/json")
+                    .header("authorization", &admin_auth)
+                    .body(Body::from(
+                        json!({
+                            "username": "alice_hk",
+                            "display_name": "Alice HK Quant",
+                            "role": "quant_operator",
+                            "password": null,
+                            "enabled": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disable_res.status(), StatusCode::OK);
+
+        let revoked_state = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/state")
+                    .header("authorization", &alice_auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revoked_state.status(), StatusCode::UNAUTHORIZED);
+
+        // Re-enable Alice and reset her password via `/api/admin/users/alice_hk/reset-password`
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/users")
+                    .header("content-type", "application/json")
+                    .header("authorization", &admin_auth)
+                    .body(Body::from(
+                        json!({
+                            "username": "alice_hk",
+                            "display_name": "Alice HK Quant",
+                            "role": "quant_operator",
+                            "password": null,
+                            "enabled": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let rst_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/users/alice_hk/reset-password")
+                    .header("content-type", "application/json")
+                    .header("authorization", &admin_auth)
+                    .body(Body::from(
+                        json!({ "new_password": "ResetPwd#998877" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rst_res.status(), StatusCode::OK);
+
+        // Brute-force lockout test on `risk`: 5 wrong passwords -> 429 Too Many Requests
+        for _ in 0..5 {
+            let _ = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/auth/login")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({ "username": "risk", "password": "wrong_password" }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+        let locked_res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "username": "risk", "password": "risk123" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(locked_res.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    // 2. Restart a brand-new ArbitrageEngine pointing to the same SQLite directory:
+    //    `alice_hk` and her reset PBKDF2 password hash MUST survive restart!
+    {
+        let cfg_mgr2 = ConfigManager::new(SystemConfig::default(), None);
+        let engine2 = ArbitrageEngine::new_with_persistence(cfg_mgr2, Some(&tmp_dir));
+        let app2 = build_router(engine2);
+        let alice_after_restart =
+            login_bearer(&app2, "/api/auth/login", "alice_hk", "ResetPwd#998877").await;
+        assert!(alice_after_restart.starts_with("Bearer sess-"));
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

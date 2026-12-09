@@ -1,67 +1,47 @@
-# ArbitrageOS v3.0 — 3-Tier Separated Frontend, Dual-API Control Plane & Autonomous Distributed Worker Architecture
+# ArbitrageOS v4.0 — Five Physically Isolated Services, Enterprise PBKDF2 RBAC & Zero-Hop Distributed Worker Architecture
 
 **English** | **[简体中文](../zh-CN/architecture.md)**
 
-## 1. Solving the Core Quantitative Architecture Dilemma: Distributed Fleet Governance *Without* Losing `0.1 µs` Execution Speed
+## 1. Two Non-Negotiable Mandates of Commercial Quant Infrastructure: Physical Security Isolation + `0.1 µs` Intra-Worker Speed
 
-In conventional enterprise microservice stacks (e.g., Java Spring Cloud), every component—gateway, config server, strategy service, order service—communicates over network RPCs. However, in high-frequency CEX arbitrage, routing live L2 orderbook ticks across inter-process network hops adds `50–500 µs` (or milliseconds) of serialization and socket latency per tick, causing spreads to decay before orders hit the matching engine.
+Production proprietary trading desks and institutional quant platforms must satisfy two strict architectural invariants simultaneously:
+1. **Physical Network & Process Separation Between Control Governance and Observation**: An Admin Console holding exchange API vault credentials, risk ceilings, kill switches, and node scheduling must **never** be bundled into the same web app or OS process as a read-only Observation Desk used by auditors, LPs, or trading-floor displays — nor rely on client-side role toggles. Authentication must be cryptographically enforced on every REST and WebSocket frame.
+2. **Zero Inter-Process Network Hops on the Trading Hot Path**: Control-plane and observation-plane separation must never add serialization hops to market ticks. Regional execution workers connect directly to exchange WebSockets and execute dual-leg arbitrage in-memory in `~0.1 µs`.
 
-**ArbitrageOS v3.0** implements the institutional trading-desk pattern: **Strict Control-Plane / Execution-Plane Separation with Zero-Hop Autonomous Workers**:
-1. **Tier 1 — 100% Decoupled Standalone Web Frontends (`frontend/`)**:
-   - Rust binaries embed **zero HTML/CSS/JS**. **Admin Console Web (`:3000/admin`)** and **Observation Desk Web (`:3001/desk`)** run as independent Node.js or Nginx web services (`EN / 中文` bilingual) configured dynamically via `/runtime-config.js`.
-2. **Tier 2 — Firewall-Separable Dual Backend APIs & Fleet Control Plane (`crates/arb-control-api`)**:
-   - **`Admin-API (:8080)`**: Serves 4-Role RBAC governance, `AES-256-GCM` secret vault, symbol/depth/strategy rules, the **`ClusterFleetCoordinator` Strategy Placement Scheduler**, and `X-Cluster-Node-Token` authenticated worker internal RPCs.
-   - **`Desk-API (:8081)`**: Built via `build_desk_readonly_router` — **physically unmounts every admin, secret, and mutation endpoint** (any mutation path returns `404 Not Found`), allowing wallboard displays and read-only network zones to stream live RCU WebSocket telemetry safely.
-   - The control plane pauses local trading loops entirely; 100% of market execution runs on registered `arb-worker` nodes.
-3. **Tier 3 — Multi-Region Headless Autonomous Execution Workers (`crates/arb-worker`)**:
-   - Deployed directly adjacent to exchange matching engines (`ap-northeast-1` Tokyo for Binance, `ap-east-1` Hong Kong for OKX, `ap-southeast-1` Singapore for Bybit).
-   - **Zero-Network-Hop Hot Path**: Each `arb-worker` connects directly to exchange WebSockets (pruning subscriptions strictly to its leased symbols) and executes `Market Data -> O(1) Inverted Index -> Consistent-Hash Shards -> Dual-Leg OMS` in-process in **`~0.1 µs` (`100 ns`)**!
+**ArbitrageOS v4.0** decouples the platform into **5 physically independent deployable services** (launched locally as **7 separate OS processes / containers**):
+
+| Service | Directory / Crate | Default Port | Security Zone & Responsibility |
+|---------|-------------------|--------------|--------------------------------|
+| **1. Standalone Admin Web** | `apps/admin-web/` | `:3000` | **Private Operator Zone**: Pure admin & fleet console (zero observation views, zero portal switchers, zero role dropdowns). `Viewer` accounts are denied login (`HTTP 403`). |
+| **2. Standalone Observation Desk Web** | `apps/desk-web/` | `:3001` | **Observer / Audit DMZ**: Pure read-only PnL, market, position & fleet UI (zero admin HTML/JS, zero mutation buttons). Talks exclusively to `arb-desk-api (:8081)`. |
+| **3. Standalone Admin-API** | `crates/arb-admin-api` | `:8080` | **Private Operator Zone**: Salted PBKDF2 auth, SQLite user directory, `AES-256-GCM` vault, `MasterRiskCeiling`, `ClusterFleetCoordinator`, and worker internal RPCs. |
+| **4. Standalone Read-Only Desk-API** | `crates/arb-desk-api` | `:8081` | **Observer / Audit DMZ**: **Independent Rust binary & OS process** with zero admin, vault, or order code; syncs sanitized snapshots (`accounts` and `rules` stripped) and streams RCU WebSocket frames. |
+| **5. Autonomous Execution Workers** | `crates/arb-worker` | `:9091..` | **Exchange-Adjacent Regions (Tokyo / HK / SG)**: Samples real OS RSS/CPU & exchange RTTs, enforces monotonic fencing leases (`lease_epoch`), and runs `0.1 µs` multi-shard execution internally. |
 
 ---
 
-## 2. 5-Crate Cargo Workspace & Five Proactive Distributed Production Safeguards
+## 2. Cryptographic Authentication, SQLite User Directory & Session Governance (`src/security/mod.rs`)
 
-### 2.1 Workspace Layout
+1. **10,000-Round Salted `PBKDF2-HMAC-SHA256` (`pbkdf:v2:<salt>:<hash>`)**: Every operator password is hashed with a 128-bit CSPRNG salt, verified in constant time, and persisted inside SQLite `rbac_users`.
+2. **Brute-Force Lockout Protection**: 5 consecutive failed password attempts automatically lock the account for 60 seconds (`HTTP 429 Too Many Requests`).
+3. **Portal-Scoped Access Control (`can_access_admin_portal`)**: `Viewer` (`auditor`) accounts are rejected with `HTTP 403 Forbidden` if they attempt to authenticate against `arb-admin-api (:8080)`, while authenticating cleanly on `arb-desk-api (:8081)`.
+4. **Full Account Lifecycle & Instant Multi-Service Session Revocation**: `SuperAdmin` operators can create/edit accounts, reset passwords, disable accounts (**immediately revoking active sessions across both `arb-admin-api` and `arb-desk-api`**), and force-kick individual active sessions — protected by a last-active-SuperAdmin guard against accidental lockout.
 
-| Crate / Project | Artifact | Responsibility |
-|-----------------|----------|----------------|
-| `frontend/` | Standalone Web App (Node / Nginx) | Independent `/admin` (`:3000`) & `/desk` (`:3001`) web applications with dynamic runtime API discovery. |
-| `crates/arb-types` | Pure Domain & Fleet Contract Crate | Zero-I/O market VWAP, order models, 6 strategy specs, and distributed lease/heartbeat/quota contracts (`fleet.rs`). |
-| `crates/arb-runtime` | Intra-Worker High-Concurrency Kernel | `InvertedSymbolIndex`, `ConflatingShardMailbox`, `catch_unwind` `StrategySandboxSupervisor`, `AsyncBatchWriter`, `RcuSnapshotBroadcaster`. |
-| `crates/arb-control-api` | Control-Plane Binary | Binds `Admin-API (:8080)` & read-only `Desk-API (:8081)`, running `ClusterFleetCoordinator` and dead-node failover watchdogs. |
-| `crates/arb-worker` | Headless Execution Worker Binary | Auto-registers heartbeats & venue RTTs, enforces monotonic fencing leases, runs assigned strategies, and exposes `/worker/health` & `/metrics`. |
+---
 
-### 2.2 Five Proactive Distributed Safeguards (`src/fleet/mod.rs`)
+## 3. Five Proactive Distributed Execution Safeguards (`src/fleet/mod.rs`)
 
 1. **Split-Brain Fencing Leases (`Monotonic Lease Epoch`)**:
-   - Every node and strategy assignment carries a monotonically increasing `lease_epoch` and `lease_expires_at_ms` (`10s` TTL, `1.5s` heartbeat renewal).
-   - If a worker misses heartbeats past `heartbeat_timeout_ms` (`6s`):
-     - **Control-Plane Fencing**: Marks the node `Offline`, increments `lease_epoch`, migrates strategies to healthy workers, and rejects any late telemetry from the partitioned zombie worker with **`HTTP 409 Conflict` (`stale_lease_fenced: true`)**.
-     - **Worker Autonomous Safe-Hold**: Once `now_ms > lease_expires_at_ms`, the isolated worker immediately halts new entries locally — mathematically preventing split-brain double execution.
-2. **3-Mode Strategy Placement Scheduler (`LatencyAffinity` / `LeastLoaded` / `ManualPin`)**:
-   - **`LatencyAffinity`** *(default)*: Routes each strategy to the online worker reporting the lowest measured RTT to that strategy's primary exchange.
-   - **`LeastLoaded`**: Balances across online workers using `cpu_usage_pct + assigned_leases * 12`.
-   - **`ManualPin`**: Allows operators to pin or hot-migrate any strategy to a specific `node_id` in 1 click from `/admin` (automatically bumping `lease_epoch`).
-3. **Cluster-Wide Dynamic Risk Quota Slicing (`NodeRiskQuota`)**:
-   - Slices global `max_total_exposure_usd` (e.g., `\$25,000`) and `max_daily_drawdown_usd` (`\$500`) across active `Online` workers so `N` nodes trading concurrently can never collectively exceed desk ceilings; aggregate drawdown breach broadcasts `global_kill_switch = true` to all workers.
-4. **Graceful Maintenance Node Drain (`Online -> Draining -> Drained`)**:
-   - Evacuates leased strategies to peer nodes and lets in-flight legs finish cleanly before host patching or container restarts.
-5. **Control-Plane Outage Resilience & Local Outbox**:
-   - If `arb-control-api` restarts during maintenance, workers buffer execution reports and signals inside a bounded 512-entry local `Outbox` and flush automatically upon reconnection.
+   - Every node and strategy assignment carries a monotonic `lease_epoch` and `lease_expires_at_ms` (`10s` TTL, `1.5s` renewal).
+   - Partitioned workers that miss heartbeats past `6s` have their leases bumped and migrated by `arb-admin-api` (fencing stale telemetry with **`HTTP 409 Conflict`**), while the isolated worker enters **Autonomous Safe-Hold** locally upon TTL expiry — eliminating split-brain double execution.
+2. **3-Mode Strategy Placement Scheduler (`LatencyAffinity` / `LeastLoaded` / `ManualPin`)**: Places strategies by lowest measured exchange RTT, lowest node load, or 1-click live operator pinning.
+3. **Cluster-Wide Dynamic Risk Quota Slicing (`NodeRiskQuota`)**: Dynamically slices global `max_total_exposure_usd` (e.g., `\$25,000`) and `max_daily_drawdown_usd` (`\$500`) across online workers and broadcasts `global_kill_switch = true` upon aggregate drawdown breach.
+4. **Graceful Maintenance Node Drain (`Online -> Draining -> Drained`)**: Evacuates leased strategies seamlessly before host maintenance.
+5. **Intra-Worker 4-Plane Kernel (`crates/arb-runtime`) + Resilient Outbox**: Inside each `arb-worker`, `O(1)` `InvertedSymbolIndex` (>99% scan pruning), `ConflatingShardMailbox`, `std::panic::catch_unwind` `StrategySandboxSupervisor`, and `AsyncBatchWriter` sustain **500+ pairs × 100+ strategies**.
 
 ---
 
-## 3. Intra-Worker 4-Plane High-Concurrency Kernel (`crates/arb-runtime`)
-
-Inside every `arb-worker` binary, ArbitrageOS sustains **500+ pairs × 100+ strategies** without monolith bottlenecks:
-- **$O(1)$ Inverted Dirty-Symbol Index (`InvertedSymbolIndex`)**: Prunes **>99%** of redundant strategy scans per tick.
-- **Latest-Tick Conflation Mailboxes (`ConflatingShardMailbox`)**: Coalesces stale intermediate ticks in $O(1)$ during 25,000+ tick bursts with zero queue lag.
-- **Per-Strategy `std::panic::catch_unwind` Sandboxes (`StrategySandboxSupervisor`)**: Quarantines any panicking or SLA-breaching strategy in isolation without affecting sibling strategies.
-- **Async Write-Behind SQLite WAL (`AsyncBatchWriter`) & Zero-Lock RCU Snapshots (`RcuSnapshotBroadcaster`)**: `<100 ns` non-blocking hot-path enqueue.
-
----
-
-## 4. Six Production Arbitrage Strategy Archetypes & Quantitative Safeguards
+## 4. Six Production Arbitrage Strategy Archetypes
 
 | # | Archetype | Execution Alpha & Risk Safeguards |
 |---|-----------|-----------------------------------|

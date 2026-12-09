@@ -1,36 +1,57 @@
 services:
   # =========================================================================
-  # TIER 2: Separated Backend API & Fleet Control Plane (arb-control-api)
-  #   - Port 8080: Admin-API (RBAC Governance, Strategy Scheduler, Worker Internal RPC)
-  #   - Port 8081: Desk-API  (Physically Read-Only Telemetry & WebSocket RCU Stream)
+  # SERVICE 1: Standalone Admin Control-Plane & Fleet Scheduler API (:8080)
+  #   - PBKDF2-HMAC-SHA256 Salted Auth, SQLite User Directory, AES-256-GCM Vault
+  #   - Viewer accounts strictly FORBIDDEN (HTTP 403)
+  #   - Deployable inside internal VPN / bastion network only
   # =========================================================================
-  arb-control-api:
+  arb-admin-api:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: arb-control-api
-    entrypoint: ["arb-control-api"]
-    command: ["--host", "0.0.0.0", "--admin-port", "8080", "--desk-port", "8081"]
+    container_name: arb-admin-api
+    entrypoint: ["arb-admin-api"]
+    command: ["--host", "0.0.0.0", "--port", "8080", "--desk-api-url", "http://127.0.0.1:8081"]
     restart: unless-stopped
     ports:
       - "8080:8080"
-      - "8081:8081"
     environment:
       ARB_EXECUTION_MODE: ${ARB_EXECUTION_MODE:-paper}
       ARB_FEED_MODE: ${ARB_FEED_MODE:-hybrid_auto}
       ARB_ADMIN_TOKEN: ${ARB_ADMIN_TOKEN:-}
-      ARB_CLUSTER_SECRET: ${ARB_CLUSTER_SECRET:-arb-cluster-v3-prod-hmac-token}
+      ARB_CLUSTER_SECRET: ${ARB_CLUSTER_SECRET:-arb-cluster-v4-prod-hmac-token}
       ARB_DATA_DIR: /app/data
-      RUST_LOG: ${RUST_LOG:-info,cex_arbitrage_system=info,arb_control_api=info}
+      RUST_LOG: ${RUST_LOG:-info,cex_arbitrage_system=info,arb_admin_api=info}
     volumes:
       - ./config:/app/config:ro
       - ./data:/app/data
 
   # =========================================================================
-  # TIER 3: Autonomous Pure-Headless Execution Workers (arb-worker Fleet)
+  # SERVICE 2: Physically Separate Read-Only Observation Desk API (:8081)
+  #   - Independent OS process & container (safe for DMZ / Observer network)
+  #   - Zero vault secrets, zero admin config, zero order/mutation endpoints
+  # =========================================================================
+  arb-desk-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: arb-desk-api
+    entrypoint: ["arb-desk-api"]
+    command: ["--host", "0.0.0.0", "--port", "8081", "--admin-upstream", "http://arb-admin-api:8080"]
+    depends_on:
+      - arb-admin-api
+    restart: unless-stopped
+    ports:
+      - "8081:8081"
+    environment:
+      ARB_CLUSTER_SECRET: ${ARB_CLUSTER_SECRET:-arb-cluster-v4-prod-hmac-token}
+      RUST_LOG: ${RUST_LOG:-info,arb_desk_api=info}
+
+  # =========================================================================
+  # SERVICE 3: Autonomous Pure-Headless Execution Workers (arb-worker Fleet)
   #   - Auto-register via HTTP heartbeat with X-Cluster-Node-Token
-  #   - Enforce Monotonic Fencing Lease Epochs (zero split-brain double execution)
-  #   - Keep 0.1 µs single-process multi-shard lock-free execution internally
+  #   - Enforce Monotonic Fencing Lease Epochs & real OS RSS/CPU telemetry
+  #   - Preserve 0.1 µs single-process multi-shard lock-free execution internally
   # =========================================================================
   worker-tokyo-01:
     build:
@@ -42,21 +63,21 @@ services:
       - "--node-id=worker-tokyo-01"
       - "--region=ap-northeast-1"
       - "--zone=apne1-az4"
-      - "--control-url=http://arb-control-api:8080"
+      - "--control-url=http://arb-admin-api:8080"
       - "--listen-port=9091"
       - "--shards=4"
       - "--binance-rtt-ms=2"
       - "--okx-rtt-ms=19"
       - "--bybit-rtt-ms=24"
     depends_on:
-      - arb-control-api
+      - arb-admin-api
     restart: unless-stopped
     ports:
       - "9091:9091"
     environment:
       ARB_EXECUTION_MODE: ${ARB_EXECUTION_MODE:-paper}
       ARB_FEED_MODE: ${ARB_FEED_MODE:-hybrid_auto}
-      ARB_CLUSTER_SECRET: ${ARB_CLUSTER_SECRET:-arb-cluster-v3-prod-hmac-token}
+      ARB_CLUSTER_SECRET: ${ARB_CLUSTER_SECRET:-arb-cluster-v4-prod-hmac-token}
       ARB_DATA_DIR: /tmp/arb-worker-tokyo-01
       BINANCE_API_KEY: ${BINANCE_API_KEY:-}
       BINANCE_API_SECRET: ${BINANCE_API_SECRET:-}
@@ -76,21 +97,21 @@ services:
       - "--node-id=worker-hk-02"
       - "--region=ap-east-1"
       - "--zone=ape1-az2"
-      - "--control-url=http://arb-control-api:8080"
+      - "--control-url=http://arb-admin-api:8080"
       - "--listen-port=9092"
       - "--shards=4"
       - "--binance-rtt-ms=18"
       - "--okx-rtt-ms=2"
       - "--bybit-rtt-ms=14"
     depends_on:
-      - arb-control-api
+      - arb-admin-api
     restart: unless-stopped
     ports:
       - "9092:9092"
     environment:
       ARB_EXECUTION_MODE: ${ARB_EXECUTION_MODE:-paper}
       ARB_FEED_MODE: ${ARB_FEED_MODE:-hybrid_auto}
-      ARB_CLUSTER_SECRET: ${ARB_CLUSTER_SECRET:-arb-cluster-v3-prod-hmac-token}
+      ARB_CLUSTER_SECRET: ${ARB_CLUSTER_SECRET:-arb-cluster-v4-prod-hmac-token}
       ARB_DATA_DIR: /tmp/arb-worker-hk-02
 
   worker-sg-03:
@@ -103,36 +124,47 @@ services:
       - "--node-id=worker-sg-03"
       - "--region=ap-southeast-1"
       - "--zone=apse1-az1"
-      - "--control-url=http://arb-control-api:8080"
+      - "--control-url=http://arb-admin-api:8080"
       - "--listen-port=9093"
       - "--shards=4"
       - "--binance-rtt-ms=22"
       - "--okx-rtt-ms=15"
       - "--bybit-rtt-ms=2"
     depends_on:
-      - arb-control-api
+      - arb-admin-api
     restart: unless-stopped
     ports:
       - "9093:9093"
     environment:
       ARB_EXECUTION_MODE: ${ARB_EXECUTION_MODE:-paper}
       ARB_FEED_MODE: ${ARB_FEED_MODE:-hybrid_auto}
-      ARB_CLUSTER_SECRET: ${ARB_CLUSTER_SECRET:-arb-cluster-v3-prod-hmac-token}
+      ARB_CLUSTER_SECRET: ${ARB_CLUSTER_SECRET:-arb-cluster-v4-prod-hmac-token}
       ARB_DATA_DIR: /tmp/arb-worker-sg-03
 
   # =========================================================================
-  # TIER 1: Standalone Separated Web Frontends (Nginx)
-  #   - Port 3000: Admin Console Web     -> talks to Admin-API (:8080)
-  #   - Port 3001: Observation Desk Web  -> talks to Read-Only Desk-API (:8081)
+  # SERVICE 4: Standalone Admin Console Web Container (:3000 -> Admin-API :8080)
   # =========================================================================
-  arb-frontend:
+  arb-admin-web:
     build:
-      context: ./frontend
+      context: ./apps/admin-web
       dockerfile: Dockerfile
-    container_name: arb-frontend
+    container_name: arb-admin-web
     depends_on:
-      - arb-control-api
+      - arb-admin-api
     restart: unless-stopped
     ports:
       - "3000:3000"
+
+  # =========================================================================
+  # SERVICE 5: Standalone Read-Only Observation Desk Web Container (:3001 -> Desk-API :8081)
+  # =========================================================================
+  arb-desk-web:
+    build:
+      context: ./apps/desk-web
+      dockerfile: Dockerfile
+    container_name: arb-desk-web
+    depends_on:
+      - arb-desk-api
+    restart: unless-stopped
+    ports:
       - "3001:3001"

@@ -47,6 +47,8 @@ pub struct NodeRiskQuota {
     pub max_order_notional_usd: Decimal,
     pub allocated_exposure_quota_usd: Decimal,
     pub allocated_drawdown_budget_usd: Decimal,
+    #[serde(default)]
+    pub global_trading_paused: bool,
     pub global_kill_switch: bool,
     pub global_kill_reason: Option<String>,
 }
@@ -57,6 +59,7 @@ impl Default for NodeRiskQuota {
             max_order_notional_usd: dec!(5000),
             allocated_exposure_quota_usd: dec!(25000),
             allocated_drawdown_budget_usd: dec!(500),
+            global_trading_paused: false,
             global_kill_switch: false,
             global_kill_reason: None,
         }
@@ -168,6 +171,8 @@ pub struct WorkerCommandSyncResponse {
     pub drain_requested: bool,
     pub risk_quota: NodeRiskQuota,
     pub assigned_leases: Vec<StrategyAssignmentLease>,
+    #[serde(default)]
+    pub pending_sim_scenarios: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -216,6 +221,8 @@ pub struct FleetClusterSnapshot {
     pub draining_workers_count: usize,
     pub offline_workers_count: usize,
     pub auto_failover_enabled: bool,
+    #[serde(default)]
+    pub global_trading_paused: bool,
     pub lease_ttl_ms: i64,
     pub heartbeat_timeout_ms: i64,
     pub cluster_exposure_used_usd: Decimal,

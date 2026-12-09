@@ -19,9 +19,12 @@ use crate::rules::{
 use crate::security::UserRole;
 use crate::subscription::SubscriptionGovernorConfig;
 use crate::types::ExchangeId;
-use crate::web::admin::{require_mutation_session, resolve_request_session};
+use crate::web::admin::{
+    build_role_permissions_json, extract_provided_token, require_mutation_session,
+    resolve_request_session,
+};
 
-// --- 1. RBAC Login, Session & User Management ---
+// --- 1. Enterprise RBAC Login, Logout, Password Lifecycle & User/Session Governance ---
 
 #[derive(Debug, Deserialize)]
 pub struct LoginRequest {
@@ -33,23 +36,136 @@ pub async fn api_login(
     State(engine): State<ArbitrageEngine>,
     Json(req): Json<LoginRequest>,
 ) -> impl IntoResponse {
-    match engine.rbac.login(&req.username, &req.password) {
+    match engine
+        .rbac
+        .login_for_portal(&req.username, &req.password, "admin")
+    {
         Ok(session) => {
             engine.audit_store.record(
                 session.username.clone(),
                 "security",
-                "rbac_login",
-                format!("Authenticated session with role {:?}", session.role),
+                "admin_login",
+                format!(
+                    "Authenticated into Admin Console (role={:?}, session={})",
+                    session.role, session.session_id
+                ),
+                engine.config_mgr.version(),
+            );
+            let perms = build_role_permissions_json(session.role);
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "session": session,
+                    "permissions": perms
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            engine.audit_store.record(
+                req.username.trim().to_lowercase(),
+                "security",
+                "admin_login_failed",
+                format!("Rejected Admin Console login attempt: {}", msg),
+                engine.config_mgr.version(),
+            );
+            let code = if msg.contains("Access Denied") {
+                StatusCode::FORBIDDEN
+            } else if msg.contains("temporarily locked") {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::UNAUTHORIZED
+            };
+            (code, Json(json!({ "ok": false, "error": msg }))).into_response()
+        }
+    }
+}
+
+pub async fn api_desk_login_direct(
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<LoginRequest>,
+) -> impl IntoResponse {
+    match engine
+        .rbac
+        .login_for_portal(&req.username, &req.password, "desk")
+    {
+        Ok(session) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "session": session,
+                "permissions": build_role_permissions_json(session.role)
+            })),
+        )
+            .into_response(),
+        Err(err) => {
+            let msg = err.to_string();
+            let code = if msg.contains("temporarily locked") {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::UNAUTHORIZED
+            };
+            (code, Json(json!({ "ok": false, "error": msg }))).into_response()
+        }
+    }
+}
+
+pub async fn api_logout(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    if let Ok(sess) = resolve_request_session(&headers, &engine) {
+        if let Some(tok) = extract_provided_token(&headers) {
+            engine.rbac.logout_token(&tok);
+        }
+        engine.audit_store.record(
+            sess.username,
+            "security",
+            "logout",
+            format!("Signed out session {}", sess.session_id),
+            engine.config_mgr.version(),
+        );
+    }
+    Json(json!({ "ok": true, "message": "Signed out" }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ChangePasswordRequest {
+    pub current_password: String,
+    pub new_password: String,
+}
+
+pub async fn api_change_password(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<ChangePasswordRequest>,
+) -> impl IntoResponse {
+    let sess = match resolve_request_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    match engine
+        .rbac
+        .change_own_password(&sess.username, &req.current_password, &req.new_password)
+    {
+        Ok(()) => {
+            engine.audit_store.record(
+                sess.username,
+                "security",
+                "change_password",
+                "Changed account password",
                 engine.config_mgr.version(),
             );
             (
                 StatusCode::OK,
-                Json(json!({ "ok": true, "session": session })),
+                Json(json!({ "ok": true, "message": "Password updated successfully" })),
             )
                 .into_response()
         }
         Err(err) => (
-            StatusCode::UNAUTHORIZED,
+            StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": err.to_string() })),
         )
             .into_response(),
@@ -65,7 +181,8 @@ pub async fn get_rbac_users(
     }
     Json(json!({
         "ok": true,
-        "users": engine.rbac.list_users()
+        "users": engine.rbac.list_users(),
+        "sessions": engine.rbac.list_active_sessions()
     }))
     .into_response()
 }
@@ -93,29 +210,209 @@ pub async fn upsert_rbac_user(
             StatusCode::FORBIDDEN,
             Json(json!({
                 "ok": false,
-                "error": "RBAC Denied: only SuperAdmin may create or modify operator roles"
+                "error": "RBAC Denied: only SuperAdmin may create or modify operator accounts"
             })),
         )
             .into_response();
     }
-    let user = engine.rbac.upsert_user(
+    match engine.rbac.upsert_user(
         req.username,
         req.display_name,
         req.role,
         req.password,
         req.enabled,
-    );
+    ) {
+        Ok(user) => {
+            engine.audit_store.record(
+                sess.username,
+                "security",
+                "upsert_user",
+                format!(
+                    "Upserted RBAC account '{}' (role={:?}, enabled={})",
+                    user.username, user.role, user.enabled
+                ),
+                engine.config_mgr.version(),
+            );
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "user": user,
+                    "users": engine.rbac.list_users(),
+                    "sessions": engine.rbac.list_active_sessions()
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn delete_rbac_user(
+    headers: HeaderMap,
+    Path(target_username): Path<String>,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    if !sess.role.can_manage_accounts_and_users() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "error": "RBAC Denied: only SuperAdmin may delete accounts"
+            })),
+        )
+            .into_response();
+    }
+    match engine.rbac.delete_user(&sess.username, &target_username) {
+        Ok(deleted) => {
+            engine.audit_store.record(
+                sess.username,
+                "security",
+                "delete_user",
+                format!("Deleted RBAC account '{}'", target_username),
+                engine.config_mgr.version(),
+            );
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": deleted,
+                    "users": engine.rbac.list_users(),
+                    "sessions": engine.rbac.list_active_sessions()
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AdminResetPasswordRequest {
+    pub new_password: String,
+}
+
+pub async fn admin_reset_user_password(
+    headers: HeaderMap,
+    Path(target_username): Path<String>,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<AdminResetPasswordRequest>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    if !sess.role.can_manage_accounts_and_users() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "error": "RBAC Denied: only SuperAdmin may reset user passwords"
+            })),
+        )
+            .into_response();
+    }
+    match engine
+        .rbac
+        .admin_reset_password(&target_username, &req.new_password)
+    {
+        Ok(()) => {
+            engine.audit_store.record(
+                sess.username,
+                "security",
+                "reset_user_password",
+                format!(
+                    "Reset password & revoked active sessions for '{}'",
+                    target_username
+                ),
+                engine.config_mgr.version(),
+            );
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "message": format!("Password reset for '{}'", target_username),
+                    "sessions": engine.rbac.list_active_sessions()
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn list_active_sessions(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    let sess = match resolve_request_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    if !sess.role.can_manage_accounts_and_users() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "error": "RBAC Denied: only SuperAdmin may inspect active cluster sessions"
+            })),
+        )
+            .into_response();
+    }
+    Json(json!({
+        "ok": true,
+        "sessions": engine.rbac.list_active_sessions()
+    }))
+    .into_response()
+}
+
+pub async fn revoke_active_session(
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    if !sess.role.can_manage_accounts_and_users() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "error": "RBAC Denied: only SuperAdmin may revoke active sessions"
+            })),
+        )
+            .into_response();
+    }
+    let revoked = engine.rbac.revoke_session_by_id(&session_id);
     engine.audit_store.record(
         sess.username,
         "security",
-        "upsert_user",
-        format!(
-            "Upserted RBAC user '{}' (role={:?})",
-            user.username, user.role
-        ),
+        "revoke_session",
+        format!("Forcibly terminated session '{}'", session_id),
         engine.config_mgr.version(),
     );
-    Json(json!({ "ok": true, "user": user, "users": engine.rbac.list_users() })).into_response()
+    Json(json!({
+        "ok": revoked,
+        "sessions": engine.rbac.list_active_sessions()
+    }))
+    .into_response()
 }
 
 // --- 2. Multi-Account Registry & NTP/RTT Diagnostics ---
@@ -1316,11 +1613,18 @@ fn verify_internal_cluster_token(headers: &HeaderMap, engine: &ArbitrageEngine) 
     engine.fleet.verify_node_token(tok)
 }
 
-pub async fn get_desk_fleet_readonly(State(engine): State<ArbitrageEngine>) -> impl IntoResponse {
+pub async fn get_desk_fleet_readonly(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    if let Err(err) = resolve_request_session(&headers, &engine) {
+        return err.into_response();
+    }
     Json(json!({
         "ok": true,
         "fleet": engine.fleet.snapshot(&engine)
     }))
+    .into_response()
 }
 
 pub async fn get_admin_fleet(
@@ -1575,4 +1879,109 @@ pub async fn internal_worker_telemetry(
     } else {
         (StatusCode::OK, Json(ack)).into_response()
     }
+}
+
+// --- Standalone `arb-desk-api` <-> `arb-admin-api` Authenticated Internal Sync RPCs ---
+
+pub fn build_sanitized_desk_snapshot_json(engine: &ArbitrageEngine) -> serde_json::Value {
+    let mut full = serde_json::to_value(engine.dashboard_snapshot()).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = full.as_object_mut() {
+        // Strip internal Admin configuration & exchange account vault records from Observation Desk payload
+        obj.remove("accounts");
+        obj.remove("rules");
+    }
+    full
+}
+
+pub async fn internal_desk_auth_verify(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<LoginRequest>,
+) -> impl IntoResponse {
+    if !verify_internal_cluster_token(&headers, &engine) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "Invalid or missing X-Cluster-Node-Token" })),
+        )
+            .into_response();
+    }
+    match engine
+        .rbac
+        .verify_credentials_for_portal(&req.username, &req.password, "desk")
+    {
+        Ok(user) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "user": user
+            })),
+        )
+            .into_response(),
+        Err(err) => {
+            let msg = err.to_string();
+            let code = if msg.contains("temporarily locked") {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::UNAUTHORIZED
+            };
+            (code, Json(json!({ "ok": false, "error": msg }))).into_response()
+        }
+    }
+}
+
+pub async fn internal_desk_user_status(
+    headers: HeaderMap,
+    Path(username): Path<String>,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    if !verify_internal_cluster_token(&headers, &engine) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "Invalid or missing X-Cluster-Node-Token" })),
+        )
+            .into_response();
+    }
+    match engine.rbac.get_user_public(&username) {
+        Some(user) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "user": user
+            })),
+        )
+            .into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "User not found" })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn internal_desk_snapshot(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    if !verify_internal_cluster_token(&headers, &engine) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "Invalid or missing X-Cluster-Node-Token" })),
+        )
+            .into_response();
+    }
+    Json(build_sanitized_desk_snapshot_json(&engine)).into_response()
+}
+
+pub async fn internal_desk_executions_csv(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    if !verify_internal_cluster_token(&headers, &engine) {
+        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    }
+    (
+        [(header::CONTENT_TYPE, "text/csv; charset=utf-8")],
+        engine.export_executions_csv(),
+    )
+        .into_response()
 }

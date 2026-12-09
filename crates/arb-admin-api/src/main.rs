@@ -1,0 +1,146 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::Result;
+use clap::Parser;
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tracing::info;
+use tracing_subscriber::EnvFilter;
+
+use cex_arbitrage_system::engine::ArbitrageEngine;
+use cex_arbitrage_system::market::spawn_market_feeds;
+use cex_arbitrage_system::persistence::ConfigManager;
+use cex_arbitrage_system::types::NodeRole;
+use cex_arbitrage_system::web::build_router;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "arb-admin-api",
+    version = "4.0.0",
+    about = "ArbitrageOS v4.0 Standalone Enterprise Admin Control-Plane & Worker Fleet Coordinator API (:8080)"
+)]
+struct CliArgs {
+    /// Listen host address
+    #[arg(long, default_value = "0.0.0.0")]
+    host: String,
+
+    /// Admin-API port (RBAC Governance, Encrypted Vault, Fleet Scheduler & Internal Cluster RPC)
+    #[arg(long, default_value_t = 8080)]
+    port: u16,
+
+    /// Advertised Desk-API URL for cluster metadata
+    #[arg(
+        long,
+        alias = "desk-api-origin",
+        default_value = "http://127.0.0.1:8081"
+    )]
+    desk_api_url: String,
+
+    /// Optional path to base TOML config
+    #[arg(short, long)]
+    config: Option<PathBuf>,
+
+    /// Data directory for SQLite WAL database & runtime config persistence
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+
+    /// Disable reference market feed on Control-Plane
+    #[arg(long, default_value_t = false)]
+    no_reference_feed: bool,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let _ = dotenvy::dotenv();
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info,cex_arbitrage_system=info,arb_admin_api=info"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .compact()
+        .init();
+
+    let args = CliArgs::parse();
+    let (config_mgr, default_data_dir) =
+        ConfigManager::load_with_runtime_persistence(args.config.as_deref())?;
+    let data_dir = args.data_dir.unwrap_or(default_data_dir);
+    config_mgr.update_with(false, |cfg| {
+        cfg.server.host = args.host.clone();
+        cfg.server.port = args.port;
+        cfg.cluster.node_role = NodeRole::ControlPlane;
+        Ok(())
+    })?;
+
+    let engine = ArbitrageEngine::new_with_persistence(config_mgr.clone(), Some(&data_dir));
+    // Control-Plane never places exchange orders itself — 100% of execution runs on registered `arb-worker` nodes!
+    engine.set_paused(true);
+
+    let admin_origin = format!("http://127.0.0.1:{}", args.port);
+    engine
+        .fleet
+        .set_api_origins(admin_origin, args.desk_api_url);
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let feed_handles = if !args.no_reference_feed {
+        spawn_market_feeds(
+            &config_mgr,
+            &engine.store,
+            &engine.sim_controller,
+            &shutdown_rx,
+        )
+    } else {
+        Vec::new()
+    };
+
+    let sys_cfg = engine.config_mgr.get();
+    let wal_tel = engine.audit_store.start_async_wal_pipeline(
+        sys_cfg.cluster.wal_queue_capacity,
+        sys_cfg.cluster.wal_batch_size,
+        sys_cfg.cluster.wal_flush_interval_ms,
+    );
+    engine.cluster.attach_wal_telemetry(wal_tel);
+    engine.publish_rcu_snapshot();
+
+    let watchdog_handle = engine
+        .fleet
+        .spawn_watchdog(engine.clone(), shutdown_rx.clone());
+
+    let rcu_engine = engine.clone();
+    let mut rcu_shutdown = shutdown_rx.clone();
+    let rcu_handle = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_millis(250));
+        loop {
+            tokio::select! {
+                _ = rcu_shutdown.changed() => break,
+                _ = ticker.tick() => {
+                    rcu_engine.publish_rcu_snapshot();
+                }
+            }
+        }
+    });
+
+    let admin_addr: SocketAddr = format!("{}:{}", args.host, args.port).parse()?;
+    let admin_listener = TcpListener::bind(admin_addr).await?;
+    info!(
+        "Standalone arb-admin-api listening on http://{} (Mandatory Bearer RBAC Auth enabled; Viewer accounts denied)",
+        admin_addr
+    );
+
+    let admin_app = build_router(engine);
+    axum::serve(admin_listener, admin_app)
+        .with_graceful_shutdown(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            let _ = shutdown_tx.send(true);
+        })
+        .await?;
+
+    let _ = watchdog_handle.await;
+    let _ = rcu_handle.await;
+    for h in feed_handles {
+        let _ = h.await;
+    }
+    Ok(())
+}

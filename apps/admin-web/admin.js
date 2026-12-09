@@ -1,57 +1,50 @@
-const _runtimeCfg = (typeof window !== 'undefined' && window.__ARB_FRONTEND_CONFIG__) ? window.__ARB_FRONTEND_CONFIG__ : {};
+// ============================================================================
+// ArbitrageOS v4.0 — Standalone Enterprise Admin Console (apps/admin-web)
+// Physically separated from Observation Desk; enforces PBKDF2 Bearer Sessions.
+// ============================================================================
+
+const _runtimeCfg = (typeof window !== 'undefined' && window.__ARB_ADMIN_CONFIG__) ? window.__ARB_ADMIN_CONFIG__ : {};
 const _searchParams = new URLSearchParams(window.location.search);
 if (_searchParams.get('api')) {
-    localStorage.setItem('arb_admin_api_origin', _searchParams.get('api').replace(/\/+$/, ''));
-}
-if (_searchParams.get('desk_api')) {
-    localStorage.setItem('arb_desk_api_origin', _searchParams.get('desk_api').replace(/\/+$/, ''));
+    localStorage.setItem('arb_v4_admin_api_origin', _searchParams.get('api').replace(/\/+$/, ''));
 }
 
 function computeDefaultAdminApiOrigin() {
-    const saved = localStorage.getItem('arb_admin_api_origin');
+    const saved = localStorage.getItem('arb_v4_admin_api_origin');
     if (saved) return saved.replace(/\/+$/, '');
     if (_runtimeCfg.adminApiBase) return String(_runtimeCfg.adminApiBase).replace(/\/+$/, '');
     if (window.location.port === '8080') return window.location.origin;
     return `${window.location.protocol}//${window.location.hostname || '127.0.0.1'}:8080`;
 }
 
-function computeDefaultDeskApiOrigin(adminOrigin) {
-    const saved = localStorage.getItem('arb_desk_api_origin');
-    if (saved) return saved.replace(/\/+$/, '');
-    if (_runtimeCfg.deskApiBase) return String(_runtimeCfg.deskApiBase).replace(/\/+$/, '');
-    if (window.location.port === '8081') return window.location.origin;
-    if (window.location.port === '8080') return adminOrigin;
-    return `${window.location.protocol}//${window.location.hostname || '127.0.0.1'}:8081`;
-}
-
+const SESSION_STORAGE_KEY = 'arb_v4_admin_session_token';
 let adminApiOrigin = computeDefaultAdminApiOrigin();
-let deskApiOrigin = computeDefaultDeskApiOrigin(adminApiOrigin);
-let deskApiFallbackToAdmin = false;
+let sessionToken = localStorage.getItem(SESSION_STORAGE_KEY) || '';
+let currentUser = null; // { username, display_name, role, session_id }
+let currentPermissions = {
+    can_access_admin: false,
+    can_manage_accounts_and_users: false,
+    can_edit_risk_ceilings: false,
+    can_trade_or_edit_strategies: false,
+    can_mutate_anything: false
+};
 
-let currentPortal = window.location.pathname.startsWith('/admin')
-    ? 'admin'
-    : (window.location.pathname.startsWith('/desk')
-        ? 'desk'
-        : (_runtimeCfg.defaultPortal || 'desk'));
-let currentView = currentPortal === 'admin' ? 'adm-wizard' : 'desk-overview';
+let currentView = 'adm-wizard';
 const _urlLang = _searchParams.get('lang');
 if (_urlLang === 'en' || _urlLang === 'zh') {
     localStorage.setItem('arb_lang', _urlLang);
 }
 let currentLang = (_urlLang === 'en' || _urlLang === 'zh') ? _urlLang : (localStorage.getItem('arb_lang') || 'zh');
-let simulatedRole = localStorage.getItem('arb_role') || 'super_admin';
 let adminDarkTheme = localStorage.getItem('arb_admin_dark') === 'true';
 let latestState = null;
 let wsConnected = false;
 let activeWs = null;
+let wsReconnectTimer = null;
 let activeGuideArch = 'spatial_taker_taker';
 let activeGuideCustomTitle = null;
 let catalogSpecsCache = [];
 let presetsCache = [];
-let oppFilterType = 'all';
-let bookFilterType = 'all';
-let execFilterType = 'all';
-let attrDimFilter = 'all';
+let usersDirectoryCache = [];
 
 function isEn() {
     return currentLang === 'en';
@@ -59,25 +52,6 @@ function isEn() {
 
 function t(zh, en) {
     return currentLang === 'en' ? en : zh;
-}
-
-function activePortalApiOrigin() {
-    if (currentPortal === 'desk' && !deskApiFallbackToAdmin) {
-        return deskApiOrigin;
-    }
-    return adminApiOrigin;
-}
-
-function resolveBackendApiUrl(url) {
-    if (/^https?:\/\//i.test(url)) return url;
-    const isReadonlyDeskPath =
-        url === '/api/state' ||
-        url === '/api/health' ||
-        url.startsWith('/api/desk');
-    if (currentPortal === 'desk' && isReadonlyDeskPath && !deskApiFallbackToAdmin) {
-        return `${deskApiOrigin}${url}`;
-    }
-    return `${adminApiOrigin}${url}`;
 }
 
 function formatHostShort(originUrl) {
@@ -89,111 +63,41 @@ function formatHostShort(originUrl) {
 }
 
 function updateApiOriginBadge() {
-    const origin = activePortalApiOrigin();
+    const hostShort = formatHostShort(adminApiOrigin);
     const badge = document.getElementById('badge-api-origin');
-    if (badge) {
-        const prefix = currentPortal === 'desk'
-            ? (deskApiFallbackToAdmin ? 'API' : 'Desk-API')
-            : 'Admin-API';
-        badge.textContent = `${prefix}: ${formatHostShort(origin)}`;
-    }
+    if (badge) badge.textContent = `Admin-API: ${hostShort}`;
+    const loginLbl = document.getElementById('login-api-label');
+    if (loginLbl) loginLbl.textContent = hostShort;
     const metricsLink = document.getElementById('link-metrics');
-    if (metricsLink) {
-        metricsLink.href = `${origin}/metrics`;
-    }
+    if (metricsLink) metricsLink.href = `${adminApiOrigin}/metrics`;
 }
 
 function configureApiGatewayPrompt() {
     const input = window.prompt(
         t(
-            '配置前后端分离的后端 Control-API 地址（输入 reset 恢复默认地址）：',
-            'Configure separated backend Admin-API URL (enter "reset" to restore default):'
+            '配置独立后端 arb-admin-api 服务地址（输入 reset 恢复默认 :8080）：',
+            'Configure standalone backend arb-admin-api URL (enter "reset" for default :8080):'
         ),
         adminApiOrigin
     );
     if (!input) return;
     const trimmed = input.trim();
     if (trimmed.toLowerCase() === 'reset') {
-        localStorage.removeItem('arb_admin_api_origin');
-        localStorage.removeItem('arb_desk_api_origin');
+        localStorage.removeItem('arb_v4_admin_api_origin');
     } else {
-        const cleanAdmin = trimmed.replace(/\/+$/, '');
-        localStorage.setItem('arb_admin_api_origin', cleanAdmin);
-        try {
-            const parsed = new URL(cleanAdmin);
-            if (parsed.port === '8080') {
-                parsed.port = '8081';
-                localStorage.setItem('arb_desk_api_origin', parsed.origin);
-            } else {
-                localStorage.setItem('arb_desk_api_origin', cleanAdmin);
-            }
-        } catch (_) {
-            localStorage.setItem('arb_desk_api_origin', cleanAdmin);
-        }
+        localStorage.setItem('arb_v4_admin_api_origin', trimmed.replace(/\/+$/, ''));
     }
     adminApiOrigin = computeDefaultAdminApiOrigin();
-    deskApiOrigin = computeDefaultDeskApiOrigin(adminApiOrigin);
-    deskApiFallbackToAdmin = false;
     updateApiOriginBadge();
     if (activeWs) {
         try { activeWs.close(); } catch (_) {}
     }
-    apiFetch('/api/state').then(s => renderDashboard(s)).catch(e => showToast(e.message, true));
+    if (sessionToken) {
+        bootstrapAuthenticatedSession();
+    }
 }
 
 const ADMIN_PAGE_META = {
-    // ================= 实时观测端 (/desk · 10 个苹果 HIG 页面) =================
-    'desk-overview': {
-        path: '实时观测端 / 总览与机会 / 实时收益总览',
-        title: '实时收益总览',
-        desc: '集中查看总资产受保护净值、扣除手续费后的累计落袋净利润、正在运行的套利策略与最新赚钱信号。'
-    },
-    'desk-opportunities': {
-        path: '实时观测端 / 总览与机会 / 实时套利机会',
-        title: '实时套利机会中心',
-        desc: '展示系统自动扣除双边手续费与盘口深度滑点后仍能净赚钱的实时信号，支持按套利类型与币种筛选。'
-    },
-    'desk-market': {
-        path: '实时观测端 / 行情与连接 / 实时盘口与费率',
-        title: '实时盘口与资金费率对比',
-        desc: '对比各交易所现货与永续合约的实时买卖盘口深度，并高亮年化超过 25% 的期现吃资金费率机会。'
-    },
-    'desk-ws': {
-        path: '实时观测端 / 行情与连接 / 行情连接与流量',
-        title: '行情连接分片与自动省流监控',
-        desc: '监控各交易所 WebSocket 实时连接负载，系统会自动退订未启用币对以节省带宽并防交易所封禁 IP。'
-    },
-    'desk-derivatives': {
-        path: '实时观测端 / 持仓与成交 / 期现对冲持仓',
-        title: '期现对冲收息持仓监控',
-        desc: '实时跟踪「买现货 + 空等量合约」仓位的强平安全距离、ADL 减仓队列灯号与已结算的资金费利息。'
-    },
-    'desk-oms': {
-        path: '实时观测端 / 持仓与成交 / 成交记录与碎币',
-        title: '历史成交对账与零散碎币归集',
-        desc: '按成交状态筛选历史交易与单边异常自动平仓明细，支持导出 CSV 对账单及一键将碎币换回 USDT。'
-    },
-    'desk-waterfall': {
-        path: '实时观测端 / 收益与安全 / 收益构成分析',
-        title: '收益与成本构成账单分析',
-        desc: '清晰拆解毛差价、资金费、挂单返佣等收入来源与手续费、滑点损耗，并统计 50 毫秒差价存活率。'
-    },
-    'desk-shields': {
-        path: '实时观测端 / 收益与安全 / 安全保护与告警',
-        title: '极端行情安全保护盾与告警中心',
-        desc: '全天候监控暂停充提假差价陷阱、稳定币暴跌脱锚与单所故障自动隔离状态，查阅风控自动拒单原因。'
-    },
-    'desk-fleet': {
-        path: '实时观测端 / 收益与安全 / 执行节点集群拓扑',
-        title: 'v3.0 分布式执行节点集群拓扑与租约监控',
-        desc: '通过只读 Desk-API 实时监控各机房 arb-worker 执行节点心跳、交易所 RTT 延迟、防脑裂租约 Epoch、切分敞口配额与自动故障漂移流水。'
-    },
-    'desk-cluster': {
-        path: '实时观测端 / 收益与安全 / 单节点分片与并发',
-        title: '单节点内部多核分片与高并发实时负载监控',
-        desc: '实时观测节点内四大解耦运行平面、O(1) 币对倒排索引裁剪率、洪峰背压旧行情合并数、单策略崩溃沙箱与异步 WAL 落盘流水线。'
-    },
-    // ================= 系统管理后台 (/admin · 15 个二级菜单页面) =================
     'adm-wizard': {
         path: '系统管理后台 / 快速开始 / 新手配置向导',
         title: '新手配置向导',
@@ -272,56 +176,6 @@ const ADMIN_PAGE_META = {
 };
 
 const ADMIN_PAGE_META_EN = {
-    'desk-overview': {
-        path: 'Observation Desk / Overview & Signals / PnL Overview',
-        title: 'Real-Time PnL Overview',
-        desc: 'Unified view of Protected Total NAV, net realized profit after dual-leg fees, active strategy instances, and live executable arbitrage signals.'
-    },
-    'desk-opportunities': {
-        path: 'Observation Desk / Overview & Signals / Live Opportunities',
-        title: 'Live Arbitrage Opportunities',
-        desc: 'Real-time profitable signals after deducting dual-leg exchange fees and L2 orderbook slippage, filterable by strategy archetype and pair.'
-    },
-    'desk-market': {
-        path: 'Observation Desk / Market & Feeds / Orderbooks & Funding',
-        title: 'Multi-Exchange Orderbooks & Funding Rates',
-        desc: 'Compare live Spot & Perpetual orderbook depth across Binance, OKX, and Bybit, highlighting Cash & Carry yields above 25% APR.'
-    },
-    'desk-ws': {
-        path: 'Observation Desk / Market & Feeds / WS Connections',
-        title: 'WebSocket Shards & Bandwidth Governor',
-        desc: 'Monitor per-exchange WebSocket connection shards; idle pairs are automatically unsubscribed to save bandwidth and prevent IP bans.'
-    },
-    'desk-derivatives': {
-        path: 'Observation Desk / Positions & Trades / Hedged Positions',
-        title: 'Delta-Neutral Hedged Positions',
-        desc: 'Track Long-Spot + Short-1x-Perp positions, liquidation safety buffers, 5-level ADL queue indicators, and settled funding yield.'
-    },
-    'desk-oms': {
-        path: 'Observation Desk / Positions & Trades / Trade Blotter & Dust',
-        title: 'Execution Blotter & Residual Dust Sweeper',
-        desc: 'Audit dual-leg fills and automatic single-leg unwinds, export CSV blotters, and sweep fractional coin dust back into USDT.'
-    },
-    'desk-waterfall': {
-        path: 'Observation Desk / Analytics & Safety / PnL Breakdown',
-        title: 'PnL Waterfall Attribution & Alpha Decay',
-        desc: 'Decompose gross spread, funding yield, and Maker rebates against Taker fees & slippage, plus 50ms/150ms spread survival benchmarks.'
-    },
-    'desk-shields': {
-        path: 'Observation Desk / Analytics & Safety / Safety Shields & Alerts',
-        title: 'Black-Swan Defense Shields & Alert Center',
-        desc: '24/7 active guards against suspended-wallet fake-spread traps, stablecoin depegs, and single-venue outages, plus risk rejection logs.'
-    },
-    'desk-fleet': {
-        path: 'Observation Desk / Analytics & Safety / Execution Worker Fleet',
-        title: 'v3.0 Distributed Execution Worker Fleet & Fencing Leases',
-        desc: 'Read-only Desk-API telemetry of registered arb-worker nodes across regions, venue RTT probes, split-brain fencing epochs, sliced risk quotas, and failover audit events.'
-    },
-    'desk-cluster': {
-        path: 'Observation Desk / Analytics & Safety / Intra-Node Shards & Load',
-        title: 'Intra-Node Multi-Core Shards & Concurrency Telemetry',
-        desc: 'Monitor per-worker decoupled runtime planes, O(1) inverted symbol index pruning, latest-tick conflation backpressure, strategy sandboxes, and async WAL pipelines.'
-    },
     'adm-wizard': {
         path: 'Admin Backend / Quick Start / Setup Guide',
         title: '3-Step Onboarding Setup Guide',
@@ -401,23 +255,6 @@ const ADMIN_PAGE_META_EN = {
 
 const I18N = {
     zh: {
-        brand_sub: '分布式集群量化套利平台',
-        portal_desk: '实时观测端',
-        portal_admin: '系统管理后台',
-        dg_overview: '总览与机会',
-        d_overview: '实时收益总览',
-        d_opps: '实时套利机会',
-        dg_market: '行情与连接',
-        d_market: '实时盘口与费率',
-        d_ws: '行情连接与流量',
-        dg_trade: '持仓与成交',
-        d_deriv: '期现对冲持仓',
-        d_oms: '成交记录与碎币',
-        dg_analytics: '收益与安全',
-        d_waterfall: '收益构成分析',
-        d_shields: '安全保护与告警',
-        d_fleet: '执行节点集群拓扑',
-        d_cluster: '单节点分片与并发',
         g_start: '快速开始',
         m_wizard: '新手配置向导',
         g_ex: '交易所与行情',
@@ -441,23 +278,6 @@ const I18N = {
         m_system: '配置备份与操作日志'
     },
     en: {
-        brand_sub: 'Distributed Multi-CEX Arbitrage OS',
-        portal_desk: 'Observation Desk',
-        portal_admin: 'Admin Backend',
-        dg_overview: 'Overview & Signals',
-        d_overview: 'PnL Overview',
-        d_opps: 'Live Opportunities',
-        dg_market: 'Market & Feeds',
-        d_market: 'Orderbooks & Funding',
-        d_ws: 'WS Connections',
-        dg_trade: 'Positions & Trades',
-        d_deriv: 'Hedged Positions',
-        d_oms: 'Trade Blotter & Dust',
-        dg_analytics: 'Analytics & Safety',
-        d_waterfall: 'PnL Breakdown',
-        d_shields: 'Safety Shields & Alerts',
-        d_fleet: 'Worker Fleet Topology',
-        d_cluster: 'Intra-Node Shards',
         g_start: 'Quick Start',
         m_wizard: 'Setup Guide',
         g_ex: 'Exchanges & Market Data',
@@ -835,31 +655,380 @@ function showToast(msg, isError = false) {
     setTimeout(() => { el.className = 'toast'; }, 3500);
 }
 
-async function apiFetch(url, options = {}) {
-    const headers = Object.assign({
-        'Content-Type': 'application/json',
-        'X-Simulated-Role': simulatedRole,
-        'X-Admin-Actor': simulatedRole
-    }, options.headers || {});
+function roleDisplayLabel(role) {
+    const map = isEn() ? {
+        super_admin: 'SuperAdmin',
+        risk_officer: 'RiskOfficer',
+        quant_operator: 'QuantOperator',
+        viewer: 'Viewer (Desk Only)'
+    } : {
+        super_admin: '超级管理员',
+        risk_officer: '风控总监',
+        quant_operator: '交易操作员',
+        viewer: '只读观察员'
+    };
+    return map[role] || role;
+}
 
-    const targetUrl = resolveBackendApiUrl(url);
-    let res;
-    try {
-        res = await fetch(targetUrl, Object.assign({}, options, { headers }));
-    } catch (networkErr) {
-        if (!/^https?:\/\//i.test(url) && targetUrl.startsWith(deskApiOrigin) && deskApiOrigin !== adminApiOrigin) {
-            deskApiFallbackToAdmin = true;
-            updateApiOriginBadge();
-            res = await fetch(`${adminApiOrigin}${url}`, Object.assign({}, options, { headers }));
+function showLoginGate(errorMsg = '') {
+    if (wsReconnectTimer) {
+        clearTimeout(wsReconnectTimer);
+        wsReconnectTimer = null;
+    }
+    if (activeWs) {
+        try { activeWs.onclose = null; activeWs.close(); } catch (_) {}
+        activeWs = null;
+    }
+    document.getElementById('app-shell')?.classList.add('hidden');
+    document.getElementById('auth-login-screen')?.classList.remove('hidden');
+    const errBox = document.getElementById('login-error');
+    if (errBox) {
+        if (errorMsg) {
+            errBox.textContent = errorMsg;
+            errBox.classList.remove('hidden');
         } else {
-            throw networkErr;
+            errBox.textContent = '';
+            errBox.classList.add('hidden');
         }
     }
+}
+
+function enterAuthenticatedShell(userObj, permsObj) {
+    currentUser = userObj;
+    currentPermissions = Object.assign({
+        can_access_admin: true,
+        can_manage_accounts_and_users: userObj.role === 'super_admin',
+        can_edit_risk_ceilings: userObj.role === 'super_admin' || userObj.role === 'risk_officer',
+        can_trade_or_edit_strategies: userObj.role !== 'viewer',
+        can_mutate_anything: userObj.role !== 'viewer'
+    }, permsObj || {});
+
+    document.getElementById('auth-login-screen')?.classList.add('hidden');
+    document.getElementById('app-shell')?.classList.remove('hidden');
+    updateAuthProfileChrome();
+    applyRbacUiLocks();
+}
+
+function updateAuthProfileChrome() {
+    if (!currentUser) return;
+    const pill = document.getElementById('auth-user-pill');
+    if (pill) {
+        pill.textContent = `${currentUser.username} · ${roleDisplayLabel(currentUser.role)}`;
+    }
+    const hint = document.getElementById('rbac-hint');
+    if (hint) {
+        const desc = isEn() ? {
+            super_admin: 'Authenticated: SuperAdmin (Full Cluster, AES-256 Vault & RBAC User Control)',
+            risk_officer: 'Authenticated: RiskOfficer (Master Risk Ceilings & Strategy Controls; Vault Locked)',
+            quant_operator: 'Authenticated: QuantOperator (Pairs, Strategies & Fleet Scheduling; Bounded by Ceilings)'
+        } : {
+            super_admin: '已登录身份：超级管理员（拥有全部配置、密钥金库与系统账号管理权限）',
+            risk_officer: '已登录身份：风控总监（可管控最高风控红线与策略；密钥与账号管理已锁定）',
+            quant_operator: '已登录身份：交易操作员（可配置币对、策略与节点调度；最高风控红线与密钥已锁定）'
+        };
+        hint.textContent = desc[currentUser.role] || `${currentUser.username} (${currentUser.role})`;
+    }
+}
+
+function applyRbacUiLocks() {
+    document.querySelectorAll('[data-perm]').forEach(el => {
+        const reqPerm = el.getAttribute('data-perm');
+        let allowed = true;
+        if (reqPerm === 'super_admin') {
+            allowed = Boolean(currentPermissions.can_manage_accounts_and_users);
+        } else if (reqPerm === 'risk_ceiling') {
+            allowed = Boolean(currentPermissions.can_edit_risk_ceilings);
+        } else if (reqPerm === 'strategy_edit') {
+            allowed = Boolean(currentPermissions.can_trade_or_edit_strategies);
+        }
+        el.classList.toggle('rbac-locked', !allowed);
+        if ('disabled' in el) {
+            el.disabled = !allowed;
+        }
+    });
+    ['ceil-order', 'ceil-exp', 'ceil-dd', 'ceil-spread', 'ceil-depeg', 'ceil-vol'].forEach(id => {
+        const input = document.getElementById(id);
+        if (input) input.disabled = !currentPermissions.can_edit_risk_ceilings;
+    });
+}
+
+async function apiFetch(url, options = {}) {
+    const headers = Object.assign({
+        'Content-Type': 'application/json'
+    }, options.headers || {});
+    if (sessionToken) {
+        headers['Authorization'] = `Bearer ${sessionToken}`;
+    }
+
+    const targetUrl = /^https?:\/\//i.test(url) ? url : `${adminApiOrigin}${url}`;
+    const res = await fetch(targetUrl, Object.assign({}, options, { headers }));
     const data = await res.json().catch(() => ({}));
+
+    if (res.status === 401 && !url.endsWith('/api/auth/login')) {
+        sessionToken = '';
+        currentUser = null;
+        localStorage.removeItem(SESSION_STORAGE_KEY);
+        showLoginGate(data.error || t('会话已过期或已被管理员强制下线，请重新登录', 'Session expired or revoked. Please sign in again.'));
+        throw new Error(data.error || 'Unauthorized');
+    }
+
     if (!res.ok || data.ok === false) {
         throw new Error(data.error || data.message || `HTTP Error (${res.status})`);
     }
     return data;
+}
+
+async function submitAdminLogin(ev) {
+    ev.preventDefault();
+    const username = (document.getElementById('login-username')?.value || '').trim();
+    const password = document.getElementById('login-password')?.value || '';
+    const btn = document.getElementById('btn-login-submit');
+    const errBox = document.getElementById('login-error');
+    if (errBox) errBox.classList.add('hidden');
+    if (btn) btn.disabled = true;
+
+    try {
+        const res = await fetch(`${adminApiOrigin}/api/auth/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ username, password })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok || !data.session?.token) {
+            throw new Error(data.error || `Authentication failed (HTTP ${res.status})`);
+        }
+        sessionToken = data.session.token;
+        localStorage.setItem(SESSION_STORAGE_KEY, sessionToken);
+        document.getElementById('login-password').value = '';
+        enterAuthenticatedShell(data.session, data.permissions);
+        await loadInitialAdminState();
+        showToast(t(
+            `欢迎回来，${data.session.display_name}（${roleDisplayLabel(data.session.role)}）`,
+            `Welcome back, ${data.session.display_name} (${roleDisplayLabel(data.session.role)})`
+        ));
+    } catch (err) {
+        if (errBox) {
+            errBox.textContent = err.message;
+            errBox.classList.remove('hidden');
+        }
+    } finally {
+        if (btn) btn.disabled = false;
+    }
+}
+
+async function logoutAdmin() {
+    try {
+        if (sessionToken) {
+            await fetch(`${adminApiOrigin}/api/auth/logout`, {
+                method: 'POST',
+                headers: { 'Authorization': `Bearer ${sessionToken}` }
+            });
+        }
+    } catch (_) {}
+    sessionToken = '';
+    currentUser = null;
+    latestState = null;
+    localStorage.removeItem(SESSION_STORAGE_KEY);
+    showLoginGate();
+    showToast(t('已安全退出系统管理后台', 'Signed out of Admin Console'));
+}
+
+function openChangePasswordModal() {
+    document.getElementById('chg-old-pwd').value = '';
+    document.getElementById('chg-new-pwd').value = '';
+    openModal('modal-change-pwd');
+}
+
+async function submitOwnPasswordChange() {
+    try {
+        const current_password = document.getElementById('chg-old-pwd').value;
+        const new_password = document.getElementById('chg-new-pwd').value;
+        const r = await apiFetch('/api/auth/change-password', {
+            method: 'POST',
+            body: JSON.stringify({ current_password, new_password })
+        });
+        closeModal('modal-change-pwd');
+        showToast(r.message || t('密码修改成功', 'Password updated successfully'));
+    } catch (e) {
+        showToast(e.message, true);
+    }
+}
+
+function openUserModal(usernameOrNull) {
+    const existing = usernameOrNull ? usersDirectoryCache.find(u => u.username === usernameOrNull) : null;
+    document.getElementById('usr-edit-mode').value = existing ? 'edit' : 'create';
+    document.getElementById('modal-user-title').textContent = existing
+        ? t(`编辑系统账号：${existing.username}`, `Edit Operator Account: ${existing.username}`)
+        : t('新增系统账号', 'Create System Account');
+    const uInput = document.getElementById('usr-username');
+    uInput.value = existing ? existing.username : '';
+    uInput.disabled = Boolean(existing);
+    document.getElementById('usr-display').value = existing ? existing.display_name : '';
+    document.getElementById('usr-role').value = existing ? existing.role : 'quant_operator';
+    document.getElementById('usr-password').value = '';
+    document.getElementById('usr-pwd-label').textContent = existing
+        ? t('重置密码（留空则保持原密码不变）', 'New Password (leave blank to keep existing)')
+        : t('初始登录密码（必填，至少 6 位）', 'Initial Password (required, min 6 chars)');
+    document.getElementById('usr-enabled').checked = existing ? Boolean(existing.enabled) : true;
+    openModal('modal-user');
+}
+
+async function saveUserModal() {
+    try {
+        const mode = document.getElementById('usr-edit-mode').value;
+        const username = document.getElementById('usr-username').value.trim();
+        const display_name = document.getElementById('usr-display').value.trim();
+        const role = document.getElementById('usr-role').value;
+        const pwdRaw = document.getElementById('usr-password').value;
+        const enabled = document.getElementById('usr-enabled').checked;
+
+        if (!username) throw new Error(t('请填写登录账号名', 'Username is required'));
+        if (mode === 'create' && (!pwdRaw || pwdRaw.length < 6)) {
+            throw new Error(t('新建账号密码至少需要 6 位字符', 'Initial password must be at least 6 characters'));
+        }
+
+        const payload = {
+            username,
+            display_name: display_name || username,
+            role,
+            password: pwdRaw ? pwdRaw : null,
+            enabled
+        };
+        const r = await apiFetch('/api/admin/users', {
+            method: 'POST',
+            body: JSON.stringify(payload)
+        });
+        closeModal('modal-user');
+        renderUsersAndSessions(r.users || [], r.sessions || []);
+        showToast(t(`系统账号 ${username} 已保存生效`, `Account '${username}' saved`));
+    } catch (e) {
+        showToast(e.message, true);
+    }
+}
+
+async function toggleUserEnabledQuick(username, nextEnabled) {
+    const existing = usersDirectoryCache.find(u => u.username === username);
+    if (!existing) return;
+    try {
+        const r = await apiFetch('/api/admin/users', {
+            method: 'POST',
+            body: JSON.stringify({
+                username: existing.username,
+                display_name: existing.display_name,
+                role: existing.role,
+                password: null,
+                enabled: nextEnabled
+            })
+        });
+        renderUsersAndSessions(r.users || [], r.sessions || []);
+        showToast(nextEnabled
+            ? t(`已恢复启用账号 ${username}`, `Re-enabled account '${username}'`)
+            : t(`已禁用账号 ${username} 并吊销其所有在线会话`, `Disabled '${username}' and revoked active sessions`));
+    } catch (e) {
+        showToast(e.message, true);
+    }
+}
+
+function openResetPasswordModal(username) {
+    document.getElementById('rst-username').value = username;
+    document.getElementById('rst-new-pwd').value = '';
+    document.getElementById('modal-reset-pwd-title').textContent = t(
+        `重置密码：${username}`,
+        `Reset Password: ${username}`
+    );
+    openModal('modal-reset-pwd');
+}
+
+async function submitAdminResetPassword() {
+    try {
+        const username = document.getElementById('rst-username').value;
+        const new_password = document.getElementById('rst-new-pwd').value;
+        const r = await apiFetch(`/api/admin/users/${encodeURIComponent(username)}/reset-password`, {
+            method: 'POST',
+            body: JSON.stringify({ new_password })
+        });
+        closeModal('modal-reset-pwd');
+        await refreshAdminExtras();
+        showToast(r.message || t('密码已重置', 'Password reset complete'));
+    } catch (e) {
+        showToast(e.message, true);
+    }
+}
+
+async function deleteUserAccount(username) {
+    if (!window.confirm(t(`确定要永久删除账号 ${username} 吗？`, `Permanently delete account '${username}'?`))) {
+        return;
+    }
+    try {
+        const r = await apiFetch(`/api/admin/users/${encodeURIComponent(username)}`, {
+            method: 'DELETE'
+        });
+        renderUsersAndSessions(r.users || [], r.sessions || []);
+        showToast(t(`已删除账号 ${username}`, `Deleted account '${username}'`));
+    } catch (e) {
+        showToast(e.message, true);
+    }
+}
+
+async function forceRevokeSession(sessionId) {
+    try {
+        const r = await apiFetch(`/api/admin/sessions/${encodeURIComponent(sessionId)}`, {
+            method: 'DELETE'
+        });
+        renderUsersAndSessions(usersDirectoryCache, r.sessions || []);
+        showToast(t(`会话 ${sessionId} 已被强制下线`, `Revoked session ${sessionId}`));
+    } catch (e) {
+        showToast(e.message, true);
+    }
+}
+
+function renderUsersAndSessions(users, sessions) {
+    usersDirectoryCache = users || [];
+    const canManage = Boolean(currentPermissions.can_manage_accounts_and_users);
+
+    setHtml('users-tbody', usersDirectoryCache.map(u => {
+        const scopeBadge = u.role === 'viewer'
+            ? `<span class="tag tag-warning">${t('仅独立观测台 (:3001)', 'Desk-Web (:3001) Only')}</span>`
+            : `<span class="tag tag-positive">${t('管理后台 (:3000) + 观测台 (:3001)', 'Admin (:3000) + Desk (:3001)')}</span>`;
+        const lastLoginTxt = u.last_login_ms ? fmtTime(u.last_login_ms) : t('尚未登录', 'Never');
+        const isSelf = currentUser && currentUser.username === u.username;
+        const ops = canManage ? `
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button class="btn btn-xs" onclick="openUserModal('${u.username}')">${t('编辑', 'Edit')}</button>
+                <button class="btn btn-xs" onclick="openResetPasswordModal('${u.username}')">${t('重置密码', 'Reset Pwd')}</button>
+                ${!isSelf ? `<button class="btn btn-xs ${u.enabled ? 'btn-danger' : 'btn-admin'}" onclick="toggleUserEnabledQuick('${u.username}', ${!u.enabled})">${u.enabled ? t('禁用', 'Disable') : t('启用', 'Enable')}</button>` : ''}
+                ${!isSelf ? `<button class="btn btn-xs btn-danger" onclick="deleteUserAccount('${u.username}')">${t('删除', 'Delete')}</button>` : ''}
+            </div>
+        ` : `<span class="muted">${t('需超级管理员权限', 'SuperAdmin Only')}</span>`;
+
+        return `<tr>
+            <td class="mono"><strong>${u.username}</strong> ${isSelf ? `<span class="tag tag-cyan">${t('当前登录', 'You')}</span>` : ''}</td>
+            <td>${u.display_name}</td>
+            <td><span class="tag tag-cyan">${roleDisplayLabel(u.role)}</span></td>
+            <td>${scopeBadge}</td>
+            <td class="mono muted">${lastLoginTxt}</td>
+            <td><span class="tag ${u.enabled ? 'tag-positive' : 'tag-negative'}">${u.enabled ? t('正常启用', 'Active') : t('已停用封禁', 'Disabled')}</span></td>
+            <td>${ops}</td>
+        </tr>`;
+    }).join(''));
+
+    setHtml('sessions-tbody', (sessions || []).map(s => {
+        const isCurrent = currentUser && currentUser.session_id === s.session_id;
+        const kickBtn = canManage
+            ? (isCurrent
+                ? `<span class="muted">${t('当前本机会话', 'Current Session')}</span>`
+                : `<button class="btn btn-xs btn-danger" onclick="forceRevokeSession('${s.session_id}')">${t('强制踢下线', 'Force Sign-Out')}</button>`)
+            : `<span class="muted">--</span>`;
+        return `<tr>
+            <td class="mono cyan-text">${s.session_id}</td>
+            <td class="mono"><strong>${s.username}</strong> (${s.display_name})</td>
+            <td><span class="tag">${roleDisplayLabel(s.role)}</span></td>
+            <td><span class="tag tag-cyan">${String(s.portal || 'admin').toUpperCase()}</span></td>
+            <td class="mono muted">${fmtTime(s.created_at_ms)}</td>
+            <td class="mono muted">${fmtTime(s.expires_at_ms)}</td>
+            <td>${kickBtn}</td>
+        </tr>`;
+    }).join('') || `<tr><td colspan="7" class="muted">${t('暂无活跃会话', 'No active sessions')}</td></tr>`);
 }
 
 function toggleMenuGroup(groupId) {
@@ -1535,100 +1704,40 @@ function toggleAdminTheme() {
     applyAppearance();
 }
 
-function toggleSimDrawer() {
-    const drawer = document.getElementById('sim-drill-drawer');
-    const btn = document.getElementById('btn-toggle-drills');
-    if (!drawer) return;
-    const willOpen = drawer.classList.contains('hidden');
-    if (willOpen && currentView !== 'desk-overview') {
-        switchView('desk-overview');
-    }
-    drawer.classList.toggle('hidden', !willOpen);
-    if (btn) btn.textContent = willOpen ? t('收起演练工具 ▴', 'Hide Drills ▴') : t('模拟演练工具 ▾', 'Sim Drills ▾');
-}
+// v4.0 Enterprise Auth & Separated Services Static Translation Patch
+Object.assign(STATIC_TEXT_EN, {
+    '独立系统管理与调度后台': 'Standalone Admin & Fleet Console',
+    '独立只读实时观测终端': 'Standalone Read-Only Observation Desk',
+    '登录企业管理后台': 'Sign In to Admin Console',
+    '登录实时观测台': 'Sign In to Observation Desk',
+    '管理员 / 交易员登录账号': 'Operator Username',
+    '观测员 / 审计员登录账号': 'Observer Username',
+    '登录密码': 'Password',
+    '修改密码': 'Change Password',
+    '退出登录': 'Sign Out',
+    '+ 新增系统账号': '+ New Operator Account',
+    '刷新会话': 'Refresh Sessions',
+    '系统账号管理（SQLite 持久化 · PBKDF2-HMAC-SHA256 盐值加密）': 'Operator Directory (SQLite Persisted · PBKDF2-HMAC-SHA256)',
+    '当前在线登录会话监控（支持一键强制踢下线）': 'Active Login Sessions (Real-Time Revocation)',
+    '允许访问的服务端': 'Permitted Services',
+    '最近登录时间': 'Last Login',
+    '会话 ID': 'Session ID',
+    '登录门户': 'Portal',
+    '登录时间': 'Signed In At',
+    '过期时间': 'Expires At',
+    '只读观测隔离实例': 'Isolated Read-Only Instance',
+    'ⓘ 6大策略原理说明': 'ⓘ 6-Strategy Encyclopedia',
+    '导出 Excel / CSV 对账单': 'Export Excel / CSV Blotter',
+    '集群运行实况与模拟盘演练台（无需切出管理后台即可执行演练与日常运维）': 'Live Cluster Health & Paper-Mode Operations Drill Bar'
+});
 
-function setInlineSegActive(containerId, val) {
-    document.querySelectorAll(`#${containerId} .inline-seg-btn`).forEach(b => {
-        b.classList.toggle('active', b.getAttribute('data-val') === val);
-    });
-}
-
-function setOppFilter(val) {
-    oppFilterType = val;
-    setInlineSegActive('seg-opp-filter', val);
-    if (latestState) renderOpportunities(latestState.recent_opportunities, latestState.stats.opportunities_detected);
-}
-
-function setBookFilter(val) {
-    bookFilterType = val;
-    setInlineSegActive('seg-book-filter', val);
-    if (latestState) renderBooksAndFunding(latestState.books, latestState.funding);
-}
-
-function setExecFilter(val) {
-    execFilterType = val;
-    setInlineSegActive('seg-exec-filter', val);
-    if (latestState) renderOmsAndTriangles(latestState.dust, latestState.discovered_triangles, latestState.recent_executions);
-}
-
-function setAttrDim(val) {
-    attrDimFilter = val;
-    setInlineSegActive('seg-attr-dim', val);
-    if (latestState) renderWaterfallAndDecay(latestState.waterfall, latestState.alpha_decay);
-}
-
-function switchPortal(portal) {
-    const prevOrigin = activePortalApiOrigin();
-    currentPortal = portal;
-    updateApiOriginBadge();
-    const shell = document.getElementById('app-shell');
-    const deskNav = document.getElementById('nav-portal-desk');
-    const admNav = document.getElementById('nav-portal-admin');
-    const bDesk = document.getElementById('btn-portal-desk');
-    const bAdm = document.getElementById('btn-portal-admin');
-    const deskActions = document.getElementById('desk-header-actions');
-    const rbacHint = document.getElementById('rbac-hint');
-
-    if (portal === 'admin') {
-        shell.classList.add('admin-mode');
-        deskNav.classList.add('hidden');
-        admNav.classList.remove('hidden');
-        if (deskActions) deskActions.classList.add('hidden');
-        if (rbacHint) rbacHint.classList.remove('hidden');
-        bDesk.className = 'portal-tab';
-        bAdm.className = 'portal-tab active-admin';
-        if (!currentView.startsWith('adm-')) switchView('adm-wizard');
-        else updateAdminHeader(currentView);
-        if (window.history && window.location.pathname !== '/admin') {
-            window.history.replaceState({}, '', '/admin');
-        }
-        refreshAdminExtras();
-    } else {
-        shell.classList.remove('admin-mode');
-        admNav.classList.add('hidden');
-        deskNav.classList.remove('hidden');
-        if (deskActions) deskActions.classList.remove('hidden');
-        if (rbacHint) rbacHint.classList.add('hidden');
-        bAdm.className = 'portal-tab';
-        bDesk.className = 'portal-tab active-desk';
-        if (!currentView.startsWith('desk-')) switchView('desk-overview');
-        else updateAdminHeader(currentView);
-        if (window.history && window.location.pathname !== '/desk') {
-            window.history.replaceState({}, '', '/desk');
-        }
-    }
-
-    if (activeWs && activePortalApiOrigin() !== prevOrigin) {
-        try { activeWs.close(); } catch (_) {}
-    }
-}
 
 function updateAdminHeader(viewId) {
     const meta = (isEn() ? ADMIN_PAGE_META_EN : ADMIN_PAGE_META)[viewId] || ADMIN_PAGE_META[viewId];
     if (!meta) return;
-    document.getElementById('adm-breadcrumb-path').textContent = meta.path;
-    document.getElementById('adm-page-title').textContent = meta.title;
-    document.getElementById('adm-page-desc').textContent = meta.desc;
+    setText('adm-breadcrumb-path', meta.path);
+    setText('adm-page-title', meta.title);
+    setText('adm-page-desc', meta.desc);
 }
 
 const ADMIN_EXTRAS_VIEWS = new Set([
@@ -1655,9 +1764,10 @@ function switchView(viewId) {
     if (latestState) {
         renderActiveView(latestState);
     }
-    if (ADMIN_EXTRAS_VIEWS.has(viewId)) {
+    if (sessionToken && ADMIN_EXTRAS_VIEWS.has(viewId)) {
         refreshAdminExtras();
     }
+    applyRbacUiLocks();
 }
 
 function updateWsBadgeText() {
@@ -1678,7 +1788,7 @@ function toggleLanguage() {
     applyLanguage();
     ensureLatestStateParsed();
     if (latestState) renderDashboard(latestState);
-    if (currentPortal === 'admin') refreshAdminExtras();
+    if (sessionToken) refreshAdminExtras();
 }
 
 function applyLanguage() {
@@ -1690,53 +1800,13 @@ function applyLanguage() {
     applyStaticDomTranslation();
     applyAppearance();
     updateAdminHeader(currentView);
-    updateRbacHint();
+    updateAuthProfileChrome();
     updateWsBadgeText();
-    const drawer = document.getElementById('sim-drill-drawer');
-    const drillBtn = document.getElementById('btn-toggle-drills');
-    if (drawer && drillBtn) {
-        const isOpen = !drawer.classList.contains('hidden');
-        drillBtn.textContent = isOpen ? t('收起演练工具 ▴', 'Hide Drills ▴') : t('模拟演练工具 ▾', 'Sim Drills ▾');
-    }
     const guideModal = document.getElementById('modal-strategy-guide');
     if (guideModal && guideModal.classList.contains('open')) {
         updateGuideModalHeaderTitle();
         renderModalStrategyGuide(activeGuideArch);
     }
-}
-
-function changeSimulatedRole(role) {
-    simulatedRole = role;
-    localStorage.setItem('arb_role', role);
-    updateRbacHint();
-    const names = isEn() ? {
-        super_admin: 'SuperAdmin (Full Control)',
-        risk_officer: 'RiskOfficer (Master Ceilings)',
-        quant_operator: 'QuantOperator (Bounded by Ceilings)',
-        viewer: 'Viewer (Read-Only)'
-    } : {
-        super_admin: '超级管理员 (全部权限)',
-        risk_officer: '风控总监 (可改最高风控红线)',
-        quant_operator: '交易操作员 (不可突破风控红线)',
-        viewer: '只读观察员 (禁止任何修改)'
-    };
-    showToast(t(`已切换当前操作身份为：${names[role] || role}`, `Switched active RBAC role to: ${names[role] || role}`));
-}
-
-function updateRbacHint() {
-    const labels = isEn() ? {
-        super_admin: 'Active Role: SuperAdmin (Full Configuration & AES-256-GCM Vault Access)',
-        risk_officer: 'Active Role: RiskOfficer (Governs Master Risk Ceilings; Vault Secrets Denied)',
-        quant_operator: 'Active Role: QuantOperator (Pairs & Strategies Only; Bounded by Risk Ceilings)',
-        viewer: 'Active Role: Viewer (Read-Only Audit Access; All Mutations Return HTTP 403)'
-    } : {
-        super_admin: '当前权限：超级管理员（可配置全部菜单与 API 密钥）',
-        risk_officer: '当前权限：风控总监（可设置最高风控红线，不可改 API 私钥）',
-        quant_operator: '当前权限：交易操作员（可配置币对与策略，不可突破风控红线）',
-        viewer: '当前权限：只读观察员（仅允许浏览，点击任何保存按钮将被拒绝）'
-    };
-    const el = document.getElementById('rbac-hint');
-    if (el) el.textContent = labels[simulatedRole] || labels.super_admin;
 }
 
 function fmtTime(ms) {
@@ -1818,27 +1888,26 @@ function renderGlobalChrome(s) {
         ? t('行情: 纯实盘WS', 'Feed: Live WS')
         : t('行情: 实盘优先自动混合', 'Feed: Hybrid Live WS'));
     setText('btn-pause', st.engine_paused
-        ? t('恢复自动下单', 'Resume Auto-Exec')
+        ? t('恢复集群下单', 'Resume Cluster Exec')
         : t('暂停自动下单', 'Pause Auto-Exec'));
 
-    setText('badge-opps', st.opportunities_detected);
-    setText('badge-topics', s.subscriptions.active_topics_count);
-    setText('badge-positions', st.open_positions_count);
-    setText('badge-execs', s.recent_executions.length);
-    setText('badge-accounts', s.accounts.length);
-    setText('badge-instances', s.instances.length);
-    if (s.cluster) {
-        setText('badge-shards', s.cluster.worker_shards_count);
-    }
+    setText('badge-accounts', (s.accounts || []).length);
+    setText('badge-instances', (s.instances || []).length);
     if (s.fleet) {
-        setText('badge-workers', s.fleet.online_workers_count);
         setText('badge-adm-workers', s.fleet.online_workers_count);
     }
 
-    setText('badge-alerts', st.unacknowledged_alerts_count);
-    setClass('badge-alerts', st.unacknowledged_alerts_count > 0 ? 'nav-count alert' : 'nav-count');
+    // Executive overview KPIs on view-adm-wizard
+    const onlineWorkers = s.fleet?.online_workers_count ?? 0;
+    const navVal = s.treasury?.protected_total_nav_usd ?? 0;
+    const pnlNum = Number(st.net_realized_pnl_usd || 0);
+    setText('adm-ov-workers', t(`${onlineWorkers} 台在线`, `${onlineWorkers} Online`));
+    setText('adm-ov-nav', `$${fmtNum(navVal, 2)}`);
+    setText('adm-ov-pnl', `${pnlNum >= 0 ? '+' : ''}$${fmtNum(pnlNum, 4)}`);
+    setClass('adm-ov-pnl', `mono ${pnlNum >= 0 ? 'pos' : 'neg'}`);
+    setText('adm-ov-pos', `${st.trades_filled} / ${st.open_positions_count} / ${st.unacknowledged_alerts_count}`);
 
-    setHtml('gateway-pills', s.venue_health.map(v => {
+    setHtml('gateway-pills', (s.venue_health || []).map(v => {
         const isolated = (rk.isolated_venues || []).includes(v.exchange);
         const cls = isolated ? 'tag-negative' : (v.status === 'LIVE_WS' ? 'tag-positive' : 'tag-warning');
         const label = isolated
@@ -1847,146 +1916,45 @@ function renderGlobalChrome(s) {
         return `<span class="tag ${cls}">${v.exchange.toUpperCase()}: ${label}</span>`;
     }).join(''));
 
-    setText('peg-strip', `USDC: ${rk.usdc_usdt_peg} · FDUSD: ${rk.fdusd_usdt_peg} (${rk.stablecoin_peg_healthy ? t('锚定正常', 'Peg Healthy') : t('脱锚警报!', 'DEPEG ALERT!')})`);
-    setClass('peg-strip', rk.stablecoin_peg_healthy ? 'tag tag-positive' : 'tag tag-negative');
-
     const cb = document.getElementById('cb-banner');
     if (cb) {
         if (rk.circuit_breaker_active) {
-            if (!cb.classList.contains('visible')) cb.classList.add('visible');
+            cb.classList.add('visible');
             setText('cb-reason', `${t('紧急风控停机中：', 'Circuit Breaker Active: ')}${rk.circuit_breaker_reason || t('手动停机', 'Manual Trip')}`);
-        } else if (cb.classList.contains('visible')) {
+        } else {
             cb.classList.remove('visible');
         }
     }
 }
 
-function renderOverviewKpis(s) {
-    const st = s.stats;
-    const rk = s.risk;
-    const tr = s.treasury;
-
-    setText('kpi-nav', `$${fmtNum(tr.total_protected_nav_usd, 2)}`);
-    setText('kpi-inflight', t(
-        `账户余额: $${fmtNum(tr.wallet_equity_usd, 0)} · 提币在途: $${fmtNum(tr.in_flight_usd, 0)}`,
-        `Wallet Equity: $${fmtNum(tr.wallet_equity_usd, 0)} · In-Flight: $${fmtNum(tr.in_flight_usd, 0)}`
-    ));
-
-    const pnlVal = Number(st.cumulative_pnl_usd);
-    setText('kpi-pnl', `${pnlVal >= 0 ? '+' : ''}$${fmtNum(pnlVal, 4)}`);
-    setClass('kpi-pnl', `kpi-value ${pnlVal >= 0 ? 'pos' : 'neg'}`);
-    setText('kpi-fees', t(
-        `累计交易手续费: $${fmtNum(st.cumulative_fees_usd, 4)}`,
-        `Cumulative Exchange Fees: $${fmtNum(st.cumulative_fees_usd, 4)}`
-    ));
-
-    setText('kpi-winrate', `${st.win_rate_pct}%`);
-    setText('kpi-pf', t(
-        `盈亏比: ${st.profit_factor} · 理论利润捕获率: ${st.edge_capture_ratio_pct}%`,
-        `Profit Factor: ${st.profit_factor} · Edge Capture: ${st.edge_capture_ratio_pct}%`
-    ));
-
-    const survPct = Math.max(0, Math.min(100, Number(s.alpha_decay.survival_rate_50ms_pct || 0)));
-    setText('kpi-decay', `${s.alpha_decay.survival_rate_50ms_pct}%`);
-    setText('kpi-decay-sub', t(
-        `50毫秒后平均滑落: ${s.alpha_decay.avg_decay_50ms_bps} bps`,
-        `Avg 50ms Spread Decay: ${s.alpha_decay.avg_decay_50ms_bps} bps`
-    ));
-    const barSurv = document.getElementById('bar-survival');
-    if (barSurv) {
-        const w = `${survPct}%`;
-        if (barSurv.style.width !== w) barSurv.style.width = w;
-        setClass(barSurv, `progress-fill ${survPct >= 75 ? 'green' : (survPct >= 45 ? 'amber' : 'red')}`);
-    }
-
-    setText('kpi-fills', `${st.trades_filled} / ${st.trades_rolled_back}`);
-    setText('kpi-lat', t(
-        `平均双边执行耗时: ${st.avg_latency_us} 微秒`,
-        `Avg Dual-Leg Execution: ${st.avg_latency_us} µs`
-    ));
-
-    const ddVal = Number(st.max_drawdown_usd || 0);
-    const ddCap = Math.max(1, Number(rk.master_ceiling.ceiling_max_daily_drawdown_usd || 500));
-    const ddPct = Math.min(100, Math.max(2, (ddVal / ddCap) * 100));
-    setText('kpi-dd', `$${fmtNum(ddVal, 2)}`);
-    setText('kpi-dd-cap', t(
-        `每日最高亏损停机红线: $${fmtNum(ddCap, 0)}`,
-        `Daily Drawdown Kill-Switch Cap: $${fmtNum(ddCap, 0)}`
-    ));
-    const barDd = document.getElementById('bar-drawdown');
-    if (barDd) {
-        const w = `${ddPct.toFixed(1)}%`;
-        if (barDd.style.width !== w) barDd.style.width = w;
-        setClass(barDd, `progress-fill ${ddPct < 50 ? 'green' : (ddPct < 80 ? 'amber' : 'red')}`);
-    }
-    setText('tag-dd-safe', ddPct < 50
-        ? t('水位安全', 'Buffer Safe')
-        : (ddPct < 80 ? t('接近警戒', 'Warning') : t('濒临停机', 'Near Limit')));
-    setClass('tag-dd-safe', `tag ${ddPct < 50 ? 'tag-positive' : (ddPct < 80 ? 'tag-warning' : 'tag-negative')}`);
-}
-
-// Render ONLY the currently visible view-pane instead of rebuilding all 25 hidden pages
 function renderActiveView(s) {
-    const st = s.stats;
     switch (currentView) {
-        case 'desk-overview':
-            renderOverviewKpis(s);
-            renderPnlSvg(s.pnl_curve);
-            renderDeskInstances(s.instances);
-            renderOpportunitiesPreview(s.recent_opportunities, st.opportunities_detected);
-            break;
-        case 'desk-opportunities':
-            renderOpportunities(s.recent_opportunities, st.opportunities_detected);
-            break;
-        case 'desk-market':
-            renderBooksAndFunding(s.books, s.funding);
-            break;
-        case 'desk-ws':
-            renderWsShards(s.subscriptions);
-            break;
-        case 'desk-derivatives':
-            renderPositions(s.positions);
-            break;
-        case 'desk-oms':
-            renderOmsAndTriangles(s.dust, s.discovered_triangles, s.recent_executions);
-            break;
-        case 'desk-waterfall':
-            renderWaterfallAndDecay(s.waterfall, s.alpha_decay);
-            break;
-        case 'desk-shields':
-            renderShieldsAndAlerts(s.risk, s.alerts);
-            break;
-        case 'desk-fleet':
-            renderDeskFleetView(s.fleet);
-            break;
-        case 'desk-cluster':
-            renderDeskClusterView(s.cluster);
-            break;
         case 'adm-accounts':
-            renderAccountsTable(s.accounts);
+            renderAccountsTable(s.accounts || []);
             break;
         case 'adm-rules':
-            renderRulesTable(s.rules);
+            renderRulesTable(s.rules || []);
             break;
         case 'adm-subscriptions':
-            renderSubscriptionTopics(s.subscriptions);
+            renderSubscriptionTopics(s.subscriptions || {});
             break;
         case 'adm-instances':
-            renderAdminInstances(s.instances);
+            renderAdminInstances(s.instances || []);
             break;
         case 'adm-treasury':
         case 'adm-hedge':
-            renderTreasuryView(s.treasury);
+            if (s.treasury) renderTreasuryView(s.treasury);
             break;
         case 'adm-fleet':
-            renderAdminFleetView(s.fleet);
+            if (s.fleet) renderAdminFleetView(s.fleet);
             break;
         case 'adm-cluster':
-            renderAdminClusterView(s.cluster);
+            if (s.cluster) renderAdminClusterView(s.cluster);
             break;
         default:
             break;
     }
+    applyRbacUiLocks();
 }
 
 function renderDashboard(s) {
@@ -1994,352 +1962,6 @@ function renderDashboard(s) {
     renderGlobalChrome(s);
     renderActiveView(s);
 }
-
-function renderPnlSvg(curve) {
-    if (!curve || curve.length === 0) return;
-    setText('chart-meta', t(`${curve.length} 个采样点`, `${curve.length} Samples`));
-    const vals = curve.map(p => Number(p.cumulative_pnl_usd));
-    const minV = Math.min(0, ...vals);
-    const maxV = Math.max(0.05, ...vals);
-    setText('chart-range-meta', t(
-        `区间: $${fmtNum(minV, 2)} ~ +$${fmtNum(maxV, 2)}`,
-        `Range: $${fmtNum(minV, 2)} ~ +$${fmtNum(maxV, 2)}`
-    ));
-    const span = (maxV - minV) || 1;
-    const W = 640, H = 165;
-    const pts = vals.map((v, idx) => {
-        const x = curve.length === 1 ? W : (idx / (curve.length - 1)) * W;
-        const y = H - ((v - minV) / span) * (H - 22) - 10;
-        return `${x.toFixed(1)},${y.toFixed(1)}`;
-    });
-    const dLine = `M ${pts.join(' L ')}`;
-    const lineEl = document.getElementById('pnl-line');
-    if (lineEl && lineEl._prevD !== dLine) {
-        lineEl._prevD = dLine;
-        lineEl.setAttribute('d', dLine);
-        const areaEl = document.getElementById('pnl-area');
-        if (areaEl) areaEl.setAttribute('d', `M 0,${H} L ${pts.join(' L ')} L ${W},${H} Z`);
-    }
-}
-
-function renderDeskInstances(instances) {
-    setHtml('desk-instances-tbody', instances.map(i => {
-        const stCls = i.stage === 'production_live' ? 'tag-positive' : (i.stage === 'shadow_paper' ? 'tag-cyan' : 'tag-warning');
-        const pnl = Number(i.realized_pnl_usd);
-        const safeName = localizeName(i.name).replace(/'/g, '');
-        return `<tr>
-            <td>
-                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                    <strong>${localizeName(i.name)}</strong>
-                    <button class="tip-pill-btn" onclick="openStrategyGuideModal('${i.archetype}', '${safeName}')">${t('ⓘ 原理', 'ⓘ Guide')}</button>
-                </div>
-                <div class="muted">${depthLabel(i.depth_tier)} · ${i.symbols.join(', ')}</div>
-            </td>
-            <td><span class="tag ${stCls}">${stageLabel(i.stage)}</span></td>
-            <td class="num">${i.trades_count} / ${i.shadow_signals_count}</td>
-            <td class="num ${pnl >= 0 ? 'pos' : 'neg'}"><strong>${pnl >= 0 ? '+' : ''}$${fmtNum(pnl, 4)}</strong></td>
-        </tr>`;
-    }).join(''));
-}
-
-function renderOpportunitiesPreview(opps, total) {
-    setText('opps-overview-meta', t(
-        `累计捕捉 ${total} 次净赚钱信号（已扣双边手续费与深度滑点）`,
-        `${total} net-positive signals captured (after dual-leg fees & L2 VWAP slippage)`
-    ));
-    setHtml('opps-preview-tbody', opps.length ? opps.slice(0, 6).map(o => `<tr>
-        <td class="mono muted">${fmtTime(o.detected_at_ms)}</td>
-        <td><span class="tag ${strategyTagClass(o.strategy)}">${localizeStrategyLabel(o.strategy)}</span></td>
-        <td class="mono">${localizeTradeSummary(o.summary)}</td>
-        <td class="num">${bpsToPctText(o.gross_edge_bps)}</td>
-        <td class="num pos"><strong>+${bpsToPctText(o.net_edge_bps)}</strong></td>
-        <td class="num">$${fmtNum(o.notional_usd, 2)}</td>
-        <td class="num pos"><strong>+$${fmtNum(o.expected_profit_usd, 4)}</strong></td>
-    </tr>`).join('') : `<tr><td colspan="7" class="muted">${t('正在实时扫描各交易所盘口差价与永续合约资金费率...', 'Scanning real-time multi-exchange orderbooks and perpetual funding rates...')}</td></tr>`);
-}
-
-function renderOpportunities(opps, total) {
-    setText('opps-meta', t(`累计捕捉 ${total} 次净赚钱机会`, `${total} Profitable Signals Captured`));
-    const tb = document.getElementById('opps-tbody');
-    if (!tb) return;
-    const q = (document.getElementById('filter-opp-sym')?.value || '').trim().toUpperCase();
-    const filtered = opps.filter(o => {
-        const sKey = String(o.strategy || '').toLowerCase();
-        const typeOk = oppFilterType === 'all' || sKey.includes(oppFilterType);
-        const symOk = !q || String(o.summary || '').toUpperCase().includes(q) || String(o.route_key || '').toUpperCase().includes(q);
-        return typeOk && symOk;
-    });
-
-    if (!filtered.length) {
-        setHtml(tb, `<tr><td colspan="8" class="muted">${t('当前筛选条件下暂无套利信号，可切换筛选标签或点击右上角「模拟触发一条差价信号」。', 'No arbitrage signals match the current filter. Switch filter tabs or click [Inject Spatial Signal].')}</td></tr>`);
-        return;
-    }
-    setHtml(tb, filtered.slice(0, 30).map(o => `<tr>
-        <td class="mono muted">${fmtTime(o.detected_at_ms)}</td>
-        <td><span class="tag ${strategyTagClass(o.strategy)}">${localizeStrategyLabel(o.strategy)}</span></td>
-        <td class="mono">${localizeTradeSummary(o.summary)}</td>
-        <td class="num">${bpsToPctText(o.gross_edge_bps)}</td>
-        <td class="num muted">${o.estimated_fees_bps} bps</td>
-        <td class="num pos"><strong>+${bpsToPctText(o.net_edge_bps)}</strong></td>
-        <td class="num">$${fmtNum(o.notional_usd, 2)}</td>
-        <td class="num pos"><strong>+$${fmtNum(o.expected_profit_usd, 4)}</strong></td>
-    </tr>`).join(''));
-}
-
-function renderWsShards(sub) {
-    setText('ws-kpi-active', t(`${sub.active_topics_count} 个频道`, `${sub.active_topics_count} Topics`));
-    setText('ws-kpi-pruned', t(`${sub.pruned_idle_topics_count} 个频道`, `${sub.pruned_idle_topics_count} Topics`));
-    setText('ws-kpi-saved', `${sub.bandwidth_saved_pct}%`);
-    const barSav = document.getElementById('bar-ws-saved');
-    if (barSav) {
-        const w = `${Math.min(100, Number(sub.bandwidth_saved_pct || 0))}%`;
-        if (barSav.style.width !== w) barSav.style.width = w;
-    }
-    setText('ws-gov-meta', t(
-        `共运行 ${sub.shards.length} 个 WebSocket 连接分片 · 自动限制单连接流数防断线`,
-        `Running ${sub.shards.length} active WS shards · Auto-caps streams per socket`
-    ));
-
-    setHtml('ws-shards-tbody', sub.shards.map(sh => {
-        const pct = Math.min(100, Math.round((sh.stream_count / Math.max(1, sh.max_capacity)) * 100));
-        return `<tr>
-            <td class="mono cyan-text"><strong>${sh.shard_id}</strong></td>
-            <td><span class="tag">${sh.exchange.toUpperCase()}</span></td>
-            <td style="min-width:130px;">
-                <div class="progress-track"><div class="progress-fill ${pct > 80 ? 'amber' : 'green'}" style="width:${pct}%;"></div></div>
-            </td>
-            <td class="num">${sh.stream_count} / ${sh.max_capacity} (${pct}%)</td>
-            <td class="num">${sh.estimated_kbps} kbps</td>
-            <td class="mono muted">${sh.topics.slice(0, 3).join(', ')}${sh.topics.length > 3 ? ' ...' : ''}</td>
-        </tr>`;
-    }).join(''));
-}
-
-function renderBooksAndFunding(books, funding) {
-    const sortedFunding = [...funding].sort((a, b) => Number(b.funding_rate) - Number(a.funding_rate));
-    setHtml('funding-tbody', sortedFunding.map(f => {
-        const bps = (Number(f.funding_rate) * 10000).toFixed(2);
-        const apr = (Number(f.funding_rate) * 3 * 365 * 100).toFixed(1);
-        return `<tr>
-            <td class="mono"><strong>${f.symbol}</strong></td>
-            <td><span class="tag">${f.exchange.toUpperCase()}</span></td>
-            <td class="num ${bps >= 0 ? 'pos' : 'neg'}">${bps >= 0 ? '+' : ''}${bps} bps</td>
-            <td class="num ${apr >= 25 ? 'pos' : ''}"><strong>${apr}%</strong> ${apr >= 25 ? `<span class="tag tag-positive">${t('高息推荐', 'High Yield')}</span>` : ''}</td>
-            <td class="num">$${fmtNum(f.mark_price, 2)}</td>
-            <td><span class="tag ${f.source === 'live_ws' ? 'tag-positive' : ''}">${f.source === 'live_ws' ? t('实盘WS', 'Live WS') : t('模拟行情', 'Sim Feed')}</span></td>
-        </tr>`;
-    }).join(''));
-
-    const q = (document.getElementById('filter-book-sym')?.value || '').trim().toUpperCase();
-    const filteredBooks = books.filter(b => {
-        const instOk = bookFilterType === 'all' || b.instrument === bookFilterType;
-        const symOk = !q || b.symbol.toUpperCase().includes(q) || b.exchange.toUpperCase().includes(q);
-        return instOk && symOk;
-    });
-
-    setHtml('books-tbody', filteredBooks.slice(0, 32).map(b => {
-        const bid = b.bids[0]?.price || 0;
-        const ask = b.asks[0]?.price || 0;
-        const spreadBps = bid > 0 ? (((ask - bid) / bid) * 10000).toFixed(2) : '0.00';
-        const bidDepth = b.bids.reduce((acc, l) => acc + Number(l.price) * Number(l.quantity), 0);
-        const askDepth = b.asks.reduce((acc, l) => acc + Number(l.price) * Number(l.quantity), 0);
-        return `<tr>
-            <td class="mono"><strong>${b.symbol}</strong></td>
-            <td><span class="tag ${b.instrument === 'spot' ? 'tag-cyan' : ''}">${b.instrument === 'spot' ? t('现货', 'Spot') : t('永续合约', 'Perp')}</span></td>
-            <td><strong>${b.exchange.toUpperCase()}</strong></td>
-            <td class="num pos">${bid}</td>
-            <td class="num neg">${ask}</td>
-            <td class="num">${spreadBps} bps</td>
-            <td class="num muted">$${fmtNum(bidDepth, 0)}</td>
-            <td class="num muted">$${fmtNum(askDepth, 0)}</td>
-            <td><span class="tag ${b.source === 'live_ws' ? 'tag-positive' : ''}">${b.source === 'live_ws' ? t('实盘WS', 'Live WS') : t('模拟行情', 'Sim Feed')}</span></td>
-        </tr>`;
-    }).join('') || `<tr><td colspan="9" class="muted">${t('没有匹配的盘口数据', 'No matching orderbooks found')}</td></tr>`);
-}
-
-function renderPositions(positions) {
-    if (!positions.length) {
-        setHtml('positions-tbody', `<tr><td colspan="11" class="muted">${t('当前暂无持仓中的期现对冲仓位；可点击右上角「模拟新建一笔期现仓位」体验收息与风控监控。', 'No open delta-neutral positions. Click [Open Demo Carry Position] above to preview funding accrual & liquidation guards.')}</td></tr>`);
-        return;
-    }
-    setHtml('positions-tbody', positions.map(p => {
-        const dist = Number(p.distance_to_liq_pct);
-        const distCls = dist < 18 ? 'neg' : (dist < 25 ? 'warn-text' : 'pos');
-        const barCls = dist < 18 ? 'red' : (dist < 25 ? 'amber' : 'green');
-        const pnl = Number(p.net_pnl_usd);
-        return `<tr>
-            <td class="mono"><strong>${p.exchange.toUpperCase()} · ${p.symbol}</strong><div class="muted">${t(`每 ${p.funding_interval_hours} 小时结算收息`, `Settles every ${p.funding_interval_hours}h`)}</div></td>
-            <td><span class="tag ${p.status === 'open' ? 'tag-positive' : ''}">${p.status === 'open' ? t('持仓收息中', 'Accruing Yield') : t('已平仓', 'Closed')}</span></td>
-            <td class="num">${p.base_qty} ($${fmtNum(p.notional_usd, 0)})</td>
-            <td class="num">${p.leverage}x / ${p.margin_ratio_pct}%</td>
-            <td style="min-width:125px;">
-                <div class="mono ${distCls}"><strong>${p.distance_to_liq_pct}%</strong></div>
-                <div class="progress-track"><div class="progress-fill ${barCls}" style="width:${Math.min(100, dist * 2)}%;"></div></div>
-            </td>
-            <td>${renderAdlLights(p.adl_lights || 2)}</td>
-            <td class="num">${p.breakeven_days} ${t('天', 'd')}</td>
-            <td class="num pos"><strong>${p.current_apr_pct}%</strong></td>
-            <td class="num pos">+$${fmtNum(p.accrued_funding_usd, 4)}</td>
-            <td class="num ${pnl >= 0 ? 'pos' : 'neg'}"><strong>${pnl >= 0 ? '+' : ''}$${fmtNum(pnl, 4)}</strong></td>
-            <td>${p.status === 'open' ? `<button class="btn btn-xs btn-danger" onclick="closePosition('${p.id}')">${t('双边平仓', 'Dual Unwind')}</button>` : `<span class="muted">${t('已结束', 'Closed')}</span>`}</td>
-        </tr>`;
-    }).join(''));
-}
-
-function renderOmsAndTriangles(dust, triangles, execs) {
-    setHtml('dust-tbody', dust.length ? dust.map(d => `<tr>
-        <td><strong>${d.exchange.toUpperCase()}</strong></td>
-        <td class="mono">${d.asset}</td>
-        <td class="num">${d.dust_qty}</td>
-        <td class="num">$${d.estimated_usd}</td>
-        <td><span class="tag ${d.sweepable ? 'tag-positive' : ''}">${d.sweepable ? t('满$5可换回USDT', 'Ready to Sweep (>= $5)') : t('未满$5累计中', 'Accumulating (< $5)')}</span></td>
-    </tr>`).join('') : `<tr><td colspan="5" class="muted">${t('账户干净，当前没有零散碎币残余', 'Clean ledger — zero fractional coin dust pending')}</td></tr>`);
-
-    setHtml('triangles-tbody', triangles.map(tr => `<tr>
-        <td class="mono cyan-text"><strong>${tr.name}</strong></td>
-        <td><span class="tag">${tr.quote_asset}</span></td>
-        <td class="mono">${tr.leg1_symbol}</td>
-        <td class="mono">${tr.leg2_symbol}</td>
-        <td class="mono">${tr.leg3_symbol}</td>
-    </tr>`).join(''));
-
-    const filteredExecs = execs.filter(e => execFilterType === 'all' || e.status === execFilterType);
-    setHtml('execs-tbody', filteredExecs.length ? filteredExecs.slice(0, 30).map(e => {
-        const pnl = Number(e.realized_pnl_usd);
-        const stCls = e.status === 'filled' ? 'tag-positive' : 'tag-warning';
-        const stText = e.status === 'filled' ? t('双边成功', 'Dual-Leg Filled') : t('单边失败已自动平仓', 'Auto-Unwound');
-        return `<tr>
-            <td class="mono muted">${fmtTime(e.timestamp_ms)}</td>
-            <td><span class="tag ${strategyTagClass(e.strategy)}">${localizeStrategyLabel(e.strategy)}</span></td>
-            <td><span class="tag ${stCls}">${stText}</span></td>
-            <td class="mono">${localizeTradeSummary(e.summary)}</td>
-            <td class="num">$${fmtNum(e.notional_usd, 2)}</td>
-            <td class="num muted">$${fmtNum(e.total_fees_usd, 4)}</td>
-            <td class="num ${pnl >= 0 ? 'pos' : 'neg'}"><strong>${pnl >= 0 ? '+' : ''}$${fmtNum(pnl, 4)}</strong></td>
-            <td class="num muted">${e.total_latency_us} ${t('微秒', 'µs')}</td>
-        </tr>`;
-    }).join('') : `<tr><td colspan="8" class="muted">${t('当前筛选状态下暂无成交记录', 'No execution records match the selected status')}</td></tr>`);
-}
-
-function renderWaterfallAndDecay(wf, decay) {
-    const netVal = Number(wf.net_realized_pnl_usd || 0);
-    setText('wf-net-banner', `${t('最终落袋净利润: ', 'Net Realized Profit: ')}${netVal >= 0 ? '+' : ''}$${fmtNum(netVal, 4)}`);
-    setClass('wf-net-banner', `tag ${netVal >= 0 ? 'tag-positive' : 'tag-negative'}`);
-
-    const incomes = [
-        { label: t('➕ 跨所搬砖与三角毛差价收入', '➕ Gross Spatial & Triangular Spread'), val: Number(wf.gross_spread_usd || 0) },
-        { label: t('➕ 永续合约资金费利息收入', '➕ Perpetual Funding Rate Yield'), val: Number(wf.funding_income_usd || 0) },
-        { label: t('➕ 挂单做市负费率返佣收入', '➕ Passive Maker Fee Rebates'), val: Number(wf.maker_rebates_usd || 0) },
-        { label: t('➕ 期现基差回归贡献', '➕ Spot-Perp Basis Convergence'), val: Number(wf.basis_convergence_usd || 0) }
-    ];
-    const costs = [
-        { label: t('➖ 交易所吃单手续费支出', '➖ Exchange Taker Fees'), val: Math.abs(Number(wf.taker_fees_usd || 0)) },
-        { label: t('➖ 盘口深度滑点损耗', '➖ Orderbook VWAP Slippage'), val: Math.abs(Number(wf.slippage_cost_usd || 0)) },
-        { label: t('➖ 单边失败应急平仓磨损', '➖ Single-Leg Rollback Friction'), val: Math.abs(Number(wf.rollback_friction_usd || 0)) }
-    ];
-    const maxScale = Math.max(0.01, ...incomes.map(i => Math.abs(i.val)), ...costs.map(c => c.val));
-
-    setHtml('wf-income-col', incomes.map(it => {
-        const pct = Math.min(100, Math.round((Math.abs(it.val) / maxScale) * 100));
-        return `<div class="wf-bar-row">
-            <div class="wf-bar-top">
-                <span class="kpi-label">${it.label}</span>
-                <strong class="mono pos">+${fmtNum(it.val, 4)} USD</strong>
-            </div>
-            <div class="progress-track"><div class="progress-fill green" style="width:${pct}%;"></div></div>
-        </div>`;
-    }).join(''));
-
-    setHtml('wf-cost-col', costs.map(it => {
-        const pct = Math.min(100, Math.round((it.val / maxScale) * 100));
-        return `<div class="wf-bar-row">
-            <div class="wf-bar-top">
-                <span class="kpi-label">${it.label}</span>
-                <strong class="mono neg">-${fmtNum(it.val, 4)} USD</strong>
-            </div>
-            <div class="progress-track"><div class="progress-fill red" style="width:${pct}%;"></div></div>
-        </div>`;
-    }).join('') + `<div class="wf-bar-row" style="border-color:var(--apple-blue);">
-        <div class="wf-bar-top">
-            <span class="kpi-label"><strong>${t('〓 扣除全部成本后最终落袋净赚', '〓 Final Net Realized Profit (After All Costs)')}</strong></span>
-            <strong class="mono ${netVal >= 0 ? 'pos' : 'neg'}" style="font-size:16px;">${netVal >= 0 ? '+' : ''}$${fmtNum(netVal, 4)}</strong>
-        </div>
-    </div>`);
-
-    const rows = [];
-    Object.entries(wf.by_strategy || {}).forEach(([k, v]) => rows.push(['按套利策略', t('按套利策略', 'By Strategy'), localizeStrategyLabel(k), v]));
-    Object.entries(wf.by_symbol || {}).forEach(([k, v]) => rows.push(['按交易币对', t('按交易币对', 'By Pair'), k, v]));
-    Object.entries(wf.by_exchange || {}).forEach(([k, v]) => rows.push(['按交易所', t('按交易所', 'By Exchange'), k.toUpperCase(), v]));
-    const filteredRows = rows.filter(r => attrDimFilter === 'all' || r[0] === attrDimFilter);
-
-    setHtml('attribution-tbody', filteredRows.length ? filteredRows.map(([, dimLabel, name, v]) => {
-        const n = Number(v);
-        return `<tr><td><span class="tag">${dimLabel}</span></td><td class="mono"><strong>${name}</strong></td><td class="num ${n >= 0 ? 'pos' : 'neg'}"><strong>${n >= 0 ? '+' : ''}$${fmtNum(n, 4)}</strong></td></tr>`;
-    }).join('') : `<tr><td colspan="3" class="muted">${t('等待成交后自动生成多维收益贡献榜...', 'Waiting for executed trades to populate attribution table...')}</td></tr>`);
-
-    setHtml('decay-tbody', (decay.recent_samples || []).map(s => `<tr>
-        <td class="mono"><strong>${s.route_key}</strong></td>
-        <td class="num pos">+${s.initial_net_edge_bps} bps</td>
-        <td class="num">${s.edge_after_50ms_bps} bps</td>
-        <td class="num muted">${s.edge_after_150ms_bps} bps</td>
-        <td><span class="tag ${s.survived_50ms ? 'tag-positive' : 'tag-negative'}">${s.survived_50ms ? t('来得及吃单', 'Executable @ 50ms') : t('差价已消失', 'Decayed')}</span></td>
-    </tr>`).join('') || `<tr><td colspan="5" class="muted">${t('触发信号后系统会自动实测 50 毫秒与 150 毫秒后的残余利润...', 'Benchmarks residual spread 50ms & 150ms after each detected signal...')}</td></tr>`);
-}
-
-function renderShieldsAndAlerts(rk, alerts) {
-    const shields = [
-        {
-            title: t('1. 防暂停充提假差价保护', '1. Suspended-Wallet Fake-Spread Trap Shield'),
-            status: t('实时保护中', 'Active Guard'),
-            cls: 'tag-positive',
-            desc: t(
-                `当跨所差价异常超过 ${(rk.master_ceiling.max_rational_spread_bps / 100).toFixed(2)}% (${rk.master_ceiling.max_rational_spread_bps} bps) 或检测到充提维护时自动拒单，防低买后提不出币。`,
-                `Automatically blocks spatial entry when cross-venue spread exceeds ${(rk.master_ceiling.max_rational_spread_bps / 100).toFixed(2)}% (${rk.master_ceiling.max_rational_spread_bps} bps) or wallet deposits/withdrawals are offline.`
-            )
-        },
-        {
-            title: t('2. 防稳定币暴跌脱锚保护', '2. Stablecoin Depeg Circuit Breaker'),
-            status: rk.stablecoin_peg_healthy ? t('锚定正常', 'Peg Healthy') : t('已停机保护', 'Halted'),
-            cls: rk.stablecoin_peg_healthy ? 'tag-positive' : 'tag-negative',
-            desc: t(
-                `实时监控 USDC (${rk.usdc_usdt_peg}) 与 FDUSD (${rk.fdusd_usdt_peg})，偏离 $1.00 超过 ${(rk.master_ceiling.max_stablecoin_depeg_bps / 100).toFixed(2)}% 立即熔断。`,
-                `Monitors live USDC (${rk.usdc_usdt_peg}) & FDUSD (${rk.fdusd_usdt_peg}) BBO; trips global breaker if deviation from $1.00 exceeds ${(rk.master_ceiling.max_stablecoin_depeg_bps / 100).toFixed(2)}%.`
-            )
-        },
-        {
-            title: t('3. 单交易所故障独立隔离', '3. Per-Venue Fault Isolation Pod'),
-            status: (rk.isolated_venues || []).length ? `${t('已隔离', 'Isolated')}: ${rk.isolated_venues.join(',')}` : t('三所全部健康', 'All 3 Venues Healthy'),
-            cls: (rk.isolated_venues || []).length ? 'tag-warning' : 'tag-positive',
-            desc: t(
-                '某一家交易所接口卡顿或维护时，仅临时隔离该交易所，其余两家正常交易所继续运行套利。',
-                'Quarantines a degraded exchange independently while allowing healthy venues to continue trading uninterrupted.'
-            )
-        }
-    ];
-    setHtml('shields-grid', shields.map(sh => `<div class="step-card">
-        <div style="display:flex;justify-content:space-between;align-items:center;">
-            <strong>${sh.title}</strong>
-            <span class="tag ${sh.cls}">${sh.status}</span>
-        </div>
-        <span class="muted">${sh.desc}</span>
-    </div>`).join(''));
-
-    setHtml('risk-rejects-tbody', (rk.recent_rejections || []).slice(0, 15).map(r => `<tr>
-        <td class="mono muted">${fmtTime(r.timestamp_ms)}</td>
-        <td><span class="tag ${strategyTagClass(r.strategy)}">${localizeStrategyLabel(r.strategy)}</span></td>
-        <td class="mono">${r.route_key}</td>
-        <td class="neg">${r.reason}</td>
-    </tr>`).join('') || `<tr><td colspan="4" class="muted">${t('当前运行平稳，没有被风控拦截的异常订单', 'System nominal — zero pre-trade risk rejections')}</td></tr>`);
-
-    setHtml('alerts-tbody', (alerts || []).slice(0, 15).map(a => `<tr>
-        <td class="mono muted">${fmtTime(a.timestamp_ms)}</td>
-        <td><span class="tag ${a.severity === 'critical' ? 'tag-negative' : (a.severity === 'warning' ? 'tag-warning' : 'tag-cyan')}">${localizeSeverity(a.severity)}</span></td>
-        <td><strong>${a.title}</strong></td>
-        <td class="muted">${a.message}</td>
-    </tr>`).join('') || `<tr><td colspan="4" class="muted">${t('暂无告警通知', 'No active alerts')}</td></tr>`);
-}
-
-// ================= TRADITIONAL ENTERPRISE ADMIN RENDERERS =================
 
 function renderAccountsTable(accounts) {
     const filterEx = document.getElementById('filter-acc-ex')?.value || 'all';
@@ -2510,6 +2132,7 @@ function renderCatalogTable() {
 }
 
 async function refreshAdminExtras() {
+    if (!sessionToken) return;
     try {
         const [catRes, instRes, verRes, usrRes, audRes, cfgRes] = await Promise.all([
             apiFetch('/api/admin/catalog'),
@@ -2550,7 +2173,7 @@ async function refreshAdminExtras() {
             </div>
             <div style="display:flex;justify-content:space-between;align-items:center;">
                 <span class="muted">${t(`最低净利: ${p.min_net_spread_bps} bps · 默认单笔: $${p.default_notional_usd}`, `Min Edge: ${p.min_net_spread_bps} bps · Default Size: $${p.default_notional_usd}`)}</span>
-                <button class="btn btn-xs btn-admin" onclick="instantiatePreset('${p.template_id}')">${t('一键添加并试跑', 'Instantiate in Shadow')}</button>
+                <button class="btn btn-xs btn-admin" data-perm="strategy_edit" onclick="instantiatePreset('${p.template_id}')">${t('一键添加并试跑', 'Instantiate in Shadow')}</button>
             </div>
         </div>`).join(''));
 
@@ -2559,35 +2182,21 @@ async function refreshAdminExtras() {
             <td class="mono muted">${fmtTime(v.timestamp_ms)}</td>
             <td class="mono">${v.actor}</td>
             <td>${v.note}</td>
-            <td><button class="btn btn-xs btn-admin" onclick="rollbackConfig(${v.version})">${t('恢复此版本', 'Rollback')}</button></td>
+            <td><button class="btn btn-xs btn-admin" data-perm="super_admin" onclick="rollbackConfig(${v.version})">${t('恢复此版本', 'Rollback')}</button></td>
         </tr>`).join(''));
 
-        const roleNames = isEn() ? {
-            super_admin: 'SuperAdmin (Full Control)',
-            risk_officer: 'RiskOfficer',
-            quant_operator: 'QuantOperator',
-            viewer: 'Viewer'
-        } : {
-            super_admin: '超级管理员 (全部权限)',
-            risk_officer: '风控总监',
-            quant_operator: '交易操作员',
-            viewer: '只读观察员'
-        };
-        setHtml('users-tbody', (usrRes.users || []).map(u => `<tr>
-            <td class="mono"><strong>${u.username}</strong></td>
-            <td>${u.display_name}</td>
-            <td><span class="tag tag-cyan">${roleNames[u.role] || u.role}</span></td>
-            <td><span class="tag tag-positive">${u.enabled ? t('正常启用', 'Active') : t('已禁用', 'Disabled')}</span></td>
-        </tr>`).join(''));
+        renderUsersAndSessions(usrRes.users || [], usrRes.sessions || []);
 
-        setHtml('audit-tbody', (audRes.entries || []).slice(0, 25).map(e => `<tr>
+        setHtml('audit-tbody', (audRes.entries || []).slice(0, 30).map(e => `<tr>
             <td class="mono muted">${fmtTime(e.timestamp_ms)}</td>
-            <td class="mono">${e.actor}</td>
+            <td class="mono"><strong>${e.actor}</strong></td>
             <td class="mono cyan-text">v${e.config_version}</td>
             <td><span class="tag">${e.category}</span></td>
             <td class="mono">${e.action}</td>
             <td>${e.summary}</td>
         </tr>`).join(''));
+
+        applyRbacUiLocks();
     } catch (err) {
         console.warn('Admin refresh:', err.message);
     }
@@ -3065,7 +2674,6 @@ async function resetFactoryDefaults() {
     } catch (e) { showToast(e.message, true); }
 }
 
-// ================= v2.0 4-PLANE CLUSTER SHARDS, FAULT SANDBOX & 500-PAIR BENCHMARK =================
 
 function sandboxStatusBadge(status) {
     if (status === 'healthy') {
@@ -3078,56 +2686,6 @@ function sandboxStatusBadge(status) {
         return `<span class="tag tag-warning">${t('已隔离 (耗时超限)', 'QUARANTINED (SLA)')}</span>`;
     }
     return `<span class="tag">${status}</span>`;
-}
-
-function renderDeskClusterView(cl) {
-    if (!cl) return;
-    const totalConflated = (cl.shards || []).reduce((acc, s) => acc + Number(s.conflated_ticks_total || 0), 0);
-
-    setText('desk-cl-role', cl.active_node_role || 'all-in-one');
-    setText('desk-cl-shards', t(`${cl.worker_shards_count} 个独立分片`, `${cl.worker_shards_count} Shards`));
-    setText('desk-cl-syms', t(
-        `O(1) 倒排索引路由币对: ${cl.indexed_symbols_count} · 策略绑定: ${cl.indexed_strategy_bindings}`,
-        `O(1) Indexed Pairs: ${cl.indexed_symbols_count} · Strategy Bindings: ${cl.indexed_strategy_bindings}`
-    ));
-    setText('desk-cl-pruned', `${cl.inverted_index_pruned_pct}%`);
-    setText('desk-cl-conflated', fmtNum(totalConflated, 0));
-    setText('desk-cl-wal', t(
-        `异步 WAL 已落盘批次: ${cl.wal_writer.flushed_batches_total} · 队列积压: ${cl.wal_writer.pending_queue_depth}`,
-        `Async WAL Batches: ${cl.wal_writer.flushed_batches_total} · Pending Queue: ${cl.wal_writer.pending_queue_depth}`
-    ));
-
-    setHtml('desk-planes-grid', (cl.planes || []).map(p => `
-        <div class="step-card">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
-                <strong class="mono cyan-text">${p.plane_id} (${p.role})</strong>
-                <span class="tag tag-positive">${p.status}</span>
-            </div>
-            <div style="font-size:13px;margin-bottom:4px;">${p.detail}</div>
-            <div class="muted" style="font-size:12px;">${p.isolation_mode}</div>
-        </div>
-    `).join(''));
-
-    setHtml('desk-shards-tbody', (cl.shards || []).map(sh => `
-        <tr>
-            <td class="mono cyan-text"><strong>shard-${sh.shard_id}</strong></td>
-            <td class="num">${sh.assigned_symbols_count}</td>
-            <td class="num">${sh.pending_dirty_symbols}</td>
-            <td class="num">${fmtNum(sh.batches_drained_total, 0)}</td>
-            <td class="num pos">${fmtNum(sh.conflated_ticks_total, 0)}</td>
-            <td class="num mono">${sh.last_batch_eval_us} µs / ${sh.max_batch_eval_us} µs</td>
-        </tr>
-    `).join(''));
-
-    setHtml('desk-sandboxes-tbody', (cl.sandboxes || []).map(sb => `
-        <tr>
-            <td><strong>${sb.label}</strong><div class="mono muted" style="font-size:11px;">${sb.strategy_id}</div></td>
-            <td>${sandboxStatusBadge(sb.status)}</td>
-            <td class="num">${fmtNum(sb.evaluations_total, 0)}</td>
-            <td class="num ${sb.panics_caught_total > 0 ? 'neg' : 'muted'}"><strong>${sb.panics_caught_total}</strong></td>
-            <td class="num mono">${sb.last_eval_us} µs / ${sb.max_eval_us} µs</td>
-        </tr>
-    `).join(''));
 }
 
 function formatBenchmarkReportHtml(rep) {
@@ -3332,8 +2890,6 @@ function scheduleWsRawUpdate(rawJson) {
     }
 }
 
-// ================= v3.0 DISTRIBUTED WORKER FLEET, FENCING LEASES & STRATEGY SCHEDULER =================
-
 function workerStatusBadge(status) {
     if (status === 'online') {
         return `<span class="tag tag-positive">${t('在线运行', 'ONLINE')}</span>`;
@@ -3372,59 +2928,11 @@ function renderFailoverRows(events) {
     `).join('');
 }
 
-function renderDeskFleetView(fl) {
-    if (!fl) return;
-    setText('desk-fl-online', t(`${fl.online_workers_count} 台在线`, `${fl.online_workers_count} Online`));
-    setText('desk-fl-sub', t(
-        `排空维护: ${fl.draining_workers_count} · 离线已隔离: ${fl.offline_workers_count}`,
-        `Draining: ${fl.draining_workers_count} · Offline Fenced: ${fl.offline_workers_count}`
-    ));
-    setText('desk-fl-fo-badge', fl.auto_failover_enabled
-        ? t('自动故障转移已开启', 'Auto-Failover Enabled')
-        : t('自动故障转移已关闭', 'Auto-Failover Disabled'));
-    setClass('desk-fl-fo-badge', `tag ${fl.auto_failover_enabled ? 'tag-cyan' : 'tag-warning'}`);
-    setText('desk-fl-ttl', t(`${(fl.lease_ttl_ms / 1000).toFixed(1)}s 租约`, `${(fl.lease_ttl_ms / 1000).toFixed(1)}s Lease`));
-    setText('desk-fl-exp', `$${fmtNum(fl.cluster_exposure_used_usd, 0)} / $${fmtNum(fl.cluster_exposure_limit_usd, 0)}`);
-    setText('desk-fl-api', t(
-        `观测端只读接口: ${formatHostShort(activePortalApiOrigin())}`,
-        `Read-Only Desk-API: ${formatHostShort(activePortalApiOrigin())}`
-    ));
-
-    const leaseByInst = new Map((fl.assignments || []).map(a => [a.instance_id, a]));
-
-    setHtml('desk-fleet-nodes-tbody', (fl.nodes || []).map(n => {
-        const pnl = Number(n.realized_pnl_usd || 0);
-        const stratTags = (n.assigned_instance_ids || []).map(id => {
-            const l = leaseByInst.get(id);
-            const label = l ? localizeName(l.strategy_name) : id;
-            return `<span class="tag tag-cyan" style="margin:2px;">${label}</span>`;
-        }).join('') || `<span class="muted">${t('空闲待命', 'Standby')}</span>`;
-
-        return `<tr>
-            <td>
-                <strong class="mono cyan-text">${n.node_id}</strong>
-                <div class="muted" style="font-size:11px;">${n.region} / ${n.zone} · ${n.listen_addr}</div>
-            </td>
-            <td>${workerStatusBadge(n.status)}</td>
-            <td class="num mono">epoch #${n.lease_epoch}</td>
-            <td>${formatVenueRttBadges(n.venue_latencies)}</td>
-            <td class="num mono">${n.cpu_usage_pct}% / ${n.worker_shards} ${t('核', 'sh')}</td>
-            <td class="num mono">$${fmtNum(n.risk_quota?.allocated_exposure_quota_usd || 0, 0)}</td>
-            <td>${stratTags}</td>
-            <td class="num ${pnl >= 0 ? 'pos' : 'neg'}">
-                <strong>${n.fills_total}</strong> · ${pnl >= 0 ? '+' : ''}$${fmtNum(pnl, 2)}
-            </td>
-        </tr>`;
-    }).join('') || `<tr><td colspan="8" class="muted">${t('正在等待 arb-worker 节点心跳注册...', 'Waiting for arb-worker nodes to register...')}</td></tr>`);
-
-    setHtml('desk-fleet-failovers-tbody', renderFailoverRows(fl.recent_failovers));
-}
-
 function renderAdminFleetView(fl) {
     if (!fl) return;
     setText('adm-fleet-summary-meta', t(
-        `在线: ${fl.online_workers_count} 台 · 排空: ${fl.draining_workers_count} 台 · 失联隔离: ${fl.offline_workers_count} 台 · 管控接口 ${formatHostShort(adminApiOrigin)} / 观测只读接口 ${formatHostShort(deskApiOrigin)}`,
-        `Online: ${fl.online_workers_count} · Draining: ${fl.draining_workers_count} · Offline: ${fl.offline_workers_count} · Admin-API ${formatHostShort(adminApiOrigin)} / Desk-API ${formatHostShort(deskApiOrigin)}`
+        `在线: ${fl.online_workers_count} 台 · 排空: ${fl.draining_workers_count} 台 · 失联隔离: ${fl.offline_workers_count} 台 · 管控接口 ${formatHostShort(adminApiOrigin)} / 观测只读接口 ${'Isolated :8081'}`,
+        `Online: ${fl.online_workers_count} · Draining: ${fl.draining_workers_count} · Offline: ${fl.offline_workers_count} · Admin-API ${formatHostShort(adminApiOrigin)} / Desk-API ${'Isolated :8081'}`
     ));
 
     const chkFo = document.getElementById('chk-auto-failover');
@@ -3586,16 +3094,14 @@ async function saveFleetFailoverPolicy() {
     } catch (e) { showToast(e.message, true); }
 }
 
-let wsReconnectTimer = null;
 
 function connectWebSocket() {
     if (wsReconnectTimer) {
         clearTimeout(wsReconnectTimer);
         wsReconnectTimer = null;
     }
-    const targetHttpOrigin = activePortalApiOrigin();
-    const wsUrl = `${targetHttpOrigin.replace(/^http/i, 'ws')}/ws`;
-    let openedOnce = false;
+    if (!sessionToken) return;
+    const wsUrl = `${adminApiOrigin.replace(/^http/i, 'ws')}/ws?token=${encodeURIComponent(sessionToken)}`;
     let ws;
     try {
         ws = new WebSocket(wsUrl);
@@ -3606,43 +3112,60 @@ function connectWebSocket() {
     activeWs = ws;
 
     ws.onopen = () => {
-        openedOnce = true;
         wsConnected = true;
         updateWsBadgeText();
-        updateApiOriginBadge();
     };
     ws.onmessage = ev => {
         scheduleWsRawUpdate(ev.data);
     };
     ws.onclose = () => {
-        if (activeWs === ws) {
-            activeWs = null;
-        }
+        if (activeWs === ws) activeWs = null;
         wsConnected = false;
         updateWsBadgeText();
-        if (!openedOnce && currentPortal === 'desk' && !deskApiFallbackToAdmin && deskApiOrigin !== adminApiOrigin) {
-            deskApiFallbackToAdmin = true;
-            updateApiOriginBadge();
-            wsReconnectTimer = setTimeout(connectWebSocket, 250);
-            return;
+        if (sessionToken) {
+            wsReconnectTimer = setTimeout(connectWebSocket, 1500);
         }
-        wsReconnectTimer = setTimeout(connectWebSocket, 1500);
     };
 }
 
+async function loadInitialAdminState() {
+    const init = await apiFetch('/api/state');
+    lastWsRenderMs = performance.now();
+    renderDashboard(init);
+    await refreshAdminExtras();
+    connectWebSocket();
+}
+
+async function bootstrapAuthenticatedSession() {
+    if (!sessionToken) {
+        showLoginGate();
+        return;
+    }
+    try {
+        const me = await apiFetch('/api/auth/me');
+        if (!me.authenticated || !me.permissions?.can_access_admin) {
+            sessionToken = '';
+            localStorage.removeItem(SESSION_STORAGE_KEY);
+            showLoginGate();
+            return;
+        }
+        enterAuthenticatedShell({
+            session_id: me.session_id,
+            username: me.username,
+            display_name: me.display_name,
+            role: me.role
+        }, me.permissions);
+        await loadInitialAdminState();
+    } catch (_) {
+        sessionToken = '';
+        localStorage.removeItem(SESSION_STORAGE_KEY);
+        showLoginGate();
+    }
+}
+
 window.addEventListener('DOMContentLoaded', async () => {
-    const roleSel = document.getElementById('rbac-role-select');
-    if (roleSel) roleSel.value = simulatedRole;
     updateApiOriginBadge();
     applyAppearance();
     applyLanguage();
-    switchPortal(currentPortal);
-
-    try {
-        const init = await apiFetch('/api/state');
-        lastWsRenderMs = performance.now();
-        renderDashboard(init);
-    } catch (_) {}
-
-    connectWebSocket();
+    await bootstrapAuthenticatedSession();
 });

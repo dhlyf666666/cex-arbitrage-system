@@ -3,18 +3,19 @@ members = [
     ".",
     "crates/arb-types",
     "crates/arb-runtime",
-    "crates/arb-control-api",
+    "crates/arb-admin-api",
+    "crates/arb-desk-api",
     "crates/arb-worker",
 ]
 resolver = "2"
 
 [package]
 name = "cex-arbitrage-system"
-version = "3.0.0"
+version = "4.0.0"
 edition = "2021"
 authors = ["dhlyf666666"]
 license = "MIT"
-description = "ArbitrageOS v3.0 — Distributed Control-Plane (Admin-API & Read-Only Desk-API), Autonomous Fencing-Leased Worker Fleet, Separated Web Frontends & 6-Archetype Multi-Shard Rust CEX Arbitrage Platform."
+description = "ArbitrageOS v4.0 — Physically Separated 5-Service Commercial CEX Arbitrage Platform (Standalone Admin-Web, Desk-Web, arb-admin-api, arb-desk-api, and Autonomous Fencing-Leased arb-worker Fleet)."
 repository = "https://github.com/dhlyf666666/cex-arbitrage-system"
 
 [dependencies]

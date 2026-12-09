@@ -178,7 +178,7 @@ impl ArbitrageEngine {
         let position_mgr = PositionManager::new(db.clone());
         let credential_vault = CredentialVault::from_env();
         let cipher = SecretCipher::from_env();
-        let rbac = RbacManager::new_from_env();
+        let rbac = RbacManager::new_with_db(db.clone());
         let account_registry = AccountRegistry::new(cipher);
         let catalog = InstrumentCatalog::new();
         let sub_governor = SubscriptionGovernor::default();

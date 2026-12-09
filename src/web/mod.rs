@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post, put};
@@ -18,7 +18,10 @@ use tower_http::cors::CorsLayer;
 use crate::engine::ArbitrageEngine;
 use crate::market::simulator::InjectedScenario;
 use crate::types::{ExchangeId, StrategyKind};
-use crate::web::admin::require_mutation_session;
+use crate::web::admin::{
+    extract_provided_token, require_mutation_session, resolve_request_session,
+    resolve_token_session,
+};
 
 #[derive(Debug, Deserialize)]
 pub struct PauseRequest {
@@ -42,54 +45,88 @@ pub struct InjectScenarioRequest {
     pub scenario: String,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct WsAuthQuery {
+    pub token: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct ControlAck {
     pub ok: bool,
     pub message: String,
 }
 
-/// Builds the physically isolated **Read-Only Observation `Desk-API` Router** (default `:8081`).
-/// Zero admin, secret, or order-mutation endpoints are mounted on this surface so it can be
-/// safely exposed to trading-floor dashboards without VPN elevation.
+/// Builds a physically isolated **Read-Only Observation `Desk-API` Router**.
+/// Zero admin, secret, or order-mutation endpoints exist on this router, and all observation
+/// data endpoints enforce authenticated Bearer sessions.
 pub fn build_desk_readonly_router(engine: ArbitrageEngine) -> Router {
     Router::new()
         .route("/", get(api_desk_discovery))
         .route("/ws", get(ws_handler))
         .route("/metrics", get(enterprise::prometheus_metrics))
         .route("/api/health", get(api_health))
-        .route("/api/state", get(api_state))
-        .route("/api/desk/state", get(api_state))
+        .route(
+            "/api/desk/auth/login",
+            post(enterprise::api_desk_login_direct),
+        )
+        .route("/api/desk/auth/me", get(admin::api_auth_status))
+        .route("/api/desk/auth/logout", post(enterprise::api_logout))
+        .route(
+            "/api/desk/auth/change-password",
+            post(enterprise::api_change_password),
+        )
+        .route("/api/desk/state", get(api_desk_sanitized_state))
         .route("/api/desk/fleet", get(enterprise::get_desk_fleet_readonly))
+        .route(
+            "/api/desk/export/executions.csv",
+            get(admin::export_executions_csv),
+        )
         .layer(CorsLayer::permissive())
         .with_state(engine)
 }
 
-/// Builds the **Enterprise `Admin-API` & Cluster Fleet Coordinator Router** (default `:8080`).
-/// Pure JSON/WS API service — completely decoupled from the standalone `frontend/` web apps.
+/// Builds the **Enterprise `Admin-API` & Cluster Fleet Coordinator Router** (`arb-admin-api` `:8080`).
+/// Enforces real PBKDF2-authenticated Bearer sessions (`Viewer` accounts rejected from Admin login!).
 pub fn build_router(engine: ArbitrageEngine) -> Router {
     Router::new()
-        // Pure API Service Discovery Manifest (Frontend apps live independently in `frontend/`)
         .route("/", get(api_control_discovery))
         .route("/ws", get(ws_handler))
         // Observability & Prometheus OpenMetrics
         .route("/metrics", get(enterprise::prometheus_metrics))
         .route("/api/health", get(api_health))
         .route("/api/state", get(api_state))
-        .route("/api/desk/state", get(api_state))
-        .route("/api/desk/fleet", get(enterprise::get_desk_fleet_readonly))
-        // RBAC Auth & Session
+        // Enterprise Auth, Password Lifecycle, RBAC Users & Active Session Governance
         .route("/api/auth/status", get(admin::api_auth_status))
+        .route("/api/auth/me", get(admin::api_auth_status))
         .route("/api/auth/login", post(enterprise::api_login))
+        .route("/api/auth/logout", post(enterprise::api_logout))
+        .route(
+            "/api/auth/change-password",
+            post(enterprise::api_change_password),
+        )
         .route(
             "/api/admin/users",
             get(enterprise::get_rbac_users).post(enterprise::upsert_rbac_user),
         )
-        // Quick operator runtime controls
+        .route(
+            "/api/admin/users/:username",
+            delete(enterprise::delete_rbac_user),
+        )
+        .route(
+            "/api/admin/users/:username/reset-password",
+            post(enterprise::admin_reset_user_password),
+        )
+        .route("/api/admin/sessions", get(enterprise::list_active_sessions))
+        .route(
+            "/api/admin/sessions/:id",
+            delete(enterprise::revoke_active_session),
+        )
+        // Cluster Runtime Controls (propagated across all leased `arb-worker` nodes)
         .route("/api/control/pause", post(api_pause))
         .route("/api/control/strategy", post(api_toggle_strategy))
         .route("/api/control/circuit-breaker", post(api_circuit_breaker))
         .route("/api/sim/inject", post(api_sim_inject))
-        // v3.0 Distributed Worker Fleet & Strategy Placement Scheduler APIs
+        // Distributed Worker Fleet & Strategy Placement Scheduler APIs
         .route("/api/admin/fleet", get(enterprise::get_admin_fleet))
         .route(
             "/api/admin/fleet/assign",
@@ -107,7 +144,7 @@ pub fn build_router(engine: ArbitrageEngine) -> Router {
             "/api/admin/fleet/policy",
             put(enterprise::update_fleet_policy_api),
         )
-        // Internal Worker <-> Control-Plane Authenticated RPC
+        // Internal Cluster Authenticated RPC (`arb-worker` & standalone `arb-desk-api`)
         .route(
             "/api/v1/cluster/internal/register",
             post(enterprise::internal_worker_register),
@@ -119,6 +156,22 @@ pub fn build_router(engine: ArbitrageEngine) -> Router {
         .route(
             "/api/v1/cluster/internal/telemetry",
             post(enterprise::internal_worker_telemetry),
+        )
+        .route(
+            "/api/v1/cluster/internal/auth-verify",
+            post(enterprise::internal_desk_auth_verify),
+        )
+        .route(
+            "/api/v1/cluster/internal/user-status/:username",
+            get(enterprise::internal_desk_user_status),
+        )
+        .route(
+            "/api/v1/cluster/internal/desk-snapshot",
+            get(enterprise::internal_desk_snapshot),
+        )
+        .route(
+            "/api/v1/cluster/internal/desk-executions.csv",
+            get(enterprise::internal_desk_executions_csv),
         )
         // Enterprise Domain APIs
         .route(
@@ -294,17 +347,16 @@ pub fn build_router(engine: ArbitrageEngine) -> Router {
 async fn api_control_discovery(State(engine): State<ArbitrageEngine>) -> impl IntoResponse {
     let fleet = engine.fleet.snapshot(&engine);
     Json(json!({
-        "service": "arb-control-api",
-        "version": "3.0.0",
-        "architecture": "decoupled-frontend-backend + autonomous-worker-fleet",
+        "service": "arb-admin-api",
+        "version": "4.0.0",
+        "architecture": "5-service-physically-separated-enterprise-cluster",
+        "auth_required": true,
         "online_workers": fleet.online_workers_count,
-        "separated_frontends": {
-            "admin_web_console": "http://127.0.0.1:3000",
-            "desk_observation_web": "http://127.0.0.1:3001"
-        },
-        "api_surfaces": {
+        "independent_services": {
+            "admin_web": "http://127.0.0.1:3000",
+            "desk_web": "http://127.0.0.1:3001",
             "admin_api": fleet.admin_api_origin,
-            "desk_readonly_api": fleet.desk_api_origin,
+            "desk_api": fleet.desk_api_origin,
             "worker_internal_rpc": "/api/v1/cluster/internal/*"
         }
     }))
@@ -313,11 +365,22 @@ async fn api_control_discovery(State(engine): State<ArbitrageEngine>) -> impl In
 async fn api_desk_discovery(State(engine): State<ArbitrageEngine>) -> impl IntoResponse {
     Json(json!({
         "service": "arb-desk-api",
-        "version": "3.0.0",
+        "version": "4.0.0",
         "read_only": true,
-        "surface": "strictly-read-only-telemetry",
+        "auth_required": true,
+        "surface": "strictly-read-only-observation-service",
         "online_workers": engine.fleet.online_worker_count(),
-        "endpoints": ["/api/health", "/api/desk/state", "/api/desk/fleet", "/ws", "/metrics"]
+        "endpoints": [
+            "/api/health",
+            "/api/desk/auth/login",
+            "/api/desk/auth/me",
+            "/api/desk/auth/logout",
+            "/api/desk/state",
+            "/api/desk/fleet",
+            "/api/desk/export/executions.csv",
+            "/ws?token=<session_token>",
+            "/metrics"
+        ]
     }))
 }
 
@@ -325,18 +388,32 @@ async fn api_health(State(engine): State<ArbitrageEngine>) -> impl IntoResponse 
     let cfg = engine.config_mgr.get();
     Json(json!({
         "status": "ok",
-        "service": "arb-control-api",
-        "version": "3.0.0",
+        "service": "arb-admin-api",
+        "version": "4.0.0",
         "online_workers": engine.fleet.online_worker_count(),
         "config_version": engine.config_mgr.version(),
         "execution_mode": cfg.execution_mode,
         "feed_mode": cfg.feed_mode,
+        "cluster_paused": engine.fleet.is_cluster_paused(),
         "circuit_breaker_active": engine.risk_engine.is_circuit_breaker_active(),
     }))
 }
 
-async fn api_state(State(engine): State<ArbitrageEngine>) -> impl IntoResponse {
-    Json(engine.dashboard_snapshot())
+async fn api_state(headers: HeaderMap, State(engine): State<ArbitrageEngine>) -> impl IntoResponse {
+    if let Err(err) = resolve_request_session(&headers, &engine) {
+        return err.into_response();
+    }
+    Json(engine.dashboard_snapshot()).into_response()
+}
+
+async fn api_desk_sanitized_state(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    if let Err(err) = resolve_request_session(&headers, &engine) {
+        return err.into_response();
+    }
+    Json(enterprise::build_sanitized_desk_snapshot_json(&engine)).into_response()
 }
 
 async fn api_pause(
@@ -348,24 +425,28 @@ async fn api_pause(
         Ok(s) => s,
         Err(err) => return err.into_response(),
     };
-    engine.set_paused(req.paused);
+    engine.fleet.set_cluster_paused(req.paused);
+    if engine.fleet.online_worker_count() == 0 {
+        engine.set_paused(req.paused);
+    }
     engine.audit_store.record(
         sess.username,
         "operations",
         if req.paused { "pause" } else { "resume" },
         if req.paused {
-            "Paused order dispatch engine"
+            "Paused cluster-wide automated order execution"
         } else {
-            "Resumed order dispatch engine"
+            "Resumed cluster-wide automated order execution"
         },
         engine.config_mgr.version(),
     );
+    engine.publish_rcu_snapshot();
     Json(ControlAck {
         ok: true,
         message: if req.paused {
-            "Engine paused".to_string()
+            "Cluster automated trading paused".to_string()
         } else {
-            "Engine resumed".to_string()
+            "Cluster automated trading resumed".to_string()
         },
     })
     .into_response()
@@ -419,11 +500,12 @@ async fn api_circuit_breaker(
                 format!("Tripped circuit breaker: {}", reason),
                 engine.config_mgr.version(),
             );
+            engine.publish_rcu_snapshot();
             (
                 StatusCode::OK,
                 Json(ControlAck {
                     ok: true,
-                    message: "Circuit breaker tripped".to_string(),
+                    message: "Circuit breaker tripped across cluster".to_string(),
                 }),
             )
                 .into_response()
@@ -437,6 +519,7 @@ async fn api_circuit_breaker(
                 "Reset risk circuit breaker",
                 engine.config_mgr.version(),
             );
+            engine.publish_rcu_snapshot();
             (
                 StatusCode::OK,
                 Json(ControlAck {
@@ -462,10 +545,19 @@ async fn api_sim_inject(
     State(engine): State<ArbitrageEngine>,
     Json(req): Json<InjectScenarioRequest>,
 ) -> impl IntoResponse {
-    if let Err(err) = require_mutation_session(&headers, &engine) {
-        return err.into_response();
-    }
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
     engine.risk_engine.clear_cooldown();
+    engine.fleet.enqueue_sim_scenario(&req.scenario);
+    engine.audit_store.record(
+        sess.username,
+        "simulation_drill",
+        "inject_scenario",
+        format!("Dispatched paper drill scenario '{}'", req.scenario),
+        engine.config_mgr.version(),
+    );
     match req.scenario.as_str() {
         "spatial" => {
             engine.sim_controller.inject(
@@ -481,7 +573,7 @@ async fn api_sim_inject(
                 StatusCode::OK,
                 Json(ControlAck {
                     ok: true,
-                    message: "Injected 38 bps ETH/USDT cross-CEX spatial spread".to_string(),
+                    message: "Dispatched 38 bps ETH/USDT cross-CEX spatial spread drill to execution fleet".to_string(),
                 }),
             )
                 .into_response()
@@ -499,7 +591,7 @@ async fn api_sim_inject(
                 StatusCode::OK,
                 Json(ControlAck {
                     ok: true,
-                    message: "Injected +6.8 bps (74% APR) SOL/USDT funding spike on OKX"
+                    message: "Dispatched +6.8 bps (74% APR) SOL/USDT funding spike drill to execution fleet"
                         .to_string(),
                 }),
             )
@@ -518,7 +610,7 @@ async fn api_sim_inject(
                 StatusCode::OK,
                 Json(ControlAck {
                     ok: true,
-                    message: "Injected 45 bps ETH/BTC triangular cycle dislocation on Binance"
+                    message: "Dispatched 45 bps ETH/BTC triangular cycle drill to execution fleet"
                         .to_string(),
                 }),
             )
@@ -530,9 +622,8 @@ async fn api_sim_inject(
                 StatusCode::OK,
                 Json(ControlAck {
                     ok: true,
-                    message:
-                        "Armed one-shot Leg-2 fault + spatial spread to trigger emergency rollback"
-                            .to_string(),
+                    message: "Dispatched Leg-2 fault + emergency rollback drill to execution fleet"
+                        .to_string(),
                 }),
             )
                 .into_response()
@@ -551,7 +642,9 @@ async fn api_sim_inject(
                 StatusCode::OK,
                 Json(ControlAck {
                     ok: true,
-                    message: "Injected 220 bps suspicious spread trap -> intercepted by Black-Swan Shield!".to_string(),
+                    message:
+                        "Dispatched 220 bps fake-spread trap -> intercepted by Black-Swan Shield!"
+                            .to_string(),
                 }),
             )
                 .into_response()
@@ -569,7 +662,7 @@ async fn api_sim_inject(
                 StatusCode::OK,
                 Json(ControlAck {
                     ok: true,
-                    message: "Injected -320 bps (3.2%) SOL/USDT flash wick on Bybit while Binance+OKX anchors hold -> Dislocation Sniper engaged!".to_string(),
+                    message: "Dispatched -320 bps (3.2%) SOL/USDT flash wick drill to Dislocation Sniper worker!".to_string(),
                 }),
             )
                 .into_response()
@@ -586,10 +679,17 @@ async fn api_sim_inject(
 }
 
 async fn ws_handler(
+    headers: HeaderMap,
+    Query(q): Query<WsAuthQuery>,
     ws: WebSocketUpgrade,
     State(engine): State<ArbitrageEngine>,
 ) -> impl IntoResponse {
+    let tok = q.token.or_else(|| extract_provided_token(&headers));
+    if let Err(err) = resolve_token_session(tok.as_deref(), &engine) {
+        return err.into_response();
+    }
     ws.on_upgrade(move |socket| stream_dashboard_ws(socket, engine))
+        .into_response()
 }
 
 async fn stream_dashboard_ws(mut socket: WebSocket, engine: ArbitrageEngine) {

@@ -20,7 +20,7 @@ use crate::positions::InventoryRebalancer;
 use crate::security::{UserRole, UserSession};
 use crate::types::ExchangeId;
 
-fn expected_admin_token() -> Option<String> {
+fn expected_static_service_token() -> Option<String> {
     env::var("ARB_ADMIN_TOKEN")
         .ok()
         .map(|s| s.trim().to_string())
@@ -28,12 +28,6 @@ fn expected_admin_token() -> Option<String> {
 }
 
 pub fn extract_provided_token(headers: &HeaderMap) -> Option<String> {
-    if let Some(val) = headers.get("x-admin-token").and_then(|v| v.to_str().ok()) {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
-    }
     if let Some(auth) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -45,7 +39,45 @@ pub fn extract_provided_token(headers: &HeaderMap) -> Option<String> {
             }
         }
     }
+    if let Some(val) = headers.get("x-admin-token").and_then(|v| v.to_str().ok()) {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
     None
+}
+
+pub fn resolve_token_session(
+    provided_token: Option<&str>,
+    engine: &ArbitrageEngine,
+) -> Result<UserSession, (StatusCode, Json<serde_json::Value>)> {
+    if let Some(expected_static) = expected_static_service_token() {
+        if provided_token == Some(expected_static.as_str()) {
+            let now = chrono::Utc::now().timestamp_millis();
+            return Ok(UserSession {
+                session_id: "sid-service-token".to_string(),
+                token: expected_static,
+                username: "service_automation".to_string(),
+                display_name: "Automation Service Token".to_string(),
+                role: UserRole::SuperAdmin,
+                portal: "admin".to_string(),
+                created_at_ms: now,
+                expires_at_ms: now + 86_400_000,
+            });
+        }
+    }
+
+    engine.rbac.resolve_session(provided_token).ok_or_else(|| {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "ok": false,
+                "auth_required": true,
+                "error": "Unauthorized: please sign in with a valid account session (Authorization: Bearer <token>)"
+            })),
+        )
+    })
 }
 
 pub fn resolve_request_session(
@@ -53,39 +85,7 @@ pub fn resolve_request_session(
     engine: &ArbitrageEngine,
 ) -> Result<UserSession, (StatusCode, Json<serde_json::Value>)> {
     let tok = extract_provided_token(headers);
-    let sim_role = headers
-        .get("x-simulated-role")
-        .and_then(|v| v.to_str().ok());
-
-    if let Some(expected) = expected_admin_token() {
-        if tok.as_deref() != Some(expected.as_str())
-            && !tok
-                .as_deref()
-                .map(|t| t.starts_with("sess-"))
-                .unwrap_or(false)
-        {
-            return Err((
-                StatusCode::UNAUTHORIZED,
-                Json(json!({
-                    "ok": false,
-                    "error": "Unauthorized: valid Admin Token or RBAC Session required"
-                })),
-            ));
-        }
-    }
-
-    engine
-        .rbac
-        .resolve_session(tok.as_deref(), sim_role)
-        .ok_or_else(|| {
-            (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({
-                    "ok": false,
-                    "error": "Unauthorized: login session required"
-                })),
-            )
-        })
+    resolve_token_session(tok.as_deref(), engine)
 }
 
 pub fn require_mutation_session(
@@ -98,70 +98,47 @@ pub fn require_mutation_session(
             StatusCode::FORBIDDEN,
             Json(json!({
                 "ok": false,
-                "error": "RBAC Denied: Viewer role has read-only audit access"
+                "error": "RBAC Denied: Viewer accounts have strictly read-only observation access"
             })),
         ));
     }
     Ok(sess)
 }
 
-pub fn verify_admin(headers: &HeaderMap) -> Result<String, (StatusCode, Json<serde_json::Value>)> {
-    if let Some("viewer") = headers
-        .get("x-simulated-role")
-        .and_then(|v| v.to_str().ok())
-    {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(json!({
-                "ok": false,
-                "error": "RBAC Denied: Viewer role cannot execute control mutations"
-            })),
-        ));
-    }
-
-    let actor = headers
-        .get("x-admin-actor")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "operator".to_string());
-
-    let Some(expected) = expected_admin_token() else {
-        return Ok(actor);
-    };
-
-    match extract_provided_token(headers) {
-        Some(provided) if provided == expected || provided.starts_with("sess-") => Ok(actor),
-        _ => Err((
-            StatusCode::UNAUTHORIZED,
-            Json(json!({
-                "ok": false,
-                "error": "Unauthorized: valid Admin Token required (X-Admin-Token or Authorization: Bearer)"
-            })),
-        )),
-    }
+pub fn build_role_permissions_json(role: UserRole) -> serde_json::Value {
+    json!({
+        "can_access_admin": role.can_access_admin_portal(),
+        "can_access_desk": role.can_access_desk_portal(),
+        "can_manage_accounts_and_users": role.can_manage_accounts_and_users(),
+        "can_edit_risk_ceilings": role.can_edit_risk_ceilings(),
+        "can_trade_or_edit_strategies": role.can_trade_or_edit_strategies(),
+        "can_mutate_anything": role.can_mutate_anything(),
+    })
 }
 
 pub async fn api_auth_status(
     headers: HeaderMap,
     State(engine): State<ArbitrageEngine>,
 ) -> impl IntoResponse {
-    let required = expected_admin_token().is_some() || engine.rbac.is_login_required();
-    let sess_res = resolve_request_session(&headers, &engine);
-    let role = sess_res
-        .as_ref()
-        .map(|s| s.role)
-        .unwrap_or(UserRole::Viewer);
-    let username = sess_res
-        .as_ref()
-        .map(|s| s.username.clone())
-        .unwrap_or_else(|_| "anonymous".to_string());
-    Json(json!({
-        "auth_required": required,
-        "authenticated": sess_res.is_ok(),
-        "username": username,
-        "role": role,
-    }))
+    match resolve_request_session(&headers, &engine) {
+        Ok(sess) => Json(json!({
+            "ok": true,
+            "auth_required": true,
+            "authenticated": true,
+            "session_id": sess.session_id,
+            "username": sess.username,
+            "display_name": sess.display_name,
+            "role": sess.role,
+            "portal": sess.portal,
+            "expires_at_ms": sess.expires_at_ms,
+            "permissions": build_role_permissions_json(sess.role),
+        })),
+        Err(_) => Json(json!({
+            "ok": true,
+            "auth_required": true,
+            "authenticated": false,
+        })),
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -411,8 +388,8 @@ pub async fn update_alerts_config(
     State(engine): State<ArbitrageEngine>,
     Json(payload): Json<AlertsConfig>,
 ) -> impl IntoResponse {
-    let actor = match verify_admin(&headers) {
-        Ok(a) => a,
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
         Err(err) => return err.into_response(),
     };
 
@@ -422,7 +399,7 @@ pub async fn update_alerts_config(
     }) {
         Ok((ver, updated)) => {
             engine.audit_store.record(
-                actor,
+                sess.username,
                 "alerts",
                 "update_webhooks",
                 "Updated notification webhook channels & alert triggers",
@@ -451,7 +428,7 @@ pub async fn ack_all_alerts(
     headers: HeaderMap,
     State(engine): State<ArbitrageEngine>,
 ) -> impl IntoResponse {
-    if let Err(err) = verify_admin(&headers) {
+    if let Err(err) = require_mutation_session(&headers, &engine) {
         return err.into_response();
     }
     engine.alert_mgr.acknowledge_all();
@@ -462,13 +439,13 @@ pub async fn send_test_alert(
     headers: HeaderMap,
     State(engine): State<ArbitrageEngine>,
 ) -> impl IntoResponse {
-    if let Err(err) = verify_admin(&headers) {
+    if let Err(err) = require_mutation_session(&headers, &engine) {
         return err.into_response();
     }
     engine.alert_mgr.emit(
         AlertSeverity::Info,
         "test",
-        "Webhook & Alert CenterConnectivity Test",
+        "Webhook & Alert Center Connectivity Test",
         "Operator triggered manual alert verification from Admin Console.",
     );
     Json(json!({ "ok": true, "message": "Test alert emitted & dispatched to configured webhooks" }))
@@ -480,18 +457,18 @@ pub async fn close_position_handler(
     Path(pos_id): Path<Uuid>,
     State(engine): State<ArbitrageEngine>,
 ) -> impl IntoResponse {
-    let actor = match verify_admin(&headers) {
-        Ok(a) => a,
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
         Err(err) => return err.into_response(),
     };
 
     match engine
-        .close_hedged_position(pos_id, "Manual operator unwind via Positions Desk")
+        .close_hedged_position(pos_id, "Manual operator unwind via Admin Console")
         .await
     {
         Ok(closed) => {
             engine.audit_store.record(
-                actor,
+                sess.username,
                 "positions",
                 "close_position",
                 format!(
@@ -522,13 +499,13 @@ pub async fn settle_funding_handler(
     headers: HeaderMap,
     State(engine): State<ArbitrageEngine>,
 ) -> impl IntoResponse {
-    let actor = match verify_admin(&headers) {
-        Ok(a) => a,
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
         Err(err) => return err.into_response(),
     };
     let collected = engine.settle_open_funding();
     engine.audit_store.record(
-        actor,
+        sess.username,
         "positions",
         "settle_funding",
         format!(
@@ -558,8 +535,8 @@ pub async fn execute_rebalance_handler(
     State(engine): State<ArbitrageEngine>,
     Json(req): Json<RebalanceTransferRequest>,
 ) -> impl IntoResponse {
-    let actor = match verify_admin(&headers) {
-        Ok(a) => a,
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
         Err(err) => return err.into_response(),
     };
 
@@ -584,7 +561,7 @@ pub async fn execute_rebalance_handler(
     ) {
         Ok(()) => {
             engine.audit_store.record(
-                actor,
+                sess.username,
                 "rebalance",
                 "transfer_rebalance",
                 format!(
@@ -622,7 +599,7 @@ pub async fn query_sqlite_executions(
     Query(q): Query<ExecutionsQuery>,
     State(engine): State<ArbitrageEngine>,
 ) -> impl IntoResponse {
-    if let Err(err) = verify_admin(&headers) {
+    if let Err(err) = resolve_request_session(&headers, &engine) {
         return err.into_response();
     }
     let strat = q
@@ -649,10 +626,17 @@ pub async fn import_toml_config(
     State(engine): State<ArbitrageEngine>,
     Json(payload): Json<ImportTomlPayload>,
 ) -> impl IntoResponse {
-    let actor = match verify_admin(&headers) {
-        Ok(a) => a,
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
         Err(err) => return err.into_response(),
     };
+    if !sess.role.can_manage_accounts_and_users() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "RBAC Denied: only SuperAdmin may import full TOML configurations" })),
+        )
+            .into_response();
+    }
 
     match engine.config_mgr.import_toml(&payload.toml, true) {
         Ok((ver, updated)) => {
@@ -673,7 +657,7 @@ pub async fn import_toml_config(
                     .into_response();
             }
             engine.audit_store.record(
-                actor,
+                sess.username,
                 "system",
                 "import_toml",
                 "Imported full TOML configuration snapshot",
@@ -702,17 +686,24 @@ pub async fn reset_factory_config(
     headers: HeaderMap,
     State(engine): State<ArbitrageEngine>,
 ) -> impl IntoResponse {
-    let actor = match verify_admin(&headers) {
-        Ok(a) => a,
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
         Err(err) => return err.into_response(),
     };
+    if !sess.role.can_manage_accounts_and_users() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "RBAC Denied: only SuperAdmin may reset factory configuration" })),
+        )
+            .into_response();
+    }
 
     match engine.config_mgr.reset_to_factory_default(true) {
         Ok((ver, cfg)) => {
             engine.risk_engine.reset_circuit_breaker();
             engine.risk_engine.clear_cooldown();
             engine.audit_store.record(
-                actor,
+                sess.username,
                 "system",
                 "reset_factory_defaults",
                 "Restored factory default configuration (config/default.toml)",
@@ -741,7 +732,7 @@ pub async fn get_credentials_status(
     headers: HeaderMap,
     State(engine): State<ArbitrageEngine>,
 ) -> impl IntoResponse {
-    if let Err(err) = verify_admin(&headers) {
+    if let Err(err) = resolve_request_session(&headers, &engine) {
         return err.into_response();
     }
     Json(engine.credential_vault.masked_status()).into_response()
@@ -752,10 +743,17 @@ pub async fn update_credentials(
     State(engine): State<ArbitrageEngine>,
     Json(payload): Json<UpdateCredentialsPayload>,
 ) -> impl IntoResponse {
-    let actor = match verify_admin(&headers) {
-        Ok(a) => a,
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
         Err(err) => return err.into_response(),
     };
+    if !sess.role.can_manage_accounts_and_users() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "RBAC Denied: only SuperAdmin may modify exchange API credentials" })),
+        )
+            .into_response();
+    }
 
     let cleared = payload.clear_exchange;
     engine.credential_vault.update(payload);
@@ -771,7 +769,7 @@ pub async fn update_credentials(
     };
 
     engine.audit_store.record(
-        actor,
+        sess.username,
         "security",
         "update_credentials",
         summary,
@@ -798,8 +796,8 @@ pub async fn set_wallet_balance(
     State(engine): State<ArbitrageEngine>,
     Json(payload): Json<SetBalancePayload>,
 ) -> impl IntoResponse {
-    let actor = match verify_admin(&headers) {
-        Ok(a) => a,
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
         Err(err) => return err.into_response(),
     };
     if payload.amount < Decimal::ZERO {
@@ -816,7 +814,7 @@ pub async fn set_wallet_balance(
         .set_spot_balance(payload.exchange, &asset, payload.amount);
 
     engine.audit_store.record(
-        actor,
+        sess.username,
         "portfolio",
         "set_balance",
         format!(
@@ -839,8 +837,8 @@ pub async fn reset_paper_portfolio(
     State(engine): State<ArbitrageEngine>,
     payload: Option<Json<PaperConfig>>,
 ) -> impl IntoResponse {
-    let actor = match verify_admin(&headers) {
-        Ok(a) => a,
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
         Err(err) => return err.into_response(),
     };
 
@@ -858,7 +856,7 @@ pub async fn reset_paper_portfolio(
     engine.position_mgr.clear_all();
 
     engine.audit_store.record(
-        actor,
+        sess.username,
         "portfolio",
         "reset_portfolio",
         format!(
@@ -883,13 +881,13 @@ pub async fn clear_telemetry(
     headers: HeaderMap,
     State(engine): State<ArbitrageEngine>,
 ) -> impl IntoResponse {
-    let actor = match verify_admin(&headers) {
-        Ok(a) => a,
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
         Err(err) => return err.into_response(),
     };
     engine.clear_telemetry_history();
     engine.audit_store.record(
-        actor,
+        sess.username,
         "operations",
         "clear_telemetry",
         "Cleared runtime PnL curve and execution telemetry buffer",
@@ -903,7 +901,7 @@ pub async fn export_executions_csv(
     headers: HeaderMap,
     State(engine): State<ArbitrageEngine>,
 ) -> impl IntoResponse {
-    if let Err(err) = verify_admin(&headers) {
+    if let Err(err) = resolve_request_session(&headers, &engine) {
         return err.into_response();
     }
     let csv = engine.export_executions_csv();
@@ -924,7 +922,7 @@ pub async fn get_audit_logs(
     headers: HeaderMap,
     State(engine): State<ArbitrageEngine>,
 ) -> impl IntoResponse {
-    if let Err(err) = verify_admin(&headers) {
+    if let Err(err) = resolve_request_session(&headers, &engine) {
         return err.into_response();
     }
     Json(json!({
