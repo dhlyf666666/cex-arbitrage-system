@@ -26,7 +26,7 @@ COPY config ./config
 COPY src ./src
 RUN touch crates/arb-types/src/lib.rs crates/arb-runtime/src/lib.rs \
           crates/arb-admin-api/src/main.rs src/lib.rs src/main.rs \
-    && cargo build --release --bin arb-admin-api
+    && cargo build --release -p arb-admin-api --bin arb-admin-api
 
 FROM debian:bookworm-slim
 

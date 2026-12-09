@@ -42,17 +42,19 @@ export ARB_CLUSTER_SECRET="${ARB_CLUSTER_SECRET:-arb-cluster-v4-local-hmac-token
 export ARB_EXECUTION_MODE="${ARB_EXECUTION_MODE:-paper}"
 export ARB_FEED_MODE="${ARB_FEED_MODE:-hybrid_auto}"
 
+SHARED_TARGET="${CARGO_TARGET_DIR:-$PARENT_DIR/.arbitrageos-target}"
+
 echo "[Build 1/3] Building Core Control-Plane repo (cex-arbitrage-system -> arb-admin-api)..."
-cargo build --release --manifest-path "$CORE_DIR/Cargo.toml" --bin arb-admin-api
+cargo build --release --target-dir "$SHARED_TARGET" --manifest-path "$CORE_DIR/Cargo.toml" -p arb-admin-api --bin arb-admin-api
 
 echo "[Build 2/3] Building Standalone Read-Only Desk-API repo (cex-arbitrage-desk-api -> arb-desk-api)..."
-cargo build --release --manifest-path "$DESK_API_DIR/Cargo.toml" --bin arb-desk-api
+cargo build --release --target-dir "$SHARED_TARGET" --manifest-path "$DESK_API_DIR/Cargo.toml" --bin arb-desk-api
 
 echo "[Build 3/3] Building Autonomous Execution Worker repo (cex-arbitrage-worker -> arb-worker)..."
-cargo build --release --manifest-path "$WORKER_DIR/Cargo.toml" --bin arb-worker
+cargo build --release --target-dir "$SHARED_TARGET" --manifest-path "$WORKER_DIR/Cargo.toml" --bin arb-worker
 
 echo "[1/7] Starting arb-admin-api (:8080) from cex-arbitrage-system..."
-"$CORE_DIR/target/release/arb-admin-api" \
+"$SHARED_TARGET/release/arb-admin-api" \
     --host 127.0.0.1 \
     --port 8080 \
     --desk-api-url "http://127.0.0.1:8081" \
@@ -62,7 +64,7 @@ echo $! >> "$PID_FILE"
 sleep 1
 
 echo "[2/7] Starting arb-desk-api (:8081) from cex-arbitrage-desk-api..."
-"$DESK_API_DIR/target/release/arb-desk-api" \
+"$SHARED_TARGET/release/arb-desk-api" \
     --host 127.0.0.1 \
     --port 8081 \
     --admin-upstream "http://127.0.0.1:8080" \
@@ -71,7 +73,7 @@ echo $! >> "$PID_FILE"
 
 echo "[3/7] Starting worker-tokyo-01 (:9091) from cex-arbitrage-worker..."
 ARB_DATA_DIR="$CORE_DIR/data/workers/worker-tokyo-01" \
-"$WORKER_DIR/target/release/arb-worker" \
+"$SHARED_TARGET/release/arb-worker" \
     --node-id worker-tokyo-01 \
     --region ap-northeast-1 \
     --zone apne1-az4 \
@@ -86,7 +88,7 @@ echo $! >> "$PID_FILE"
 
 echo "[4/7] Starting worker-hk-02 (:9092) from cex-arbitrage-worker..."
 ARB_DATA_DIR="$CORE_DIR/data/workers/worker-hk-02" \
-"$WORKER_DIR/target/release/arb-worker" \
+"$SHARED_TARGET/release/arb-worker" \
     --node-id worker-hk-02 \
     --region ap-east-1 \
     --zone ape1-az2 \
@@ -101,7 +103,7 @@ echo $! >> "$PID_FILE"
 
 echo "[5/7] Starting worker-sg-03 (:9093) from cex-arbitrage-worker..."
 ARB_DATA_DIR="$CORE_DIR/data/workers/worker-sg-03" \
-"$WORKER_DIR/target/release/arb-worker" \
+"$SHARED_TARGET/release/arb-worker" \
     --node-id worker-sg-03 \
     --region ap-southeast-1 \
     --zone apse1-az1 \
