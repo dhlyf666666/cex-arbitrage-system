@@ -22,19 +22,19 @@ Engineered for real-world multi-account quantitative operations across **Binance
 ## UI Screenshots (Apple HIG Dual-Portal Console)
 
 ### 1. Real-Time Observation Desk (`/desk`) — Live PnL Overview & Active Strategies
-![Observation Desk — Live PnL Overview](./docs/assets/desk-overview.png)
+![Observation Desk — Live PnL Overview](./docs/assets/en/desk-overview.png)
 
 ### 2. Real-Time Observation Desk (`/desk`) — Multi-Exchange Orderbooks & Funding Rate Ranking
-![Observation Desk — Orderbooks & Funding Rates](./docs/assets/desk-market-orderbooks.png)
+![Observation Desk — Orderbooks & Funding Rates](./docs/assets/en/desk-market-orderbooks.png)
 
 ### 3. System Admin Backend (`/admin`) — Granular Trading Pair × Account × Depth Rule Matrix
-![Admin Backend — Trading Pair Routing Rules](./docs/assets/admin-routing-rules.png)
+![Admin Backend — Trading Pair Routing Rules](./docs/assets/en/admin-routing-rules.png)
 
 ### 4. System Admin Backend (`/admin`) — 4-Tier Market Depth (`BBO` / `L2-5` / `L2-20` / `L2-50`) & WS Sharding
-![Admin Backend — Market Depth & WS Subscriptions](./docs/assets/admin-ws-subscriptions.png)
+![Admin Backend — Market Depth & WS Subscriptions](./docs/assets/en/admin-ws-subscriptions.png)
 
 ### 5. System Admin Backend (`/admin`) — Strategy Lifecycle Management & Strategy Details Modal
-![Admin Backend — Strategy Management & Guide Modal](./docs/assets/admin-strategy-guide.png)
+![Admin Backend — Strategy Management & Guide Modal](./docs/assets/en/admin-strategy-guide.png)
 
 ---
 

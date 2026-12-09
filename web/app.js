@@ -1,15 +1,30 @@
 let currentPortal = window.location.pathname.startsWith('/admin') ? 'admin' : 'desk';
 let currentView = currentPortal === 'admin' ? 'adm-wizard' : 'desk-overview';
-let currentLang = localStorage.getItem('arb_lang') || 'zh';
+const _urlLang = new URLSearchParams(window.location.search).get('lang');
+if (_urlLang === 'en' || _urlLang === 'zh') {
+    localStorage.setItem('arb_lang', _urlLang);
+}
+let currentLang = (_urlLang === 'en' || _urlLang === 'zh') ? _urlLang : (localStorage.getItem('arb_lang') || 'zh');
 let simulatedRole = localStorage.getItem('arb_role') || 'super_admin';
 let adminDarkTheme = localStorage.getItem('arb_admin_dark') === 'true';
 let latestState = null;
+let wsConnected = false;
+let activeGuideArch = 'spatial_taker_taker';
+let activeGuideCustomTitle = null;
 let catalogSpecsCache = [];
 let presetsCache = [];
 let oppFilterType = 'all';
 let bookFilterType = 'all';
 let execFilterType = 'all';
 let attrDimFilter = 'all';
+
+function isEn() {
+    return currentLang === 'en';
+}
+
+function t(zh, en) {
+    return currentLang === 'en' ? en : zh;
+}
 
 const ADMIN_PAGE_META = {
     // ================= 实时观测端 (/desk · 8 个苹果 HIG 页面) =================
@@ -121,6 +136,114 @@ const ADMIN_PAGE_META = {
     }
 };
 
+const ADMIN_PAGE_META_EN = {
+    'desk-overview': {
+        path: 'Observation Desk / Overview & Signals / PnL Overview',
+        title: 'Real-Time PnL Overview',
+        desc: 'Unified view of Protected Total NAV, net realized profit after dual-leg fees, active strategy instances, and live executable arbitrage signals.'
+    },
+    'desk-opportunities': {
+        path: 'Observation Desk / Overview & Signals / Live Opportunities',
+        title: 'Live Arbitrage Opportunities',
+        desc: 'Real-time profitable signals after deducting dual-leg exchange fees and L2 orderbook slippage, filterable by strategy archetype and pair.'
+    },
+    'desk-market': {
+        path: 'Observation Desk / Market & Feeds / Orderbooks & Funding',
+        title: 'Multi-Exchange Orderbooks & Funding Rates',
+        desc: 'Compare live Spot & Perpetual orderbook depth across Binance, OKX, and Bybit, highlighting Cash & Carry yields above 25% APR.'
+    },
+    'desk-ws': {
+        path: 'Observation Desk / Market & Feeds / WS Connections',
+        title: 'WebSocket Shards & Bandwidth Governor',
+        desc: 'Monitor per-exchange WebSocket connection shards; idle pairs are automatically unsubscribed to save bandwidth and prevent IP bans.'
+    },
+    'desk-derivatives': {
+        path: 'Observation Desk / Positions & Trades / Hedged Positions',
+        title: 'Delta-Neutral Hedged Positions',
+        desc: 'Track Long-Spot + Short-1x-Perp positions, liquidation safety buffers, 5-level ADL queue indicators, and settled funding yield.'
+    },
+    'desk-oms': {
+        path: 'Observation Desk / Positions & Trades / Trade Blotter & Dust',
+        title: 'Execution Blotter & Residual Dust Sweeper',
+        desc: 'Audit dual-leg fills and automatic single-leg unwinds, export CSV blotters, and sweep fractional coin dust back into USDT.'
+    },
+    'desk-waterfall': {
+        path: 'Observation Desk / Analytics & Safety / PnL Breakdown',
+        title: 'PnL Waterfall Attribution & Alpha Decay',
+        desc: 'Decompose gross spread, funding yield, and Maker rebates against Taker fees & slippage, plus 50ms/150ms spread survival benchmarks.'
+    },
+    'desk-shields': {
+        path: 'Observation Desk / Analytics & Safety / Safety Shields & Alerts',
+        title: 'Black-Swan Defense Shields & Alert Center',
+        desc: '24/7 active guards against suspended-wallet fake-spread traps, stablecoin depegs, and single-venue outages, plus risk rejection logs.'
+    },
+    'adm-wizard': {
+        path: 'Admin Backend / Quick Start / Setup Guide',
+        title: '3-Step Onboarding Setup Guide',
+        desc: 'Complete 1. Exchange Accounts -> 2. Trading Pairs & Market Depth -> 3. Strategy Canary Lifecycle to start automated arbitrage.'
+    },
+    'adm-accounts': {
+        path: 'Admin Backend / Exchanges & Market Data / Exchange Accounts',
+        title: 'Exchange Accounts & Encrypted Vault',
+        desc: 'Manage Binance, OKX, and Bybit accounts/sub-accounts, environments (Paper / Testnet / Mainnet), UTA margin mode, fee tiers, and AES-256-GCM API keys.'
+    },
+    'adm-subscriptions': {
+        path: 'Admin Backend / Exchanges & Market Data / Market Depth Settings',
+        title: 'Market Data Depth & WS Sharding Governor',
+        desc: 'Select BBO Top-of-Book or L2 5 / 20 / 50-level orderbooks with automatic connection sharding, batched frames, and idle-topic pruning.'
+    },
+    'adm-catalog': {
+        path: 'Admin Backend / Exchanges & Market Data / Coin Precision & Wallets',
+        title: 'Instrument Precision & Wallet Health Catalog',
+        desc: 'Sync live exchange tick/lot precision and Perp contract multipliers, and pause cross-exchange spatial trading when deposits/withdrawals are suspended.'
+    },
+    'adm-rules': {
+        path: 'Admin Backend / Arbitrage Rules & Strategies / Trading Pairs Rules',
+        title: 'Granular Trading Pair Routing Rules',
+        desc: 'Configure exactly which pairs are traded, which exchange accounts participate per pair, per-symbol market depth overrides, and minimum net edge.'
+    },
+    'adm-instances': {
+        path: 'Admin Backend / Arbitrage Rules & Strategies / Strategy Management',
+        title: 'Arbitrage Strategy Lifecycle Management',
+        desc: 'Manage strategy parameters and promote instances safely from Shadow Paper (no live orders) to Canary Live ($250 cap) and Production Live.'
+    },
+    'adm-backtest': {
+        path: 'Admin Backend / Arbitrage Rules & Strategies / Strategy Backtest',
+        title: 'Latency-Aware Strategy Backtester',
+        desc: 'Simulate your server-to-exchange network RTT and fee schedule to verify net profitability after latency alpha decay.'
+    },
+    'adm-treasury': {
+        path: 'Admin Backend / Funds & Hedging / Cross-Exchange Transfers',
+        title: 'Cross-Exchange Treasury & Protected In-Flight NAV',
+        desc: 'Rebalance capital across exchanges via the cheapest open blockchain while protecting in-flight transfers from false drawdown kill-switches.'
+    },
+    'adm-hedge': {
+        path: 'Admin Backend / Funds & Hedging / Spot Inventory Hedge',
+        title: 'Macro Spot Working-Inventory Beta Hedger',
+        desc: 'Lock in the USD value of BTC/ETH/SOL spot working inventory with matching 1x Perp shorts so market sell-offs never erode principal.'
+    },
+    'adm-risk': {
+        path: 'Admin Backend / Risk & Notifications / Risk Limits',
+        title: 'Operational Risk Limits & RiskOfficer Master Ceilings',
+        desc: 'Configure max order notional, daily drawdown kill-switch, fake-spread trap ceiling, and stablecoin depeg circuit breakers.'
+    },
+    'adm-alerts': {
+        path: 'Admin Backend / Risk & Notifications / Webhook Notifications',
+        title: 'Feishu / Telegram / Slack Webhook Alerts',
+        desc: 'Push real-time mobile alerts whenever an emergency single-leg rollback, inventory skew, or risk circuit breaker occurs.'
+    },
+    'adm-users': {
+        path: 'Admin Backend / System & Permissions / Roles & Accounts',
+        title: '4-Tier RBAC Roles & Operator Accounts',
+        desc: 'Enforce separation of duties across SuperAdmin, RiskOfficer, QuantOperator, and Viewer roles.'
+    },
+    'adm-system': {
+        path: 'Admin Backend / System & Permissions / Config Backup & Audit Logs',
+        title: 'Config Snapshot Rollback & Immutable Audit Trail',
+        desc: 'Every configuration mutation is versioned in SQLite — roll back to any historical snapshot in one click.'
+    }
+};
+
 const I18N = {
     zh: {
         brand_sub: '多交易所量化套利系统',
@@ -203,12 +326,34 @@ const DEPTH_LABELS = {
     l2_incremental50: '50档全深度'
 };
 
+const DEPTH_LABELS_EN = {
+    bbo: 'BBO (Top-of-Book)',
+    l2_top5: 'L2 Top-5 (Standard)',
+    l2_top20: 'L2 Top-20 (Anti-Slip)',
+    l2_incremental50: 'L2 50-Lvl Full Book'
+};
+
+function depthLabel(k) {
+    return (isEn() ? DEPTH_LABELS_EN : DEPTH_LABELS)[k] || k;
+}
+
 const STAGE_LABELS = {
     backtest: '仅回测',
     shadow_paper: '模拟试跑 (不真下单)',
     canary_live: '小额验证 ($250上限)',
     production_live: '正式全额运行'
 };
+
+const STAGE_LABELS_EN = {
+    backtest: 'Backtest Only',
+    shadow_paper: 'Shadow Paper (No Live Orders)',
+    canary_live: 'Canary Live ($250 Cap)',
+    production_live: 'Production Live'
+};
+
+function stageLabel(k) {
+    return (isEn() ? STAGE_LABELS_EN : STAGE_LABELS)[k] || k;
+}
 
 const ARCH_LABELS = {
     spatial_taker_taker: '跨所现货双边吃单套利',
@@ -217,6 +362,18 @@ const ARCH_LABELS = {
     auto_graph_triangular: '单交易所三角循环套利',
     vip_volume_rebalance_assist: 'VIP 刷量与零费率搬仓'
 };
+
+const ARCH_LABELS_EN = {
+    spatial_taker_taker: 'Cross-CEX Spot Taker-Taker',
+    spatial_maker_taker: 'Cross-CEX Maker-Taker Rebate',
+    derivatives_funding_lifecycle: 'Delta-Neutral Funding Carry',
+    auto_graph_triangular: 'Single-Venue Triangular Cycle',
+    vip_volume_rebalance_assist: 'Zero-Fee Rebalance & VIP Assist'
+};
+
+function archLabel(k) {
+    return (isEn() ? ARCH_LABELS_EN : ARCH_LABELS)[k] || k;
+}
 
 const STRATEGY_GUIDES = {
     spatial_taker_taker: {
@@ -314,24 +471,121 @@ const STRATEGY_GUIDES = {
     }
 };
 
+const STRATEGY_GUIDES_EN = {
+    spatial_taker_taker: {
+        title: 'Cross-Exchange Spot Spatial Arbitrage (Simultaneous Buy & Sell)',
+        oneLiner: 'Buy a coin on whichever exchange is cheaper and sell the exact same amount in the same millisecond on the pricier exchange to pocket the spread.',
+        example: `Suppose <strong>ETH</strong> is trading at <strong>$3,400</strong> on Binance while selling at <strong>$3,408</strong> on OKX — an $8 spread.<br/>
+If you bought on Binance and withdrew on-chain to OKX, the spread would vanish long before confirmation. Instead, you <strong>pre-position USDT on Binance and 1 ETH on OKX</strong>:<br/>
+• <strong>Leg 1 (Same millisecond)</strong>: Spend 3,400 USDT on Binance to <strong>buy 1 ETH</strong>;<br/>
+• <strong>Leg 2 (Same millisecond)</strong>: <strong>Sell 1 ETH</strong> on OKX for 3,408 USDT.<br/>
+<strong>Net Result:</strong> Your total ETH holding is still 1 ETH (shifted from OKX to Binance), and after ~$5 in dual-leg fees your USDT balance is <strong>instantly +$3 richer</strong> with zero directional exposure.`,
+        prepAndParams: `<strong>1. Capital Preparation</strong><br/>
+Hold <strong>50% USDT and 50% Coin on both exchanges</strong> (e.g., $2,000 USDT + 0.5 ETH each). You cannot sell on the expensive venue without inventory!<br/>
+<span class="muted">(Worried about coin price drops? Open a 1x short hedge in [Spot Inventory Hedge] to lock 100% of your USD principal.)</span><br/><br/>
+<strong>2. Recommended Parameters</strong><br/>
+• <strong>Min Net Edge</strong>: Set <strong>4 ~ 6 bps</strong> (fees are already deducted automatically; 5 bps = at least $0.50 net profit per $1,000 traded);<br/>
+• <strong>Market Depth</strong>: Use <strong>BBO</strong> or <strong>L2 Top-5</strong> for BTC/ETH; use <strong>L2 Top-20</strong> for thinner altcoins to avoid slippage.`,
+        pitfalls: `• <strong>What if one leg fills and the other misses?</strong><br/>
+If liquidity disappears on the second leg, the engine automatically flattens the filled leg within milliseconds (costing only a few cents in fees) so you never hold naked directional risk.<br/><br/>
+• <strong>What if one side runs out of coin inventory?</strong><br/>
+Wait for reverse spreads to naturally move inventory back, or use [Cross-Exchange Transfers] to rebalance via low-fee chains like Arbitrum.<br/><br/>
+• <strong>Are huge 3%+ spreads safe?</strong><br/>
+Abnormally wide spreads usually mean deposits/withdrawals are suspended. Our Fake-Spread Trap Shield automatically blocks entry above 150 bps or on frozen wallets.`
+    },
+    spatial_maker_taker: {
+        title: 'Cross-Exchange Maker-Taker Arbitrage (Rest Limit Order First to Cut Fees in Half)',
+        oneLiner: 'Instead of paying two expensive Taker fees, rest a limit order on one exchange first (near-zero fee or Maker rebate) and immediately hedge on the second exchange once filled.',
+        example: `Strategy #1 is fast, but crossing the spread on both sides pays <strong>two Taker fees</strong>, making small everyday spreads unprofitable.<br/>
+Maker-Taker flips the fee math in your favor:<br/>
+• Suppose SOL is <strong>$100.00</strong> on Binance. You rest a passive <strong>Limit Sell at $100.12</strong> on Bybit (paying ~0 Maker fee or earning a negative Maker rebate);<br/>
+• The instant someone buys your $100.12 order on Bybit, the engine <strong>immediately buys SOL at $100.00 on Binance</strong> to replenish inventory.<br/>
+<strong>Net Result:</strong> Cutting fees in half unlocks tight spreads other bots ignore, multiplying daily trade frequency several times over!`,
+        prepAndParams: `<strong>1. Capital Preparation</strong><br/>
+Just like Strategy #1, hold both <strong>USDT and Base Coin</strong> across your paired exchanges. Place the passive Maker leg on the account with your best Maker fee / VIP rebate.<br/><br/>
+<strong>2. Recommended Parameters</strong><br/>
+• <strong>Min Net Edge</strong>: Set <strong>4 ~ 8 bps</strong> (leaves a small cushion in case the hedge venue ticks by 1-2 bps);<br/>
+• <strong>Order Notional</strong>: Keep moderate at <strong>$300 ~ $1,500</strong> so the Taker hedge leg fills 100% on top-of-book depth;<br/>
+• <strong>Market Depth</strong>: <strong>L2 Top-20</strong> is recommended for accurate depth VWAP tracking.`,
+        pitfalls: `• <strong>Does an unfilled resting limit order cost anything?</strong><br/>
+Zero! Unfilled Maker orders pay $0 in fees, and whenever the reference venue moves, the engine cancels and re-quotes automatically.<br/><br/>
+• <strong>When should I be careful?</strong><br/>
+During sudden flash crashes, an aggressive sweep can fill your Maker bid right as the hedge venue ticks lower. Keep single-order size modest — range-bound markets are its sweet spot.`
+    },
+    derivatives_funding_lifecycle: {
+        title: 'Delta-Neutral Cash & Carry (Buy Spot + Short 1x Perp to Collect Funding Yield)',
+        oneLiner: 'Buy Spot and short the exact same quantity on 1x Perpetual futures so price swings cancel out to zero while collecting 8-hour funding payments.',
+        example: `In bullish markets, Perpetual traders pay shorts a <strong>Funding Fee every 8 hours (3x/day)</strong> — often yielding <strong>20% ~ 60%+ APR</strong>.<br/>
+Suppose you allocate <strong>$10,000</strong> to ETH Cash & Carry:<br/>
+• Buy <strong>$5,000 of ETH Spot</strong> and open a matching <strong>$5,000 1x ETH Perp Short</strong>;<br/>
+• If ETH <strong>rises +$500</strong>: Spot gains +$500, Perp short loses -$500 — <strong>principal stays $10,000</strong>;<br/>
+• If ETH <strong>drops -$500</strong>: Spot loses -$500, Perp short gains +$500 — <strong>principal still stays $10,000</strong>!<br/>
+<strong>Net Result:</strong> Zero price-direction risk while collecting funding payouts every 8 hours. Entry fees typically break even in 1-2 days, and the system unwinds both legs automatically if funding turns negative.`,
+        prepAndParams: `<strong>1. Capital Preparation (Simplest Setup!)</strong><br/>
+<strong>You only need pure USDT on a single exchange!</strong> No pre-bought coins and no cross-exchange transfers needed.<br/>
+Using an OKX or Bybit <strong>Unified Trading Account (UTA)</strong> is highly recommended so your Spot leg counts as shared margin collateral.<br/><br/>
+<strong>2. Recommended Parameters</strong><br/>
+• <strong>Order Notional</strong>: Scales smoothly for larger capital — <strong>$1,000 ~ $10,000</strong> per tranche;<br/>
+• <strong>Market Depth</strong>: Not a sub-millisecond race; standard <strong>L2 Top-5</strong> depth is ideal.`,
+        pitfalls: `• <strong>What if a violent rally threatens to liquidate the short leg?</strong><br/>
+We cap leverage at 1x-3x, and if Liquidation Distance ever drops below <strong>15%</strong>, the engine automatically deleverages both legs synchronously before liquidation can occur.<br/><br/>
+• <strong>Which coin should I pick?</strong><br/>
+Check [Orderbooks & Funding] on the Observation Desk and target pairs badged green with <strong>High Yield (> 25% APR)</strong>.`
+    },
+    auto_graph_triangular: {
+        title: 'Single-Exchange Triangular Arbitrage (USDT -> Coin A -> Coin B -> USDT)',
+        oneLiner: 'Using pure USDT inside one exchange, exploit fleeting cross-rate mispricings across three pairs within <1 second to end up with more USDT.',
+        example: `Everyone watches <code>BTC/USDT</code> and <code>ETH/USDT</code>, but exchanges also list the direct cross pair <strong><code>ETH/BTC</code></strong>.<br/>
+When BTC spikes abruptly, <code>BTC/USDT</code> jumps first while <code>ETH/BTC</code> lags by a fraction of a second — letting you buy ETH at an implied discount:<br/>
+• <strong>Leg 1</strong>: Spend <strong>1,000 USDT</strong> to buy BTC;<br/>
+• <strong>Leg 2</strong>: Immediately swap that BTC into discounted ETH via <code>ETH/BTC</code>;<br/>
+• <strong>Leg 3</strong>: Immediately sell ETH back into USDT — receiving <strong>1,001.50 USDT</strong>!<br/>
+<strong>Net Result:</strong> All 3 legs finish in under 1 second, leaving you in <strong>100% pure USDT with +$1.50 net profit</strong> and zero overnight coin inventory.`,
+        prepAndParams: `<strong>1. Capital Preparation</strong><br/>
+<strong>Deposit pure USDT on a single exchange (Binance recommended for deepest cross-pair liquidity)</strong>.<br/>
+<strong>Tip: Enable BNB fee discount!</strong> Because a cycle pays 3 legs of fees, a 25% BNB fee discount doubles the number of profitable cycles.<br/><br/>
+<strong>2. Recommended Parameters</strong><br/>
+• <strong>Min Net Edge</strong>: Set <strong>5 ~ 8 bps</strong> (all 3 leg fees are already deducted by the engine);<br/>
+• <strong>Order Notional</strong>: Cross pairs (<code>ETH/BTC</code>, <code>SOL/BTC</code>) have thinner books — <strong>$500 ~ $2,000</strong> avoids slippage.`,
+        pitfalls: `• <strong>What if Leg 3 moves after Leg 1 & 2 fill?</strong><br/>
+The coordinator immediately exits the intermediate coin back to USDT at market so you never hold unhedged altcoins overnight.<br/><br/>
+• <strong>Tiny leftover coin fractions?</strong><br/>
+3-leg fills leave small lot-step dust; click [Sweep Dust to USDT] in [Trade Blotter & Dust] anytime to convert them cleanly.`
+    },
+    vip_volume_rebalance_assist: {
+        title: 'Zero-Fee Inventory Rebalancer & VIP Volume Farming Assistant',
+        oneLiner: 'Note: This is an operational utility, not a profit-seeking alpha bot! It rebalances split coin/USDT inventory at break-even (saving withdrawal fees) while building 30-day VIP volume.',
+        example: `<strong>When is this tool most useful?</strong><br/>
+• <strong>Use Case 1 (Zero-Withdrawal-Fee Inventory Rebalance)</strong>: After a busy morning of spatial arbitrage, Binance might hold only USDT while OKX holds all your ETH. Instead of paying on-chain gas fees and waiting 15 minutes, this bot waits for moments when prices align at <strong>zero net loss after fees</strong>, buying ETH back on Binance and selling on OKX for free!<br/><br/>
+• <strong>Use Case 2 (Climbing Exchange VIP Fee Tiers)</strong>: Higher 30-day volume unlocks lower Taker/Maker fees across all your primary alpha strategies.`,
+        prepAndParams: `<strong>Recommended Parameters</strong><br/>
+• <strong>Min Net Edge</strong>: Set <strong>0.1 ~ 1.0 bps</strong> (executes at break-even or +a few cents after covering dual-leg fees);<br/>
+• <strong>Order Notional</strong>: <strong>$500 ~ $2,000</strong> in gradual tranches;<br/>
+• Keep it <strong>Paused</strong> whenever your inventory is already balanced and you aren't farming a VIP tier.`,
+        pitfalls: `• <strong>Could it bleed fees trying to farm volume?</strong><br/>
+No — the engine strictly requires gross spread to cover 100% of dual-leg fees (net >= +0.1 bps) and remains bound by the global Daily Drawdown Kill-Switch.`
+    }
+};
+
 function buildStrategyGuideHtml(archKey) {
-    const g = STRATEGY_GUIDES[archKey] || STRATEGY_GUIDES.spatial_taker_taker;
+    const dict = isEn() ? STRATEGY_GUIDES_EN : STRATEGY_GUIDES;
+    const g = dict[archKey] || dict.spatial_taker_taker;
     return `
         <div class="guide-hero">
             <div class="guide-hero-title">${g.title}</div>
-            <div class="guide-hero-summary"><strong>说明：</strong>${g.oneLiner}</div>
+            <div class="guide-hero-summary"><strong>${t('说明：', 'Summary: ')}</strong>${g.oneLiner}</div>
         </div>
         <div class="guide-card">
-            <div class="guide-card-title">💡 举个真实例子：钱到底是怎么赚到手的？</div>
+            <div class="guide-card-title">${t('💡 举个真实例子：钱到底是怎么赚到手的？', '💡 Real-World Example: How Does It Make Money?')}</div>
             <div class="guide-card-body">${g.example}</div>
         </div>
         <div class="guide-grid">
             <div class="guide-card">
-                <div class="guide-card-title">💰 开跑前准备 &amp; 参数怎么填？</div>
+                <div class="guide-card-title">${t('💰 开跑前准备 & 参数怎么填？', '💰 Capital Prep & Recommended Parameters')}</div>
                 <div class="guide-card-body">${g.prepAndParams}</div>
             </div>
             <div class="guide-card">
-                <div class="guide-card-title">⚠️ 会亏钱吗？有啥要注意的坑？</div>
+                <div class="guide-card-title">${t('⚠️ 会亏钱吗？有啥要注意的坑？', '⚠️ Key Risks & Built-in Safeguards')}</div>
                 <div class="guide-card-body">${g.pitfalls}</div>
             </div>
         </div>
@@ -339,6 +593,7 @@ function buildStrategyGuideHtml(archKey) {
 }
 
 function renderModalStrategyGuide(archKey) {
+    activeGuideArch = archKey;
     document.querySelectorAll('#modal-seg-strategy-guide .inline-seg-btn').forEach(b => {
         b.classList.toggle('active', b.getAttribute('data-arch') === archKey);
     });
@@ -346,12 +601,21 @@ function renderModalStrategyGuide(archKey) {
     if (el) el.innerHTML = buildStrategyGuideHtml(archKey);
 }
 
+function updateGuideModalHeaderTitle() {
+    const titleEl = document.getElementById('modal-guide-title');
+    if (!titleEl) return;
+    if (activeGuideCustomTitle) {
+        titleEl.textContent = t(`策略详解：${activeGuideCustomTitle}`, `Strategy Guide: ${activeGuideCustomTitle}`);
+    } else {
+        titleEl.textContent = t('策略详解：这 5 种策略到底是怎么赚钱的？', 'Strategy Guide: How Each of the 5 Arbitrage Strategies Works');
+    }
+}
+
 function openStrategyGuideModal(archKey, customTitle) {
     const key = STRATEGY_GUIDES[archKey] ? archKey : 'spatial_taker_taker';
-    const titleEl = document.getElementById('modal-guide-title');
-    if (titleEl) {
-        titleEl.textContent = customTitle ? `策略详解：${customTitle}` : '策略详解：这 5 种策略到底是怎么赚钱的？';
-    }
+    activeGuideArch = key;
+    activeGuideCustomTitle = customTitle || null;
+    updateGuideModalHeaderTitle();
     renderModalStrategyGuide(key);
     openModal('modal-strategy-guide');
 }
@@ -373,7 +637,7 @@ async function apiFetch(url, options = {}) {
     const res = await fetch(url, Object.assign({}, options, { headers }));
     const data = await res.json().catch(() => ({}));
     if (!res.ok || data.ok === false) {
-        throw new Error(data.error || data.message || `请求失败 (${res.status})`);
+        throw new Error(data.error || data.message || `HTTP Error (${res.status})`);
     }
     return data;
 }
@@ -406,7 +670,13 @@ function localizeName(raw) {
 function localizeStrategyLabel(raw) {
     if (!raw) return '--';
     const key = String(raw).toLowerCase();
-    if (currentLang !== 'zh') return raw;
+    if (isEn()) {
+        if (key.includes('maker')) return 'Maker-Taker Rebate';
+        if (key.includes('spatial')) return 'Cross-CEX Spatial';
+        if (key.includes('funding')) return 'Funding Carry';
+        if (key.includes('triangular')) return 'Triangular Cycle';
+        return raw;
+    }
     if (key.includes('spatial')) return '跨所现货搬砖';
     if (key.includes('funding')) return '期现吃资金费';
     if (key.includes('triangular')) return '单所三角循环';
@@ -422,7 +692,7 @@ function strategyTagClass(raw) {
 }
 
 function localizeTradeSummary(raw) {
-    if (!raw || currentLang !== 'zh') return raw || '';
+    if (!raw || isEn()) return raw || '';
     return String(raw)
         .replace(/Cash & Carry/gi, '期现对冲吃息')
         .replace(/Spot Buy/gi, '现货买入')
@@ -438,17 +708,485 @@ function localizeTradeSummary(raw) {
 
 function localizeSeverity(sev) {
     const s = String(sev || '').toLowerCase();
-    if (currentLang !== 'zh') return sev;
+    if (isEn()) {
+        if (s === 'critical') return 'Critical';
+        if (s === 'warning') return 'Warning';
+        return 'Info';
+    }
     if (s === 'critical') return '严重告警';
     if (s === 'warning') return '风险提醒';
     return '系统通知';
+}
+
+// Reversible static DOM translation dictionary for static labels, headers, buttons, options & callouts
+const CALLOUT_EN_MAP = [
+    ['期现对冲稳健收息说明', '<strong>Delta-Neutral Cash &amp; Carry Guide:</strong> The engine buys Spot and shorts an equal notional of 1x Perpetual futures so price swings cancel out to zero, capturing 8h/4h funding payouts. If Liquidation Distance drops below <strong>15%</strong>, both legs automatically deleverage to prevent liquidation.'],
+    ['欢迎使用套利系统管理后台', '<strong>Welcome to ArbitrageOS Admin Console!</strong> Complete just 3 steps to start automated multi-exchange arbitrage: ① Configure accounts &amp; fees in <strong>[Exchange Accounts]</strong> &rarr; ② Select active pairs, accounts &amp; depth in <strong>[Trading Pairs Rules]</strong> &rarr; ③ Enable or stage strategies in <strong>[Strategy Management]</strong>.'],
+    ['银行级加密', '<strong>Security &amp; Gross-Up Note:</strong> You may bind multiple master or sub-accounts per exchange. API secrets are encrypted with <strong>AES-256-GCM</strong> at rest and never returned in plaintext. When BNB/OKB fee discount is unchecked, Spot Buy orders automatically gross up base quantity so net received coins match the short/sell leg.'],
+    ['为什么要设置行情深度', '<strong>Why Configure Market Depth?</strong> Exchanges enforce strict WebSocket rate limits and VIP tiers (full L2 books consume high bandwidth, and Bybit caps each SUBSCRIBE frame to 10 topics). Select your default tier below — the governor automatically batches subscriptions, opens new WS shards above capacity, and <strong>unsubscribes idle pairs</strong>.'],
+    ['不同交易所对同一个币', '<strong>Precision &amp; Wallet Health Note:</strong> Exchanges define different lot steps and Perp contract multipliers (e.g., 1 OKX BTC Perp contract = 0.01 BTC). Orders are automatically quantized to cross-venue LCM steps. If an exchange suspends deposits/withdrawals, mark it paused on the right to halt spatial arbitrage on that asset.'],
+    ['核心配置页', '<strong>Core Routing Matrix:</strong> Govern <strong>which trading pairs are allowed, which exchange accounts trade each pair, and per-symbol market depth overrides</strong>. Use the toggle switch to enable/unsubscribe pairs on the fly, or click <strong>[Edit]</strong> to bind accounts and thresholds.'],
+    ['为什么要用系统的跨所划转登记', '<strong>Why Use Protected Cross-Exchange Transfers?</strong> Spatial arbitrage eventually shifts USDT to Venue A and Coins to Venue B. Initiating transfers below: 1) Auto-selects the cheapest open blockchain on both venues (e.g., Arbitrum at $0.10 fee); 2) <strong>In-Flight NAV Protection:</strong> funds confirming on-chain remain counted in Protected Total NAV so withdrawals never false-trigger the Daily Drawdown Kill-Switch.'],
+    ['什么是现货底仓保值对冲', '<strong>What Is Macro Spot Working-Inventory Hedging?</strong> Cross-exchange spatial arbitrage requires holding working BTC/ETH/SOL spot inventory ready to sell. Click <strong>[Sync 100% Base-Inventory Hedge]</strong> below to open matching 1x Perp shorts against your aggregate spot holdings — locking in USD principal value even if the crypto market drops 20%.']
+];
+
+const STATIC_ATTR_EN = {
+    '当前登录角色权限': 'Active RBAC Role',
+    '按币种搜索 (如 BTC、ETH、SOL)...': 'Filter by pair (e.g. BTC, ETH, SOL)...',
+    '搜索币对或交易所 (如 ETH、OKX)...': 'Search pair or exchange (e.g. ETH, OKX)...',
+    '搜索币对，例如 BTC 或 ARB...': 'Search pair (e.g. BTC or ARB)...',
+    '搜索币对 (如 BTC、ARB、XRP)...': 'Search pair (e.g. BTC, ARB, XRP)...',
+    '模拟盘无需填写': 'Leave blank in Paper mode',
+    '仅欧易 OKX 需填写': 'Required for OKX only'
+};
+
+const STATIC_TEXT_EN = {
+    '配置版本:': 'Config Ver:',
+    '行情省流:': 'WS Saved:',
+    '运行时间:': 'Uptime:',
+    '实时连接正常': 'WS Connected',
+    '当前模式: 模拟盘': 'Mode: Paper Sim',
+    '行情源: 自动混合': 'Feed: Hybrid Auto',
+    '当前身份: 超级管理员 (全部权限)': 'Role: SuperAdmin (Full Control)',
+    '当前身份: 风控总监 (管风控红线)': 'Role: RiskOfficer (Risk Ceilings)',
+    '当前身份: 交易操作员 (管币对/策略)': 'Role: QuantOperator (Pairs & Strategies)',
+    '当前身份: 只读观察员 (仅可查看)': 'Role: Viewer (Read-Only)',
+    '深色外观': 'Dark Mode',
+    '浅色外观': 'Light Mode',
+    '暂停自动下单': 'Pause Auto-Exec',
+    '恢复自动下单': 'Resume Auto-Exec',
+    '紧急停机': 'Kill Switch',
+    '模拟演练工具 ▾': 'Sim Drills ▾',
+    '收起演练工具 ▴': 'Hide Drills ▴',
+    '去后台配币对与策略 →': 'Configure Pairs & Strategies →',
+    '全局紧急风控停机已开启，系统已停止一切自动下单。': 'Emergency Circuit Breaker Active — All automated order submission halted.',
+    '解除停机恢复运行': 'Reset Breaker & Resume',
+    '模拟盘场景演练工具': 'Paper Mode Scenario Drills',
+    '（仅在模拟盘下生效：一键触发套利机会、单边失败应急平仓或假差价风控拦截）': '(Paper Mode only: inject live arbitrage spreads, single-leg rollback drills, or fake-spread traps)',
+    '模拟跨所搬砖 (ETH)': 'Inject Spatial Spread (ETH)',
+    '模拟高费率吃息 (SOL)': 'Inject High Funding (SOL)',
+    '模拟三角循环 (ETH/BTC)': 'Inject Triangular Cycle (ETH/BTC)',
+    '测试单边失败自动平仓': 'Drill Single-Leg Rollback',
+    '测试假差价陷阱拦截': 'Drill Fake-Spread Trap',
+    '总资产净值（含跨所提币在途）': 'Total Protected NAV (Incl. In-Flight)',
+    '在途保护': 'NAV Protected',
+    '累计落袋净利润（已扣全部费用）': 'Cumulative Net Realized PnL (After Fees)',
+    '实收净利': 'Net Realized',
+    '交易胜率与盈亏比': 'Win Rate & Profit Factor',
+    '成交质量': 'Fill Quality',
+    '信号 50 毫秒存活率': '50ms Alpha Survival Rate',
+    '手速优势': 'Latency Edge',
+    '双边成功成交 / 异常自动平仓': 'Dual-Leg Fills / Auto-Unwinds',
+    '执行可靠性': 'Execution SLA',
+    '今日最大回撤 / 停机安全水位': 'Daily Max Drawdown / Kill-Switch Buffer',
+    '水位安全': 'Buffer Safe',
+    '累计净利润增长曲线 (USD)': 'Cumulative Net Realized PnL Curve (USD)',
+    '运行中的套利策略看板': 'Active Arbitrage Strategy Instances',
+    '管理策略 →': 'Manage Strategies →',
+    '策略名称与覆盖币对': 'Strategy Instance & Symbols',
+    '运行阶段': 'Lifecycle Stage',
+    '成交 / 试跑': 'Fills / Shadow',
+    '累计净盈亏': 'Net Realized PnL',
+    '最新捕捉到的净赚钱套利信号': 'Latest Executable Net-Positive Arbitrage Signals',
+    '查看全部机会与分类筛选 →': 'View All Signals & Filters →',
+    '发现时间': 'Time',
+    '套利类型': 'Archetype',
+    '买卖执行路径': 'Execution Route',
+    '买卖执行路径说明': 'Execution Route Summary',
+    '毛差价': 'Gross Edge',
+    '盘口毛差价': 'Gross Spread',
+    '双边手续费': 'Est. Fees',
+    '净赚比例': 'Net Edge',
+    '扣费净赚比例': 'Net Edge (After Fees)',
+    '建议本金': 'Notional',
+    '投入本金': 'Notional',
+    '预计净赚': 'Est. Net Profit',
+    '预计落袋净赚': 'Expected Net Profit',
+    '全部机会': 'All Signals',
+    '跨所现货搬砖': 'Cross-CEX Spatial',
+    '期现吃资金费': 'Funding Carry',
+    '单所三角循环': 'Triangular Cycle',
+    '模拟触发一条差价信号': 'Inject Spatial Signal',
+    '永续合约资金费率与年化收益排行': 'Perpetual Funding Rate & Annualized Yield Leaderboard',
+    '年化 > 25% 自动高亮提示期现吃息机会': 'Auto-highlights Cash & Carry opportunities > 25% APR',
+    '模拟高费率行情 (SOL)': 'Simulate High Funding (SOL)',
+    '交易币对': 'Trading Pair',
+    '交易所': 'Exchange',
+    '单次资金费率': 'Funding Rate',
+    '折合年化收益 (APR)': 'Implied Annual Yield (APR)',
+    '合约标记价格': 'Mark Price',
+    '数据源': 'Feed Source',
+    '各交易所实时买卖盘口对比': 'Live Multi-Exchange Spot & Perp Orderbook Matrix',
+    '全部市场': 'All Markets',
+    '仅看现货': 'Spot Only',
+    '仅看永续合约': 'Perp Only',
+    '市场类型': 'Instrument',
+    '买一价 (Bid)': 'Best Bid',
+    '卖一价 (Ask)': 'Best Ask',
+    '盘口内点差': 'Book Spread',
+    '买盘前档挂单额': 'Top Bid Depth',
+    '卖盘前档挂单额': 'Top Ask Depth',
+    '当前活跃订阅行情流': 'Active Subscribed Streams',
+    '按需订阅': 'On-Demand',
+    '仅订阅已启用币对与策略所需的盘口': 'Subscribes strictly to enabled pairs & active strategies',
+    '已自动退订闲置频道': 'Auto-Pruned Idle Topics',
+    '零浪费': 'Zero Waste',
+    '后台停用币对后立即自动释放连接': 'Immediately frees WS streams when a pair is disabled',
+    '已为服务器节省流量带宽': 'Server Bandwidth Saved',
+    '省流加速': 'Bandwidth Saved',
+    'WebSocket 连接池分片负载明细': 'WebSocket Connection Shard Pool & Load Topology',
+    '去后台调整盘口深度档位 →': 'Configure Depth Tiers →',
+    '连接分片编号': 'Shard ID',
+    '所属交易所': 'Exchange',
+    '连接负载占比': 'Shard Load',
+    '已承载频道 / 单连接上限': 'Streams / Shard Cap',
+    '预估实时带宽': 'Est. Bandwidth',
+    '当前承载频道示例': 'Sample Active Channels',
+    '当前持仓中的期现对冲仓位': 'Open Delta-Neutral Cash & Carry Positions',
+    '模拟新建一笔期现仓位': 'Open Demo Carry Position',
+    '模拟结算一次资金费利息': 'Settle 8h Funding Cycle',
+    '交易所 / 币对': 'Venue / Pair',
+    '状态': 'Status',
+    '持仓规模': 'Position Size',
+    '杠杆 / 保证金率': 'Lev / Margin',
+    '距强平安全距离': 'Dist. to Liq',
+    'ADL 队列灯': 'ADL Queue',
+    '回本天数': 'Breakeven',
+    '当前年化': 'Current APR',
+    '已收利息': 'Accrued Funding',
+    '总净利': 'Net PnL',
+    '操作': 'Actions',
+    '历史成交与异常自动平仓对账单': 'Historical Execution & Auto-Rollback Blotter',
+    '全部记录': 'All Trades',
+    '双边成功成交': 'Dual-Leg Filled',
+    '单边失败已自动平仓': 'Auto-Unwound',
+    '导出 Excel / CSV 对账单': 'Export CSV Blotter',
+    '成交时间': 'Timestamp',
+    '策略类型': 'Archetype',
+    '执行结果': 'Status',
+    '交易路径详情': 'Execution Summary',
+    '成交本金': 'Notional',
+    '实际落袋净盈亏': 'Realized Net PnL',
+    '执行耗时': 'Latency',
+    '零散碎币余额归集（满 $5 可一键换回 USDT）': 'Residual Coin Dust Sweeper (>= $5 Sweepable to USDT)',
+    '一键把碎币换成 USDT': 'Sweep Dust to USDT',
+    '币种': 'Asset',
+    '碎币数量': 'Dust Qty',
+    '折合美元': 'Est. USD',
+    '归集状态': 'Sweep Status',
+    '自动识别的单所三角套利闭环': 'Auto-Discovered Single-Venue Triangular Cycles',
+    '闭环编号': 'Cycle ID',
+    '计价本金': 'Quote Asset',
+    '第 1 步换币': 'Leg 1',
+    '第 2 步过渡': 'Leg 2 (Cross)',
+    '第 3 步回本金': 'Leg 3 (Exit)',
+    '收益与成本构成账单（每一分钱怎么赚、怎么扣的一目了然）': 'PnL Waterfall Attribution (Gross Alpha vs. Execution Costs)',
+    '多维净利润贡献榜': 'Multi-Dimensional Net PnL Attribution',
+    '全部维度': 'All Dimensions',
+    '按策略': 'By Strategy',
+    '按币对': 'By Pair',
+    '按交易所': 'By Exchange',
+    '统计维度': 'Dimension',
+    '名称': 'Name',
+    '累计净盈亏 (USD)': 'Net Realized PnL (USD)',
+    '信号 50 毫秒 / 150 毫秒后差价存活率实测': '50ms / 150ms Post-Signal Spread Decay Benchmarks',
+    '套利路径': 'Route Key',
+    '发现时净利': 'Initial Edge',
+    '50ms 后残余': 'After 50ms',
+    '150ms 后残余': 'After 150ms',
+    '实测评估': 'Verdict',
+    '极端行情三大自动保护盾（全天候防假差价陷阱、稳定币脱锚与单所故障）': 'Active Black-Swan Defense Shields (24/7 Fake-Spread, Depeg & Venue Fault Guards)',
+    '风控自动拦截拒单记录': 'Automated Pre-Trade Risk Rejections',
+    '测试触发一次假差价拦截': 'Test Fake-Spread Rejection',
+    '拦截时间': 'Timestamp',
+    '涉及路径': 'Route Key',
+    '拦截原因说明': 'Rejection Reason',
+    '系统安全通知与告警历史': 'Security & Risk Alert Feed',
+    '全部标为已读': 'Acknowledge All',
+    '时间': 'Time',
+    '级别': 'Severity',
+    '事件标题': 'Alert Title',
+    '详细说明': 'Details',
+    '第 1 步 · 配置交易所账号': 'Step 1 · Exchange Accounts',
+    '添加 Binance / OKX / Bybit 账户': 'Bind Binance / OKX / Bybit Vault',
+    '设置您使用的是模拟盘还是实盘 API Key、普通账户还是统一保证金账户 (UTA)，以及您的手续费折扣。': 'Configure Paper/Testnet/Mainnet mode, Classic vs. Unified Trading Account (UTA), and VIP fee tiers.',
+    '去配置交易所账户 →': 'Configure Accounts →',
+    '第 2 步 · 选择套利币对与深度': 'Step 2 · Pairs & Market Depth',
+    '决定只跑哪些币、用哪些交易所': 'Choose Active Pairs, Venues & Depth',
+    '比如设置 BTC 只用一档极速行情、ARB 山寨币只在币安和 Bybit 之间跑并用 20 档深度防滑点。没开启的币自动不订阅。': 'e.g., Run BTC on BBO fast feed and ARB across Binance/Bybit on L2 Top-20 depth. Idle pairs auto-unsubscribe.',
+    '去设置套利币对 →': 'Configure Pair Rules →',
+    '第 3 步 · 选择并启动套利策略': 'Step 3 · Launch Arbitrage Strategies',
+    '开启搬砖 / 吃资金费率 / 三角套利': 'Stage Spatial / Funding / Triangular Bots',
+    '支持一键套用成熟模板。建议新策略先选「模拟试跑（只算收益不真下单）」，观察赚钱后再切「正式运行」。': 'Instantiate institutional presets in 1 click. Start in Shadow Paper mode before promoting to Production Live.',
+    '去管理套利策略 →': 'Manage Strategies →',
+    '常用套利方案模板（点击即可一键添加到您的策略列表中）': 'Institutional Strategy Preset Marketplace (1-Click Instantiate)',
+    '全部交易所': 'All Exchanges',
+    '仅看 Binance (币安)': 'Binance Only',
+    '仅看 OKX (欧易)': 'OKX Only',
+    '仅看 Bybit': 'Bybit Only',
+    '+ 新增交易所账户': '+ Add Exchange Account',
+    '账户标识': 'Account ID',
+    '账户名称 / 交易所': 'Label / Exchange',
+    '当前环境': 'Environment',
+    '账户模式': 'Margin Mode',
+    '手续费优惠说明': 'Fee Tier & Token Discount',
+    '现货手续费 (挂单/吃单)': 'Spot Fee (Maker/Taker)',
+    '合约吃单费': 'Perp Taker Fee',
+    '网络与时间同步': 'Health & Clock Sync',
+    '第一步：选择全局默认盘口行情深度（点击卡片选择）': 'Step 1: Select Global Default Orderbook Depth Tier (Click Card to Select)',
+    '1. 一档买一卖一极速行情 (BBO)': '1. Top-of-Book Best Bid/Offer (BBO)',
+    '延迟最低 · 最省流量': 'Lowest Latency · Ultra-Light',
+    '只接收最优买一价和卖一价。无需任何交易所高阶 L2 权限，适合 BTC、ETH 等盘口极厚的主流币小额快速套利。': 'Streams best bid & ask only. Requires zero VIP L2 permissions; ideal for ultra-fast BTC & ETH execution.',
+    '2. 5 档买卖盘口深度 (L2-5档)': '2. 5-Level Orderbook Depth (L2 Top-5)',
+    '日常默认推荐': 'Recommended Default',
+    '所有交易所均免费开放。系统会综合前 5 档挂单数量计算真实成交均价，防止买一量不够导致滑点亏钱。': 'Free across all venues. Sweeps 5 book levels to compute true VWAP fill prices and prevent top-level slippage.',
+    '3. 20 档买卖盘口深度 (L2-20档)': '3. 20-Level Orderbook Depth (L2 Top-20)',
+    '山寨币 / 中大额推荐': 'Best for Altcoins & Larger Size',
+    '适合挂单较薄的山寨币（如 ARB、XRP、DOGE）或单笔金额较大的订单，精准测算吃单深度。': 'Ideal for thinner altcoin books (ARB, XRP, DOGE) or larger ticket sizes requiring deep VWAP sweep protection.',
+    '4. 50 档本地增量订单簿 (L2-50档)': '4. 50-Level Incremental Orderbook (L2-50)',
+    '大资金专线模式': 'Institutional Colocation Mode',
+    '在本地内存实时拼接 50 档深度并校验丢包序号（丢包自动重连校准），带宽消耗较高，适合云服务器专线环境。': 'Maintains local 50-level delta orderbooks with sequence gap validation & auto-resync; suited for dedicated cloud servers.',
+    '行情推送速度': 'WebSocket Push Frequency',
+    '实时极速推送 (有变动立即推送)': 'Real-Time Tick-by-Tick (Immediate)',
+    '每 100 毫秒推送一次 (标准推荐)': 'Every 100ms (Balanced Default)',
+    '每 1 秒推送一次 (低配服务器省流模式)': 'Every 1000ms (Low-Bandwidth Mode)',
+    '100毫秒兼顾低延迟与 CPU 占用，适合绝大多数套利场景。': '100ms balances sub-frame responsiveness with low CPU overhead across multi-pair feeds.',
+    '单条连接最多订阅频道数': 'Max Channels per WS Shard',
+    '超过此数量时，系统会自动新建第 2、第 3 条连接分摊压力，防止被交易所断开。': 'Automatically spawns additional WS connection shards above this cap to avoid exchange disconnects.',
+    '每次发送订阅指令包含几个币对': 'Topics per SUBSCRIBE Batch Frame',
+    '建议保持 10（Bybit 官方规定单次订阅请求不能超过 10 个）。': 'Keep at 10 (enforces Bybit V5 max 10 args per subscription control frame).',
+    '保存行情订阅设置': 'Save Subscription Settings',
+    '当前系统实际正在订阅的交易所频道清单（未启用的币对已自动退订）': 'Active Native Exchange Subscription Channels (Disabled Pairs Auto-Unsubscribed)',
+    '币对': 'Trading Pair',
+    '现货/合约': 'Instrument',
+    '采用的深度档位': 'Active Depth Tier',
+    '实际发送给交易所的频道名': 'Native Exchange WS Channel',
+    '从交易所官网同步最新精度规则': 'Sync Live Exchange Precision Specs',
+    '最小价格变动': 'Price Tick',
+    '最小数量单位': 'Lot Step',
+    '每张合约面值': 'Contract Multiplier',
+    '最低下单金额': 'Min Notional',
+    '资金费结算间隔': 'Funding Interval',
+    '充币/提币状态': 'Wallet Status',
+    '全部状态': 'All Statuses',
+    '仅看已启用': 'Enabled Only',
+    '仅看已停用': 'Disabled Only',
+    '+ 新增套利币对': '+ Add Pair Rule',
+    '启用开关': 'Active Toggle',
+    '分类': 'Category',
+    '允许套利的现货账户': 'Allowed Spot Accounts',
+    '允许套利的合约账户': 'Allowed Perp Accounts',
+    '采用行情深度': 'Depth Tier',
+    '最低净利要求': 'Min Net Edge',
+    '单笔金额上限': 'Max Order USD',
+    '禁止交易方向': 'Blocked Directions',
+    '当前已配置的策略列表': 'Configured Strategy Instances',
+    '新策略建议先「模拟试跑」，确认赚钱后再切「正式运行」': 'Start new strategies in Shadow Paper mode before promoting to Production Live',
+    'ⓘ 策略详解说明': 'ⓘ Strategy Guide',
+    '+ 从模板添加策略': '+ Add from Preset',
+    '策略名称': 'Strategy Instance',
+    '当前运行阶段': 'Lifecycle Stage',
+    '监控套利币对': 'Assigned Pairs',
+    '单笔下单额': 'Order Size',
+    '信号存活率': '50ms Survival',
+    '策略模拟回测（测算在您的网络延迟和手续费下能否赚钱）': 'Latency-Aware Event Backtester (Simulate RTT Decay & Fee Schedule)',
+    '测试交易币对': 'Target Trading Pair',
+    '选择策略交易方式': 'Strategy Execution Mode',
+    '跨所双边同时吃单 (速度快，付双边吃单手续费)': 'Cross-CEX Taker-Taker (Fastest IOC, Dual Taker Fees)',
+    '一所先挂单、成交后另一所对冲 (省手续费/享返佣)': 'Cross-CEX Maker-Taker (Passive Maker Rebate + IOC Hedge)',
+    '服务器到交易所网络延迟 (毫秒)': 'Server-to-Exchange RTT Latency (ms)',
+    '东京/香港/新加坡云服务器一般为 5~25 毫秒。': 'Tokyo / HK / Singapore cloud instances typically measure 5~25 ms.',
+    '最低净利润门槛 (bps，万分之几)': 'Min Net Profit Threshold (bps)',
+    '4 bps = 万分之 4 (0.04%) 净利润。': '4 bps = 0.04% net edge after all fees.',
+    '单边交易手续费 (bps)': 'Single-Leg Fee Rate (bps)',
+    '7.5 bps = 0.075%（如币安使用 BNB 抵扣后的现货吃单费率）。': '7.5 bps = 0.075% (e.g., Binance Spot Taker with BNB discount).',
+    '模拟回放行情次数': 'Replay Tick Sample Count',
+    '开始运行回测': 'Run Simulation Backtest',
+    '点击上方【开始运行回测】查看成交笔数、因网络延迟错失的订单数、胜率与预计净收益。': 'Click [Run Simulation Backtest] above to inspect executed trades, latency-missed signals, win rate, and net PnL.',
+    '发起跨交易所资金调拨': 'Initiate Protected Cross-Exchange Capital Transfer',
+    '从哪个交易所转出': 'Source Exchange',
+    '转入到哪个交易所': 'Destination Exchange',
+    '划转币种': 'Transfer Asset',
+    '划转数量': 'Amount',
+    '系统将自动匹配双端开放且手续费最低的转账网络。': 'Automatically routes via the lowest-fee open blockchain across both exchanges.',
+    '提交跨所资金划转': 'Submit Protected Transfer',
+    '跨所划转在途记录与账户余额核对': 'In-Flight Cross-Chain Transfers & Ledger Reconciliation',
+    '核对本地账本与交易所余额是否一致': 'Reconcile Exchange Balances',
+    '单号': 'Tx ID',
+    '币种与区块链网络': 'Asset & Chain',
+    '划转方向': 'Direction',
+    '转出数量': 'Gross Amount',
+    '链上提币费': 'Chain Fee',
+    '实际到账数量': 'Net Arrival',
+    '当前状态': 'Status',
+    '各币种现货库存与合约保值空单覆盖表': 'Aggregate Spot Working Inventory & 1x Perp Short Hedge Coverage',
+    '一键开启 100% 底仓保值对冲': 'Sync 100% Base-Inventory Hedge',
+    '关闭底仓对冲': 'Close Macro Hedge',
+    '全部交易所现货总库存': 'Total Spot Inventory',
+    '已开立保值合约空单': 'Macro Perp Short Qty',
+    '未对冲风险敞口 ($)': 'Unhedged Beta ($)',
+    '保值覆盖率': 'Hedge Coverage',
+    '一、日常交易风控限额（交易员可在最高红线范围内调整）': '1. Operational Risk Limits (Adjustable by QuantOperator within Master Ceilings)',
+    '单笔订单最大金额 (USD)': 'Max Single-Order Notional (USD)',
+    '超过此金额的套利单会被自动拦截。': 'Orders exceeding this notional are blocked pre-trade.',
+    '合约总持仓金额上限 (USD)': 'Max Total Exposure Notional (USD)',
+    '所有期现对冲仓位加起来不能超过此金额。': 'Aggregate hedged derivatives exposure cap.',
+    '每日最大亏损自动停机线 (USD)': 'Daily Max Drawdown Kill-Switch (USD)',
+    '当日累计回撤达到该金额时，系统立即自动熔断停机保护本金。': 'Automatically trips global circuit breaker if intraday drawdown hits this threshold.',
+    '行情过期超时限制 (毫秒)': 'Max Orderbook Staleness (ms)',
+    '若某交易所超过 8 秒没推新价格，禁止在该所下单。': 'Blocks execution on any venue whose WebSocket book is older than this threshold.',
+    '连续下单失败自动停机次数': 'Max Consecutive Leg Failures',
+    '连续出现单边拒单达到此次数立即停机排查。': 'Trips circuit breaker after N consecutive rejected legs.',
+    '同一路径重复下单间隔 (毫秒)': 'Per-Route Cooldown (ms)',
+    '防止在同一毫秒对同一盘口重复发单。': 'Prevents duplicate firing on the same orderbook snapshot.',
+    '保存日常风控设置': 'Save Operational Risk Limits',
+    '二、风控总监最高安全红线与黑天鹅保护（仅「风控总监 / 超级管理员」可修改）': '2. RiskOfficer Master Ceilings & Black-Swan Guards (RiskOfficer / SuperAdmin Only)',
+    '临时隔离/恢复 Bybit 交易所': 'Toggle Bybit Fault Isolation',
+    '单笔金额绝对上限红线 ($)': 'Hard Order Notional Ceiling ($)',
+    '交易操作员在上方填写的单笔金额绝不能超过此红线。': 'QuantOperators receive HTTP 403 if operational limits exceed this hard ceiling.',
+    '总持仓绝对上限红线 ($)': 'Hard Total Exposure Ceiling ($)',
+    '单日亏损绝对红线 ($)': 'Hard Daily Drawdown Ceiling ($)',
+    '异常假差价拦截上限 (bps)': 'Fake-Spread Trap Ceiling (bps)',
+    '150 bps = 1.5%。跨所现货差价超过 1.5% 通常是某所暂停充提导致的假差价，自动拒单防被套。': '150 bps = 1.50%. Rejects suspicious cross-venue spreads caused by suspended wallets.',
+    '稳定币脱锚停机线 (bps)': 'Stablecoin Depeg Breaker (bps)',
+    'USDC/FDUSD 偏离 1 美元超过 0.35% 时立即停止交易。': 'Halts trading immediately if USDC/USDT or FDUSD/USDT deviates > 0.35% from $1.00.',
+    '极端插针波动保护阈值 (bps/秒)': 'Flash-Volatility Toxicity Guard (bps/s)',
+    '行情每秒剧烈跳动超限时自动暂停挂单。': 'Pauses entry during extreme flash-crash tick velocity.',
+    '保存最高安全红线': 'Save Master Risk Ceilings',
+    '飞书 / Telegram / Slack 机器人告警通知配置': 'Feishu / Telegram / Slack Webhook Alert Channels',
+    '发送一条测试通知': 'Send Test Webhook',
+    '飞书 (Feishu / Lark) 群机器人 Webhook 地址': 'Feishu / Lark Bot Webhook URL',
+    'Slack 频道 Webhook 地址': 'Slack Incoming Webhook URL',
+    'Telegram 机器人 Token': 'Telegram Bot Token',
+    'Telegram 接收消息 Chat ID': 'Telegram Target Chat ID',
+    '发生单边失败自动回滚时通知我': 'Notify on single-leg failure & emergency rollback',
+    '触发风控熔断停机时紧急通知我': 'Notify on global risk circuit breaker trip',
+    '跨所余额严重失衡需要划转时提醒我': 'Notify when cross-exchange inventory skew requires rebalancing',
+    '保存通知设置': 'Save Alert Settings',
+    '四级岗位权限对照说明表': '4-Tier Enterprise RBAC Permission Matrix',
+    '角色名称': 'RBAC Role',
+    '适用人员': 'Target Persona',
+    '查看实时行情与报表': 'View Desk & Analytics',
+    '配置套利币对与策略参数': 'Configure Pairs & Strategies',
+    '修改最高风控红线': 'Modify Master Risk Ceilings',
+    '添加/修改交易所 API 私钥': 'Manage AES-256 API Keys',
+    '系统负责人 / 老板': 'Desk Principal / System Owner',
+    '独立风控专员': 'Independent Risk Manager',
+    '日常盯盘交易员': 'Execution Quant / Trader',
+    '财务对账 / 股东查看': 'Finance / External Auditor',
+    '✓ 允许': '✓ Allowed',
+    '✓ 允许 (受红线约束)': '✓ Allowed (Ceiling-Bounded)',
+    '✕ 禁止': '✕ Denied',
+    '✕ 禁止突破红线': '✕ Denied (HTTP 403)',
+    '✕ 禁止任何修改': '✕ Read-Only',
+    '系统内置后台账号列表': 'Provisioned Operator Accounts',
+    '登录账号': 'Username',
+    '姓名 / 岗位': 'Display Name',
+    '所属角色': 'Assigned Role',
+    '账号状态': 'Status',
+    '配置修改历史备份（改错参数可随时点「恢复此版本」一键还原）': 'SQLite Configuration Version Snapshots (1-Click Point-in-Time Rollback)',
+    '恢复出厂默认配置': 'Reset Factory Defaults',
+    '版本号': 'Version',
+    '保存时间': 'Timestamp',
+    '修改人': 'Actor',
+    '修改内容说明': 'Change Summary',
+    '后台操作审计日志（记录每一次后台操作行为）': 'Immutable Admin Audit Trail',
+    '操作人': 'Actor',
+    '配置版本': 'Config Ver',
+    '所属菜单': 'Category',
+    '操作动作': 'Action',
+    '详细变更记录': 'Audit Summary',
+    '编辑套利币对规则': 'Edit Trading Pair Routing Rule',
+    '✕ 关闭': '✕ Close',
+    '取消': 'Cancel',
+    '保存币对规则': 'Save Pair Rule',
+    '配置交易所账户': 'Configure Exchange Account',
+    '保存账户设置': 'Save Account',
+    '编辑套利策略参数': 'Edit Strategy Instance Parameters',
+    'ⓘ 查看该策略说明': 'ⓘ View Strategy Guide',
+    '保存策略配置': 'Save Strategy',
+    '策略详解：这 5 种策略到底是怎么赚钱的？': 'Strategy Guide: How Each of the 5 Arbitrage Strategies Works',
+    '1. 跨所现货搬砖': '1. Cross-CEX Taker',
+    '2. 跨所挂单搬砖': '2. Maker-Taker Rebate',
+    '3. 期现套利吃利息': '3. Funding Carry',
+    '4. 单所三角套利': '4. Triangular Cycle',
+    '5. 平衡仓位与刷VIP': '5. Rebalance & VIP',
+    '看明白了，关闭': 'Got It, Close'
+};
+
+function applyStaticDomTranslation() {
+    document.documentElement.lang = isEn() ? 'en' : 'zh-CN';
+    document.title = isEn()
+        ? 'ArbitrageOS v1.0 — Multi-CEX Arbitrage Observation Desk & Enterprise Admin Console'
+        : 'ArbitrageOS v1.0 — 量化套利实时观测端 & 企业级后台管理系统';
+
+    // 1. Translate callout banners cleanly while preserving HTML formatting
+    document.querySelectorAll('.help-callout').forEach(el => {
+        if (el._origZhHtml === undefined) {
+            el._origZhHtml = el.innerHTML;
+        }
+        if (!isEn()) {
+            if (el.innerHTML !== el._origZhHtml) el.innerHTML = el._origZhHtml;
+            return;
+        }
+        for (const [zhKey, enHtml] of CALLOUT_EN_MAP) {
+            if (el._origZhHtml.includes(zhKey)) {
+                if (el.innerHTML !== enHtml) el.innerHTML = enHtml;
+                break;
+            }
+        }
+    });
+
+    // 2. Translate placeholder & title attributes
+    document.querySelectorAll('[placeholder],[title]').forEach(el => {
+        if (el.hasAttribute('placeholder')) {
+            if (el._origPh === undefined) el._origPh = el.getAttribute('placeholder');
+            const target = isEn() ? (STATIC_ATTR_EN[el._origPh] || el._origPh) : el._origPh;
+            if (el.getAttribute('placeholder') !== target) el.setAttribute('placeholder', target);
+        }
+        if (el.hasAttribute('title')) {
+            if (el._origTitle === undefined) el._origTitle = el.getAttribute('title');
+            const target = isEn() ? (STATIC_ATTR_EN[el._origTitle] || el._origTitle) : el._origTitle;
+            if (el.getAttribute('title') !== target) el.setAttribute('title', target);
+        }
+    });
+
+    // 3. Walk static text nodes without disturbing dynamic element IDs or event listeners
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null);
+    let node;
+    while ((node = walker.nextNode())) {
+        const pTag = node.parentElement?.tagName;
+        if (pTag === 'SCRIPT' || pTag === 'STYLE') continue;
+        if (node.parentElement?.closest('.help-callout')) continue;
+
+        if (node._origZhText === undefined) {
+            const normInit = node.nodeValue.trim().replace(/\s+/g, ' ');
+            if (STATIC_TEXT_EN[normInit]) {
+                node._origZhText = node.nodeValue;
+                node._normZhKey = normInit;
+            } else {
+                node._origZhText = null;
+            }
+        }
+
+        if (node._origZhText) {
+            if (isEn()) {
+                const lead = (node._origZhText.match(/^\s*/) || [''])[0];
+                const trail = (node._origZhText.match(/\s*$/) || [''])[0];
+                const translated = lead + STATIC_TEXT_EN[node._normZhKey] + trail;
+                if (node.nodeValue !== translated) node.nodeValue = translated;
+            } else if (node.nodeValue !== node._origZhText) {
+                node.nodeValue = node._origZhText;
+            }
+        }
+    }
 }
 
 function applyAppearance() {
     document.documentElement.dataset.theme = adminDarkTheme ? 'dark' : 'light';
     const btn = document.getElementById('btn-admin-theme');
     if (btn) {
-        btn.textContent = adminDarkTheme ? '浅色外观' : '深色外观';
+        btn.textContent = adminDarkTheme ? t('浅色外观', 'Light Mode') : t('深色外观', 'Dark Mode');
     }
 }
 
@@ -467,7 +1205,7 @@ function toggleSimDrawer() {
         switchView('desk-overview');
     }
     drawer.classList.toggle('hidden', !willOpen);
-    if (btn) btn.textContent = willOpen ? '收起演练工具 ▴' : '模拟演练工具 ▾';
+    if (btn) btn.textContent = willOpen ? t('收起演练工具 ▴', 'Hide Drills ▴') : t('模拟演练工具 ▾', 'Sim Drills ▾');
 }
 
 function setInlineSegActive(containerId, val) {
@@ -541,7 +1279,7 @@ function switchPortal(portal) {
 }
 
 function updateAdminHeader(viewId) {
-    const meta = ADMIN_PAGE_META[viewId];
+    const meta = (isEn() ? ADMIN_PAGE_META_EN : ADMIN_PAGE_META)[viewId] || ADMIN_PAGE_META[viewId];
     if (!meta) return;
     document.getElementById('adm-breadcrumb-path').textContent = meta.path;
     document.getElementById('adm-page-title').textContent = meta.title;
@@ -577,11 +1315,25 @@ function switchView(viewId) {
     }
 }
 
+function updateWsBadgeText() {
+    const badge = document.getElementById('badge-ws');
+    if (!badge) return;
+    if (wsConnected) {
+        badge.className = 'tag tag-positive';
+        badge.innerHTML = `<span class="dot"></span>${t('实时连接正常', 'WS Connected')}`;
+    } else {
+        badge.className = 'tag tag-warning';
+        badge.innerHTML = `<span class="dot warn"></span>${t('正在重连...', 'Reconnecting...')}`;
+    }
+}
+
 function toggleLanguage() {
     currentLang = currentLang === 'zh' ? 'en' : 'zh';
     localStorage.setItem('arb_lang', currentLang);
     applyLanguage();
+    ensureLatestStateParsed();
     if (latestState) renderDashboard(latestState);
+    if (currentPortal === 'admin') refreshAdminExtras();
 }
 
 function applyLanguage() {
@@ -590,24 +1342,49 @@ function applyLanguage() {
         const k = el.getAttribute('data-i18n');
         if (dict[k]) el.textContent = dict[k];
     });
+    applyStaticDomTranslation();
+    applyAppearance();
+    updateAdminHeader(currentView);
     updateRbacHint();
+    updateWsBadgeText();
+    const drawer = document.getElementById('sim-drill-drawer');
+    const drillBtn = document.getElementById('btn-toggle-drills');
+    if (drawer && drillBtn) {
+        const isOpen = !drawer.classList.contains('hidden');
+        drillBtn.textContent = isOpen ? t('收起演练工具 ▴', 'Hide Drills ▴') : t('模拟演练工具 ▾', 'Sim Drills ▾');
+    }
+    const guideModal = document.getElementById('modal-strategy-guide');
+    if (guideModal && guideModal.classList.contains('open')) {
+        updateGuideModalHeaderTitle();
+        renderModalStrategyGuide(activeGuideArch);
+    }
 }
 
 function changeSimulatedRole(role) {
     simulatedRole = role;
     localStorage.setItem('arb_role', role);
     updateRbacHint();
-    const names = {
+    const names = isEn() ? {
+        super_admin: 'SuperAdmin (Full Control)',
+        risk_officer: 'RiskOfficer (Master Ceilings)',
+        quant_operator: 'QuantOperator (Bounded by Ceilings)',
+        viewer: 'Viewer (Read-Only)'
+    } : {
         super_admin: '超级管理员 (全部权限)',
         risk_officer: '风控总监 (可改最高风控红线)',
         quant_operator: '交易操作员 (不可突破风控红线)',
         viewer: '只读观察员 (禁止任何修改)'
     };
-    showToast(`已切换当前操作身份为：${names[role] || role}`);
+    showToast(t(`已切换当前操作身份为：${names[role] || role}`, `Switched active RBAC role to: ${names[role] || role}`));
 }
 
 function updateRbacHint() {
-    const labels = {
+    const labels = isEn() ? {
+        super_admin: 'Active Role: SuperAdmin (Full Configuration & AES-256-GCM Vault Access)',
+        risk_officer: 'Active Role: RiskOfficer (Governs Master Risk Ceilings; Vault Secrets Denied)',
+        quant_operator: 'Active Role: QuantOperator (Pairs & Strategies Only; Bounded by Risk Ceilings)',
+        viewer: 'Active Role: Viewer (Read-Only Audit Access; All Mutations Return HTTP 403)'
+    } : {
         super_admin: '当前权限：超级管理员（可配置全部菜单与 API 密钥）',
         risk_officer: '当前权限：风控总监（可设置最高风控红线，不可改 API 私钥）',
         quant_operator: '当前权限：交易操作员（可配置币对与策略，不可突破风控红线）',
@@ -685,12 +1462,18 @@ function renderGlobalChrome(s) {
     const rk = s.risk;
 
     setText('side-cfg-ver', `v${st.config_version}`);
-    setText('side-ws-saved', `${s.subscriptions.bandwidth_saved_pct}% (${s.subscriptions.active_topics_count}流)`);
+    setText('side-ws-saved', `${s.subscriptions.bandwidth_saved_pct}% (${s.subscriptions.active_topics_count}${t('流', ' streams')})`);
     setText('side-uptime', `${st.uptime_secs}s`);
 
-    setText('badge-exec-mode', `模式: ${st.execution_mode === 'live' ? '实盘交易' : '安全模拟盘'}`);
-    setText('badge-feed-mode', `行情: ${st.feed_mode === 'live' ? '纯实盘WS' : '实盘优先自动混合'}`);
-    setText('btn-pause', st.engine_paused ? '恢复自动下单' : '暂停自动下单');
+    setText('badge-exec-mode', st.execution_mode === 'live'
+        ? t('模式: 实盘交易', 'Mode: Live Exec')
+        : t('模式: 安全模拟盘', 'Mode: Paper Safe'));
+    setText('badge-feed-mode', st.feed_mode === 'live'
+        ? t('行情: 纯实盘WS', 'Feed: Live WS')
+        : t('行情: 实盘优先自动混合', 'Feed: Hybrid Live WS'));
+    setText('btn-pause', st.engine_paused
+        ? t('恢复自动下单', 'Resume Auto-Exec')
+        : t('暂停自动下单', 'Pause Auto-Exec'));
 
     setText('badge-opps', st.opportunities_detected);
     setText('badge-topics', s.subscriptions.active_topics_count);
@@ -705,18 +1488,20 @@ function renderGlobalChrome(s) {
     setHtml('gateway-pills', s.venue_health.map(v => {
         const isolated = (rk.isolated_venues || []).includes(v.exchange);
         const cls = isolated ? 'tag-negative' : (v.status === 'LIVE_WS' ? 'tag-positive' : 'tag-warning');
-        const label = isolated ? '已临时隔离' : (v.status === 'LIVE_WS' ? '实盘行情正常' : '模拟行情运行');
+        const label = isolated
+            ? t('已临时隔离', 'Isolated')
+            : (v.status === 'LIVE_WS' ? t('实盘行情正常', 'Live WS') : t('模拟行情运行', 'Sim Feed'));
         return `<span class="tag ${cls}">${v.exchange.toUpperCase()}: ${label}</span>`;
     }).join(''));
 
-    setText('peg-strip', `USDC: ${rk.usdc_usdt_peg} · FDUSD: ${rk.fdusd_usdt_peg} (${rk.stablecoin_peg_healthy ? '锚定正常' : '脱锚警报!'})`);
+    setText('peg-strip', `USDC: ${rk.usdc_usdt_peg} · FDUSD: ${rk.fdusd_usdt_peg} (${rk.stablecoin_peg_healthy ? t('锚定正常', 'Peg Healthy') : t('脱锚警报!', 'DEPEG ALERT!')})`);
     setClass('peg-strip', rk.stablecoin_peg_healthy ? 'tag tag-positive' : 'tag tag-negative');
 
     const cb = document.getElementById('cb-banner');
     if (cb) {
         if (rk.circuit_breaker_active) {
             if (!cb.classList.contains('visible')) cb.classList.add('visible');
-            setText('cb-reason', `紧急风控停机中：${rk.circuit_breaker_reason || '手动停机'}`);
+            setText('cb-reason', `${t('紧急风控停机中：', 'Circuit Breaker Active: ')}${rk.circuit_breaker_reason || t('手动停机', 'Manual Trip')}`);
         } else if (cb.classList.contains('visible')) {
             cb.classList.remove('visible');
         }
@@ -729,19 +1514,31 @@ function renderOverviewKpis(s) {
     const tr = s.treasury;
 
     setText('kpi-nav', `$${fmtNum(tr.total_protected_nav_usd, 2)}`);
-    setText('kpi-inflight', `账户余额: $${fmtNum(tr.wallet_equity_usd, 0)} · 提币在途: $${fmtNum(tr.in_flight_usd, 0)}`);
+    setText('kpi-inflight', t(
+        `账户余额: $${fmtNum(tr.wallet_equity_usd, 0)} · 提币在途: $${fmtNum(tr.in_flight_usd, 0)}`,
+        `Wallet Equity: $${fmtNum(tr.wallet_equity_usd, 0)} · In-Flight: $${fmtNum(tr.in_flight_usd, 0)}`
+    ));
 
     const pnlVal = Number(st.cumulative_pnl_usd);
     setText('kpi-pnl', `${pnlVal >= 0 ? '+' : ''}$${fmtNum(pnlVal, 4)}`);
     setClass('kpi-pnl', `kpi-value ${pnlVal >= 0 ? 'pos' : 'neg'}`);
-    setText('kpi-fees', `累计交易手续费: $${fmtNum(st.cumulative_fees_usd, 4)}`);
+    setText('kpi-fees', t(
+        `累计交易手续费: $${fmtNum(st.cumulative_fees_usd, 4)}`,
+        `Cumulative Exchange Fees: $${fmtNum(st.cumulative_fees_usd, 4)}`
+    ));
 
     setText('kpi-winrate', `${st.win_rate_pct}%`);
-    setText('kpi-pf', `盈亏比: ${st.profit_factor} · 理论利润捕获率: ${st.edge_capture_ratio_pct}%`);
+    setText('kpi-pf', t(
+        `盈亏比: ${st.profit_factor} · 理论利润捕获率: ${st.edge_capture_ratio_pct}%`,
+        `Profit Factor: ${st.profit_factor} · Edge Capture: ${st.edge_capture_ratio_pct}%`
+    ));
 
     const survPct = Math.max(0, Math.min(100, Number(s.alpha_decay.survival_rate_50ms_pct || 0)));
     setText('kpi-decay', `${s.alpha_decay.survival_rate_50ms_pct}%`);
-    setText('kpi-decay-sub', `50毫秒后平均滑落: ${s.alpha_decay.avg_decay_50ms_bps} bps`);
+    setText('kpi-decay-sub', t(
+        `50毫秒后平均滑落: ${s.alpha_decay.avg_decay_50ms_bps} bps`,
+        `Avg 50ms Spread Decay: ${s.alpha_decay.avg_decay_50ms_bps} bps`
+    ));
     const barSurv = document.getElementById('bar-survival');
     if (barSurv) {
         const w = `${survPct}%`;
@@ -750,20 +1547,28 @@ function renderOverviewKpis(s) {
     }
 
     setText('kpi-fills', `${st.trades_filled} / ${st.trades_rolled_back}`);
-    setText('kpi-lat', `平均双边执行耗时: ${st.avg_latency_us} 微秒`);
+    setText('kpi-lat', t(
+        `平均双边执行耗时: ${st.avg_latency_us} 微秒`,
+        `Avg Dual-Leg Execution: ${st.avg_latency_us} µs`
+    ));
 
     const ddVal = Number(st.max_drawdown_usd || 0);
     const ddCap = Math.max(1, Number(rk.master_ceiling.ceiling_max_daily_drawdown_usd || 500));
     const ddPct = Math.min(100, Math.max(2, (ddVal / ddCap) * 100));
     setText('kpi-dd', `$${fmtNum(ddVal, 2)}`);
-    setText('kpi-dd-cap', `每日最高亏损停机红线: $${fmtNum(ddCap, 0)}`);
+    setText('kpi-dd-cap', t(
+        `每日最高亏损停机红线: $${fmtNum(ddCap, 0)}`,
+        `Daily Drawdown Kill-Switch Cap: $${fmtNum(ddCap, 0)}`
+    ));
     const barDd = document.getElementById('bar-drawdown');
     if (barDd) {
         const w = `${ddPct.toFixed(1)}%`;
         if (barDd.style.width !== w) barDd.style.width = w;
         setClass(barDd, `progress-fill ${ddPct < 50 ? 'green' : (ddPct < 80 ? 'amber' : 'red')}`);
     }
-    setText('tag-dd-safe', ddPct < 50 ? '水位安全' : (ddPct < 80 ? '接近警戒' : '濒临停机'));
+    setText('tag-dd-safe', ddPct < 50
+        ? t('水位安全', 'Buffer Safe')
+        : (ddPct < 80 ? t('接近警戒', 'Warning') : t('濒临停机', 'Near Limit')));
     setClass('tag-dd-safe', `tag ${ddPct < 50 ? 'tag-positive' : (ddPct < 80 ? 'tag-warning' : 'tag-negative')}`);
 }
 
@@ -827,11 +1632,14 @@ function renderDashboard(s) {
 
 function renderPnlSvg(curve) {
     if (!curve || curve.length === 0) return;
-    setText('chart-meta', `${curve.length} 个采样点`);
+    setText('chart-meta', t(`${curve.length} 个采样点`, `${curve.length} Samples`));
     const vals = curve.map(p => Number(p.cumulative_pnl_usd));
     const minV = Math.min(0, ...vals);
     const maxV = Math.max(0.05, ...vals);
-    setText('chart-range-meta', `区间: $${fmtNum(minV, 2)} ~ +$${fmtNum(maxV, 2)}`);
+    setText('chart-range-meta', t(
+        `区间: $${fmtNum(minV, 2)} ~ +$${fmtNum(maxV, 2)}`,
+        `Range: $${fmtNum(minV, 2)} ~ +$${fmtNum(maxV, 2)}`
+    ));
     const span = (maxV - minV) || 1;
     const W = 640, H = 165;
     const pts = vals.map((v, idx) => {
@@ -858,11 +1666,11 @@ function renderDeskInstances(instances) {
             <td>
                 <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                     <strong>${localizeName(i.name)}</strong>
-                    <button class="tip-pill-btn" onclick="openStrategyGuideModal('${i.archetype}', '${safeName}')">ⓘ 原理</button>
+                    <button class="tip-pill-btn" onclick="openStrategyGuideModal('${i.archetype}', '${safeName}')">${t('ⓘ 原理', 'ⓘ Guide')}</button>
                 </div>
-                <div class="muted">${DEPTH_LABELS[i.depth_tier] || i.depth_tier} · ${i.symbols.join(', ')}</div>
+                <div class="muted">${depthLabel(i.depth_tier)} · ${i.symbols.join(', ')}</div>
             </td>
-            <td><span class="tag ${stCls}">${STAGE_LABELS[i.stage] || i.stage}</span></td>
+            <td><span class="tag ${stCls}">${stageLabel(i.stage)}</span></td>
             <td class="num">${i.trades_count} / ${i.shadow_signals_count}</td>
             <td class="num ${pnl >= 0 ? 'pos' : 'neg'}"><strong>${pnl >= 0 ? '+' : ''}$${fmtNum(pnl, 4)}</strong></td>
         </tr>`;
@@ -870,7 +1678,10 @@ function renderDeskInstances(instances) {
 }
 
 function renderOpportunitiesPreview(opps, total) {
-    setText('opps-overview-meta', `累计捕捉 ${total} 次净赚钱信号（已扣双边手续费与深度滑点）`);
+    setText('opps-overview-meta', t(
+        `累计捕捉 ${total} 次净赚钱信号（已扣双边手续费与深度滑点）`,
+        `${total} net-positive signals captured (after dual-leg fees & L2 VWAP slippage)`
+    ));
     setHtml('opps-preview-tbody', opps.length ? opps.slice(0, 6).map(o => `<tr>
         <td class="mono muted">${fmtTime(o.detected_at_ms)}</td>
         <td><span class="tag ${strategyTagClass(o.strategy)}">${localizeStrategyLabel(o.strategy)}</span></td>
@@ -879,11 +1690,11 @@ function renderOpportunitiesPreview(opps, total) {
         <td class="num pos"><strong>+${bpsToPctText(o.net_edge_bps)}</strong></td>
         <td class="num">$${fmtNum(o.notional_usd, 2)}</td>
         <td class="num pos"><strong>+$${fmtNum(o.expected_profit_usd, 4)}</strong></td>
-    </tr>`).join('') : `<tr><td colspan="7" class="muted">正在实时扫描各交易所盘口差价与永续合约资金费率...</td></tr>`);
+    </tr>`).join('') : `<tr><td colspan="7" class="muted">${t('正在实时扫描各交易所盘口差价与永续合约资金费率...', 'Scanning real-time multi-exchange orderbooks and perpetual funding rates...')}</td></tr>`);
 }
 
 function renderOpportunities(opps, total) {
-    setText('opps-meta', `累计捕捉 ${total} 次净赚钱机会`);
+    setText('opps-meta', t(`累计捕捉 ${total} 次净赚钱机会`, `${total} Profitable Signals Captured`));
     const tb = document.getElementById('opps-tbody');
     if (!tb) return;
     const q = (document.getElementById('filter-opp-sym')?.value || '').trim().toUpperCase();
@@ -895,7 +1706,7 @@ function renderOpportunities(opps, total) {
     });
 
     if (!filtered.length) {
-        setHtml(tb, `<tr><td colspan="8" class="muted">当前筛选条件下暂无套利信号，可切换筛选标签或点击右上角「模拟触发一条差价信号」。</td></tr>`);
+        setHtml(tb, `<tr><td colspan="8" class="muted">${t('当前筛选条件下暂无套利信号，可切换筛选标签或点击右上角「模拟触发一条差价信号」。', 'No arbitrage signals match the current filter. Switch filter tabs or click [Inject Spatial Signal].')}</td></tr>`);
         return;
     }
     setHtml(tb, filtered.slice(0, 30).map(o => `<tr>
@@ -911,15 +1722,18 @@ function renderOpportunities(opps, total) {
 }
 
 function renderWsShards(sub) {
-    setText('ws-kpi-active', `${sub.active_topics_count} 个频道`);
-    setText('ws-kpi-pruned', `${sub.pruned_idle_topics_count} 个频道`);
+    setText('ws-kpi-active', t(`${sub.active_topics_count} 个频道`, `${sub.active_topics_count} Topics`));
+    setText('ws-kpi-pruned', t(`${sub.pruned_idle_topics_count} 个频道`, `${sub.pruned_idle_topics_count} Topics`));
     setText('ws-kpi-saved', `${sub.bandwidth_saved_pct}%`);
     const barSav = document.getElementById('bar-ws-saved');
     if (barSav) {
         const w = `${Math.min(100, Number(sub.bandwidth_saved_pct || 0))}%`;
         if (barSav.style.width !== w) barSav.style.width = w;
     }
-    setText('ws-gov-meta', `共运行 ${sub.shards.length} 个 WebSocket 连接分片 · 自动限制单连接流数防断线`);
+    setText('ws-gov-meta', t(
+        `共运行 ${sub.shards.length} 个 WebSocket 连接分片 · 自动限制单连接流数防断线`,
+        `Running ${sub.shards.length} active WS shards · Auto-caps streams per socket`
+    ));
 
     setHtml('ws-shards-tbody', sub.shards.map(sh => {
         const pct = Math.min(100, Math.round((sh.stream_count / Math.max(1, sh.max_capacity)) * 100));
@@ -945,9 +1759,9 @@ function renderBooksAndFunding(books, funding) {
             <td class="mono"><strong>${f.symbol}</strong></td>
             <td><span class="tag">${f.exchange.toUpperCase()}</span></td>
             <td class="num ${bps >= 0 ? 'pos' : 'neg'}">${bps >= 0 ? '+' : ''}${bps} bps</td>
-            <td class="num ${apr >= 25 ? 'pos' : ''}"><strong>${apr}%</strong> ${apr >= 25 ? '<span class="tag tag-positive">高息推荐</span>' : ''}</td>
+            <td class="num ${apr >= 25 ? 'pos' : ''}"><strong>${apr}%</strong> ${apr >= 25 ? `<span class="tag tag-positive">${t('高息推荐', 'High Yield')}</span>` : ''}</td>
             <td class="num">$${fmtNum(f.mark_price, 2)}</td>
-            <td><span class="tag ${f.source === 'live_ws' ? 'tag-positive' : ''}">${f.source === 'live_ws' ? '实盘WS' : '模拟行情'}</span></td>
+            <td><span class="tag ${f.source === 'live_ws' ? 'tag-positive' : ''}">${f.source === 'live_ws' ? t('实盘WS', 'Live WS') : t('模拟行情', 'Sim Feed')}</span></td>
         </tr>`;
     }).join(''));
 
@@ -966,21 +1780,21 @@ function renderBooksAndFunding(books, funding) {
         const askDepth = b.asks.reduce((acc, l) => acc + Number(l.price) * Number(l.quantity), 0);
         return `<tr>
             <td class="mono"><strong>${b.symbol}</strong></td>
-            <td><span class="tag ${b.instrument === 'spot' ? 'tag-cyan' : ''}">${b.instrument === 'spot' ? '现货' : '永续合约'}</span></td>
+            <td><span class="tag ${b.instrument === 'spot' ? 'tag-cyan' : ''}">${b.instrument === 'spot' ? t('现货', 'Spot') : t('永续合约', 'Perp')}</span></td>
             <td><strong>${b.exchange.toUpperCase()}</strong></td>
             <td class="num pos">${bid}</td>
             <td class="num neg">${ask}</td>
             <td class="num">${spreadBps} bps</td>
             <td class="num muted">$${fmtNum(bidDepth, 0)}</td>
             <td class="num muted">$${fmtNum(askDepth, 0)}</td>
-            <td><span class="tag ${b.source === 'live_ws' ? 'tag-positive' : ''}">${b.source === 'live_ws' ? '实盘WS' : '模拟行情'}</span></td>
+            <td><span class="tag ${b.source === 'live_ws' ? 'tag-positive' : ''}">${b.source === 'live_ws' ? t('实盘WS', 'Live WS') : t('模拟行情', 'Sim Feed')}</span></td>
         </tr>`;
-    }).join('') || `<tr><td colspan="9" class="muted">没有匹配的盘口数据</td></tr>`);
+    }).join('') || `<tr><td colspan="9" class="muted">${t('没有匹配的盘口数据', 'No matching orderbooks found')}</td></tr>`);
 }
 
 function renderPositions(positions) {
     if (!positions.length) {
-        setHtml('positions-tbody', `<tr><td colspan="11" class="muted">当前暂无持仓中的期现对冲仓位；可点击右上角「模拟新建一笔期现仓位」体验收息与风控监控。</td></tr>`);
+        setHtml('positions-tbody', `<tr><td colspan="11" class="muted">${t('当前暂无持仓中的期现对冲仓位；可点击右上角「模拟新建一笔期现仓位」体验收息与风控监控。', 'No open delta-neutral positions. Click [Open Demo Carry Position] above to preview funding accrual & liquidation guards.')}</td></tr>`);
         return;
     }
     setHtml('positions-tbody', positions.map(p => {
@@ -989,20 +1803,20 @@ function renderPositions(positions) {
         const barCls = dist < 18 ? 'red' : (dist < 25 ? 'amber' : 'green');
         const pnl = Number(p.net_pnl_usd);
         return `<tr>
-            <td class="mono"><strong>${p.exchange.toUpperCase()} · ${p.symbol}</strong><div class="muted">每 ${p.funding_interval_hours} 小时结算收息</div></td>
-            <td><span class="tag ${p.status === 'open' ? 'tag-positive' : ''}">${p.status === 'open' ? '持仓收息中' : '已平仓'}</span></td>
+            <td class="mono"><strong>${p.exchange.toUpperCase()} · ${p.symbol}</strong><div class="muted">${t(`每 ${p.funding_interval_hours} 小时结算收息`, `Settles every ${p.funding_interval_hours}h`)}</div></td>
+            <td><span class="tag ${p.status === 'open' ? 'tag-positive' : ''}">${p.status === 'open' ? t('持仓收息中', 'Accruing Yield') : t('已平仓', 'Closed')}</span></td>
             <td class="num">${p.base_qty} ($${fmtNum(p.notional_usd, 0)})</td>
-            <td class="num">${p.leverage}倍 / ${p.margin_ratio_pct}%</td>
+            <td class="num">${p.leverage}x / ${p.margin_ratio_pct}%</td>
             <td style="min-width:125px;">
                 <div class="mono ${distCls}"><strong>${p.distance_to_liq_pct}%</strong></div>
                 <div class="progress-track"><div class="progress-fill ${barCls}" style="width:${Math.min(100, dist * 2)}%;"></div></div>
             </td>
             <td>${renderAdlLights(p.adl_lights || 2)}</td>
-            <td class="num">${p.breakeven_days} 天</td>
+            <td class="num">${p.breakeven_days} ${t('天', 'd')}</td>
             <td class="num pos"><strong>${p.current_apr_pct}%</strong></td>
             <td class="num pos">+$${fmtNum(p.accrued_funding_usd, 4)}</td>
             <td class="num ${pnl >= 0 ? 'pos' : 'neg'}"><strong>${pnl >= 0 ? '+' : ''}$${fmtNum(pnl, 4)}</strong></td>
-            <td>${p.status === 'open' ? `<button class="btn btn-xs btn-danger" onclick="closePosition('${p.id}')">双边平仓</button>` : '<span class="muted">已结束</span>'}</td>
+            <td>${p.status === 'open' ? `<button class="btn btn-xs btn-danger" onclick="closePosition('${p.id}')">${t('双边平仓', 'Dual Unwind')}</button>` : `<span class="muted">${t('已结束', 'Closed')}</span>`}</td>
         </tr>`;
     }).join(''));
 }
@@ -1013,22 +1827,22 @@ function renderOmsAndTriangles(dust, triangles, execs) {
         <td class="mono">${d.asset}</td>
         <td class="num">${d.dust_qty}</td>
         <td class="num">$${d.estimated_usd}</td>
-        <td><span class="tag ${d.sweepable ? 'tag-positive' : ''}">${d.sweepable ? '满$5可换回USDT' : '未满$5累计中'}</span></td>
-    </tr>`).join('') : `<tr><td colspan="5" class="muted">账户干净，当前没有零散碎币残余</td></tr>`);
+        <td><span class="tag ${d.sweepable ? 'tag-positive' : ''}">${d.sweepable ? t('满$5可换回USDT', 'Ready to Sweep (>= $5)') : t('未满$5累计中', 'Accumulating (< $5)')}</span></td>
+    </tr>`).join('') : `<tr><td colspan="5" class="muted">${t('账户干净，当前没有零散碎币残余', 'Clean ledger — zero fractional coin dust pending')}</td></tr>`);
 
-    setHtml('triangles-tbody', triangles.map(t => `<tr>
-        <td class="mono cyan-text"><strong>${t.name}</strong></td>
-        <td><span class="tag">${t.quote_asset}</span></td>
-        <td class="mono">${t.leg1_symbol}</td>
-        <td class="mono">${t.leg2_symbol}</td>
-        <td class="mono">${t.leg3_symbol}</td>
+    setHtml('triangles-tbody', triangles.map(tr => `<tr>
+        <td class="mono cyan-text"><strong>${tr.name}</strong></td>
+        <td><span class="tag">${tr.quote_asset}</span></td>
+        <td class="mono">${tr.leg1_symbol}</td>
+        <td class="mono">${tr.leg2_symbol}</td>
+        <td class="mono">${tr.leg3_symbol}</td>
     </tr>`).join(''));
 
     const filteredExecs = execs.filter(e => execFilterType === 'all' || e.status === execFilterType);
     setHtml('execs-tbody', filteredExecs.length ? filteredExecs.slice(0, 30).map(e => {
         const pnl = Number(e.realized_pnl_usd);
         const stCls = e.status === 'filled' ? 'tag-positive' : 'tag-warning';
-        const stText = e.status === 'filled' ? '双边成功' : '单边失败已自动平仓';
+        const stText = e.status === 'filled' ? t('双边成功', 'Dual-Leg Filled') : t('单边失败已自动平仓', 'Auto-Unwound');
         return `<tr>
             <td class="mono muted">${fmtTime(e.timestamp_ms)}</td>
             <td><span class="tag ${strategyTagClass(e.strategy)}">${localizeStrategyLabel(e.strategy)}</span></td>
@@ -1037,26 +1851,26 @@ function renderOmsAndTriangles(dust, triangles, execs) {
             <td class="num">$${fmtNum(e.notional_usd, 2)}</td>
             <td class="num muted">$${fmtNum(e.total_fees_usd, 4)}</td>
             <td class="num ${pnl >= 0 ? 'pos' : 'neg'}"><strong>${pnl >= 0 ? '+' : ''}$${fmtNum(pnl, 4)}</strong></td>
-            <td class="num muted">${e.total_latency_us} 微秒</td>
+            <td class="num muted">${e.total_latency_us} ${t('微秒', 'µs')}</td>
         </tr>`;
-    }).join('') : `<tr><td colspan="8" class="muted">当前筛选状态下暂无成交记录</td></tr>`);
+    }).join('') : `<tr><td colspan="8" class="muted">${t('当前筛选状态下暂无成交记录', 'No execution records match the selected status')}</td></tr>`);
 }
 
 function renderWaterfallAndDecay(wf, decay) {
     const netVal = Number(wf.net_realized_pnl_usd || 0);
-    setText('wf-net-banner', `最终落袋净利润: ${netVal >= 0 ? '+' : ''}$${fmtNum(netVal, 4)}`);
+    setText('wf-net-banner', `${t('最终落袋净利润: ', 'Net Realized Profit: ')}${netVal >= 0 ? '+' : ''}$${fmtNum(netVal, 4)}`);
     setClass('wf-net-banner', `tag ${netVal >= 0 ? 'tag-positive' : 'tag-negative'}`);
 
     const incomes = [
-        { label: '➕ 跨所搬砖与三角毛差价收入', val: Number(wf.gross_spread_usd || 0) },
-        { label: '➕ 永续合约资金费利息收入', val: Number(wf.funding_income_usd || 0) },
-        { label: '➕ 挂单做市负费率返佣收入', val: Number(wf.maker_rebates_usd || 0) },
-        { label: '➕ 期现基差回归贡献', val: Number(wf.basis_convergence_usd || 0) }
+        { label: t('➕ 跨所搬砖与三角毛差价收入', '➕ Gross Spatial & Triangular Spread'), val: Number(wf.gross_spread_usd || 0) },
+        { label: t('➕ 永续合约资金费利息收入', '➕ Perpetual Funding Rate Yield'), val: Number(wf.funding_income_usd || 0) },
+        { label: t('➕ 挂单做市负费率返佣收入', '➕ Passive Maker Fee Rebates'), val: Number(wf.maker_rebates_usd || 0) },
+        { label: t('➕ 期现基差回归贡献', '➕ Spot-Perp Basis Convergence'), val: Number(wf.basis_convergence_usd || 0) }
     ];
     const costs = [
-        { label: '➖ 交易所吃单手续费支出', val: Math.abs(Number(wf.taker_fees_usd || 0)) },
-        { label: '➖ 盘口深度滑点损耗', val: Math.abs(Number(wf.slippage_cost_usd || 0)) },
-        { label: '➖ 单边失败应急平仓磨损', val: Math.abs(Number(wf.rollback_friction_usd || 0)) }
+        { label: t('➖ 交易所吃单手续费支出', '➖ Exchange Taker Fees'), val: Math.abs(Number(wf.taker_fees_usd || 0)) },
+        { label: t('➖ 盘口深度滑点损耗', '➖ Orderbook VWAP Slippage'), val: Math.abs(Number(wf.slippage_cost_usd || 0)) },
+        { label: t('➖ 单边失败应急平仓磨损', '➖ Single-Leg Rollback Friction'), val: Math.abs(Number(wf.rollback_friction_usd || 0)) }
     ];
     const maxScale = Math.max(0.01, ...incomes.map(i => Math.abs(i.val)), ...costs.map(c => c.val));
 
@@ -1082,50 +1896,59 @@ function renderWaterfallAndDecay(wf, decay) {
         </div>`;
     }).join('') + `<div class="wf-bar-row" style="border-color:var(--apple-blue);">
         <div class="wf-bar-top">
-            <span class="kpi-label"><strong>〓 扣除全部成本后最终落袋净赚</strong></span>
+            <span class="kpi-label"><strong>${t('〓 扣除全部成本后最终落袋净赚', '〓 Final Net Realized Profit (After All Costs)')}</strong></span>
             <strong class="mono ${netVal >= 0 ? 'pos' : 'neg'}" style="font-size:16px;">${netVal >= 0 ? '+' : ''}$${fmtNum(netVal, 4)}</strong>
         </div>
     </div>`);
 
     const rows = [];
-    Object.entries(wf.by_strategy || {}).forEach(([k, v]) => rows.push(['按套利策略', localizeStrategyLabel(k), v]));
-    Object.entries(wf.by_symbol || {}).forEach(([k, v]) => rows.push(['按交易币对', k, v]));
-    Object.entries(wf.by_exchange || {}).forEach(([k, v]) => rows.push(['按交易所', k.toUpperCase(), v]));
+    Object.entries(wf.by_strategy || {}).forEach(([k, v]) => rows.push(['按套利策略', t('按套利策略', 'By Strategy'), localizeStrategyLabel(k), v]));
+    Object.entries(wf.by_symbol || {}).forEach(([k, v]) => rows.push(['按交易币对', t('按交易币对', 'By Pair'), k, v]));
+    Object.entries(wf.by_exchange || {}).forEach(([k, v]) => rows.push(['按交易所', t('按交易所', 'By Exchange'), k.toUpperCase(), v]));
     const filteredRows = rows.filter(r => attrDimFilter === 'all' || r[0] === attrDimFilter);
 
-    setHtml('attribution-tbody', filteredRows.length ? filteredRows.map(([dim, name, v]) => {
+    setHtml('attribution-tbody', filteredRows.length ? filteredRows.map(([, dimLabel, name, v]) => {
         const n = Number(v);
-        return `<tr><td><span class="tag">${dim}</span></td><td class="mono"><strong>${name}</strong></td><td class="num ${n >= 0 ? 'pos' : 'neg'}"><strong>${n >= 0 ? '+' : ''}$${fmtNum(n, 4)}</strong></td></tr>`;
-    }).join('') : `<tr><td colspan="3" class="muted">等待成交后自动生成多维收益贡献榜...</td></tr>`);
+        return `<tr><td><span class="tag">${dimLabel}</span></td><td class="mono"><strong>${name}</strong></td><td class="num ${n >= 0 ? 'pos' : 'neg'}"><strong>${n >= 0 ? '+' : ''}$${fmtNum(n, 4)}</strong></td></tr>`;
+    }).join('') : `<tr><td colspan="3" class="muted">${t('等待成交后自动生成多维收益贡献榜...', 'Waiting for executed trades to populate attribution table...')}</td></tr>`);
 
     setHtml('decay-tbody', (decay.recent_samples || []).map(s => `<tr>
         <td class="mono"><strong>${s.route_key}</strong></td>
         <td class="num pos">+${s.initial_net_edge_bps} bps</td>
         <td class="num">${s.edge_after_50ms_bps} bps</td>
         <td class="num muted">${s.edge_after_150ms_bps} bps</td>
-        <td><span class="tag ${s.survived_50ms ? 'tag-positive' : 'tag-negative'}">${s.survived_50ms ? '来得及吃单' : '差价已消失'}</span></td>
-    </tr>`).join('') || `<tr><td colspan="5" class="muted">触发信号后系统会自动实测 50 毫秒与 150 毫秒后的残余利润...</td></tr>`);
+        <td><span class="tag ${s.survived_50ms ? 'tag-positive' : 'tag-negative'}">${s.survived_50ms ? t('来得及吃单', 'Executable @ 50ms') : t('差价已消失', 'Decayed')}</span></td>
+    </tr>`).join('') || `<tr><td colspan="5" class="muted">${t('触发信号后系统会自动实测 50 毫秒与 150 毫秒后的残余利润...', 'Benchmarks residual spread 50ms & 150ms after each detected signal...')}</td></tr>`);
 }
 
 function renderShieldsAndAlerts(rk, alerts) {
     const shields = [
         {
-            title: '1. 防暂停充提假差价保护',
-            status: '实时保护中',
+            title: t('1. 防暂停充提假差价保护', '1. Suspended-Wallet Fake-Spread Trap Shield'),
+            status: t('实时保护中', 'Active Guard'),
             cls: 'tag-positive',
-            desc: `当跨所差价异常超过 ${(rk.master_ceiling.max_rational_spread_bps / 100).toFixed(2)}% (${rk.master_ceiling.max_rational_spread_bps} bps) 或检测到充提维护时自动拒单，防低买后提不出币。`
+            desc: t(
+                `当跨所差价异常超过 ${(rk.master_ceiling.max_rational_spread_bps / 100).toFixed(2)}% (${rk.master_ceiling.max_rational_spread_bps} bps) 或检测到充提维护时自动拒单，防低买后提不出币。`,
+                `Automatically blocks spatial entry when cross-venue spread exceeds ${(rk.master_ceiling.max_rational_spread_bps / 100).toFixed(2)}% (${rk.master_ceiling.max_rational_spread_bps} bps) or wallet deposits/withdrawals are offline.`
+            )
         },
         {
-            title: '2. 防稳定币暴跌脱锚保护',
-            status: rk.stablecoin_peg_healthy ? '锚定正常' : '已停机保护',
+            title: t('2. 防稳定币暴跌脱锚保护', '2. Stablecoin Depeg Circuit Breaker'),
+            status: rk.stablecoin_peg_healthy ? t('锚定正常', 'Peg Healthy') : t('已停机保护', 'Halted'),
             cls: rk.stablecoin_peg_healthy ? 'tag-positive' : 'tag-negative',
-            desc: `实时监控 USDC (${rk.usdc_usdt_peg}) 与 FDUSD (${rk.fdusd_usdt_peg})，偏离 $1.00 超过 ${(rk.master_ceiling.max_stablecoin_depeg_bps / 100).toFixed(2)}% 立即熔断。`
+            desc: t(
+                `实时监控 USDC (${rk.usdc_usdt_peg}) 与 FDUSD (${rk.fdusd_usdt_peg})，偏离 $1.00 超过 ${(rk.master_ceiling.max_stablecoin_depeg_bps / 100).toFixed(2)}% 立即熔断。`,
+                `Monitors live USDC (${rk.usdc_usdt_peg}) & FDUSD (${rk.fdusd_usdt_peg}) BBO; trips global breaker if deviation from $1.00 exceeds ${(rk.master_ceiling.max_stablecoin_depeg_bps / 100).toFixed(2)}%.`
+            )
         },
         {
-            title: '3. 单交易所故障独立隔离',
-            status: (rk.isolated_venues || []).length ? `已隔离: ${rk.isolated_venues.join(',')}` : '三所全部健康',
+            title: t('3. 单交易所故障独立隔离', '3. Per-Venue Fault Isolation Pod'),
+            status: (rk.isolated_venues || []).length ? `${t('已隔离', 'Isolated')}: ${rk.isolated_venues.join(',')}` : t('三所全部健康', 'All 3 Venues Healthy'),
             cls: (rk.isolated_venues || []).length ? 'tag-warning' : 'tag-positive',
-            desc: '某一家交易所接口卡顿或维护时，仅临时隔离该交易所，其余两家正常交易所继续运行套利。'
+            desc: t(
+                '某一家交易所接口卡顿或维护时，仅临时隔离该交易所，其余两家正常交易所继续运行套利。',
+                'Quarantines a degraded exchange independently while allowing healthy venues to continue trading uninterrupted.'
+            )
         }
     ];
     setHtml('shields-grid', shields.map(sh => `<div class="step-card">
@@ -1141,14 +1964,14 @@ function renderShieldsAndAlerts(rk, alerts) {
         <td><span class="tag ${strategyTagClass(r.strategy)}">${localizeStrategyLabel(r.strategy)}</span></td>
         <td class="mono">${r.route_key}</td>
         <td class="neg">${r.reason}</td>
-    </tr>`).join('') || `<tr><td colspan="4" class="muted">当前运行平稳，没有被风控拦截的异常订单</td></tr>`);
+    </tr>`).join('') || `<tr><td colspan="4" class="muted">${t('当前运行平稳，没有被风控拦截的异常订单', 'System nominal — zero pre-trade risk rejections')}</td></tr>`);
 
     setHtml('alerts-tbody', (alerts || []).slice(0, 15).map(a => `<tr>
         <td class="mono muted">${fmtTime(a.timestamp_ms)}</td>
         <td><span class="tag ${a.severity === 'critical' ? 'tag-negative' : (a.severity === 'warning' ? 'tag-warning' : 'tag-cyan')}">${localizeSeverity(a.severity)}</span></td>
         <td><strong>${a.title}</strong></td>
         <td class="muted">${a.message}</td>
-    </tr>`).join('') || `<tr><td colspan="4" class="muted">暂无告警通知</td></tr>`);
+    </tr>`).join('') || `<tr><td colspan="4" class="muted">${t('暂无告警通知', 'No active alerts')}</td></tr>`);
 }
 
 // ================= TRADITIONAL ENTERPRISE ADMIN RENDERERS =================
@@ -1156,21 +1979,23 @@ function renderShieldsAndAlerts(rk, alerts) {
 function renderAccountsTable(accounts) {
     const filterEx = document.getElementById('filter-acc-ex')?.value || 'all';
     const filtered = accounts.filter(a => filterEx === 'all' || a.exchange === filterEx);
-    const envNames = { local_paper: '本地模拟盘', exchange_testnet: '官方测试网', mainnet: '正式实盘' };
+    const envNames = isEn()
+        ? { local_paper: 'Local Paper', exchange_testnet: 'Testnet', mainnet: 'Mainnet Live' }
+        : { local_paper: '本地模拟盘', exchange_testnet: '官方测试网', mainnet: '正式实盘' };
 
     setHtml('accounts-tbody', filtered.map(a => `<tr>
         <td class="mono"><strong>${a.account_id}</strong></td>
         <td><strong>${localizeName(a.label)}</strong> <span class="tag tag-cyan">${a.exchange.toUpperCase()}</span></td>
         <td><span class="tag ${a.environment === 'mainnet' ? 'tag-warning' : 'tag-positive'}">${envNames[a.environment] || a.environment}</span></td>
-        <td>${a.margin_mode === 'unified_trading_account' ? '<span class="tag tag-cyan">统一账户 UTA</span>' : '<span class="tag">普通分仓</span>'}</td>
-        <td>${a.vip_tier} · ${a.platform_token_fee_discount ? '<span class="pos">平台币抵扣</span>' : '<span class="warn-text">扣币自动多买补齐</span>'}</td>
+        <td>${a.margin_mode === 'unified_trading_account' ? `<span class="tag tag-cyan">${t('统一账户 UTA', 'Unified UTA')}</span>` : `<span class="tag">${t('普通分仓', 'Classic Split')}</span>`}</td>
+        <td>${a.vip_tier} · ${a.platform_token_fee_discount ? `<span class="pos">${t('平台币抵扣', 'Token Fee Discount')}</span>` : `<span class="warn-text">${t('扣币自动多买补齐', 'Auto Base Gross-Up')}</span>`}</td>
         <td class="num">${a.spot_maker_bps} / ${a.spot_taker_bps} bps</td>
         <td class="num">${a.perp_taker_bps} bps</td>
         <td class="mono muted">${a.last_health_status}</td>
         <td>
             <div style="display:flex;gap:6px;">
-                <button class="btn btn-xs" onclick="openAccountModal('${a.account_id}')">编辑</button>
-                <button class="btn btn-xs" onclick="diagnoseAccount('${a.account_id}')">测速校准</button>
+                <button class="btn btn-xs" onclick="openAccountModal('${a.account_id}')">${t('编辑', 'Edit')}</button>
+                <button class="btn btn-xs" onclick="diagnoseAccount('${a.account_id}')">${t('测速校准', 'NTP Probe')}</button>
             </div>
         </td>
     </tr>`).join(''));
@@ -1188,29 +2013,32 @@ function renderRulesTable(rules) {
     });
 
     setHtml('rules-tbody', filtered.map(r => {
-        const depthTxt = DEPTH_LABELS[r.depth_tier_override] || '跟随全局默认';
+        const depthTxt = r.depth_tier_override ? depthLabel(r.depth_tier_override) : t('跟随全局默认', 'Global Default');
         const spreadTxt = r.min_net_spread_bps_override != null
             ? `${r.min_net_spread_bps_override} bps (${(Number(r.min_net_spread_bps_override) / 100).toFixed(2)}%)`
-            : '跟随策略默认';
+            : t('跟随策略默认', 'Strategy Default');
+        const catTxt = r.category_tag === 'MAJOR'
+            ? t('主流币', 'Major')
+            : (r.category_tag === 'ALTCOIN' ? t('山寨币', 'Altcoin') : t('交叉盘', 'Cross Pair'));
         return `<tr>
             <td class="mono" style="font-size:13.5px;"><strong>${r.symbol}</strong></td>
             <td>
                 <button class="switch-btn" onclick="quickToggleRule('${r.symbol}', ${!r.enabled})">
                     <span class="switch-track ${r.enabled ? 'on' : ''}"><span class="switch-thumb"></span></span>
-                    <span>${r.enabled ? '已启用' : '已停用'}</span>
+                    <span>${r.enabled ? t('已启用', 'Enabled') : t('已停用', 'Disabled')}</span>
                 </button>
             </td>
-            <td><span class="tag">${r.category_tag === 'MAJOR' ? '主流币' : (r.category_tag === 'ALTCOIN' ? '山寨币' : '交叉盘')}</span></td>
+            <td><span class="tag">${catTxt}</span></td>
             <td>${r.spot_account_ids.map(id => `<span class="tag tag-cyan" style="margin:1px;">${id}</span>`).join(' ')}</td>
-            <td>${(r.perp_account_ids || []).length ? r.perp_account_ids.map(id => `<span class="tag" style="margin:1px;">${id}</span>`).join(' ') : '<span class="muted">不跑合约</span>'}</td>
+            <td>${(r.perp_account_ids || []).length ? r.perp_account_ids.map(id => `<span class="tag" style="margin:1px;">${id}</span>`).join(' ') : `<span class="muted">${t('不跑合约', 'Spot Only')}</span>`}</td>
             <td><span class="tag">${depthTxt}</span></td>
             <td class="num">${spreadTxt}</td>
-            <td class="num">${r.max_order_usd_override ? '$' + r.max_order_usd_override : '默认'}</td>
-            <td>${(r.blocked_directions || []).length ? `<span class="neg mono">${r.blocked_directions.join(', ')}</span>` : '<span class="muted">双向允许</span>'}</td>
+            <td class="num">${r.max_order_usd_override ? '$' + r.max_order_usd_override : t('默认', 'Default')}</td>
+            <td>${(r.blocked_directions || []).length ? `<span class="neg mono">${r.blocked_directions.join(', ')}</span>` : `<span class="muted">${t('双向允许', 'Bi-Directional')}</span>`}</td>
             <td>
                 <div style="display:flex;gap:6px;">
-                    <button class="btn btn-xs btn-admin" onclick="openRuleModal('${r.symbol}')">编辑</button>
-                    <button class="btn btn-xs btn-danger" onclick="deleteRule('${r.symbol}')">删除</button>
+                    <button class="btn btn-xs btn-admin" onclick="openRuleModal('${r.symbol}')">${t('编辑', 'Edit')}</button>
+                    <button class="btn btn-xs btn-danger" onclick="deleteRule('${r.symbol}')">${t('删除', 'Delete')}</button>
                 </div>
             </td>
         </tr>`;
@@ -1233,38 +2061,40 @@ function renderSubscriptionTopics(sub) {
         tierInput._syncedTier = sub.config.default_depth_tier;
         selectDepthCard(sub.config.default_depth_tier);
     }
-    setHtml('sub-topics-tbody', (sub.active_topics || []).map(t => `<tr>
-        <td><strong>${t.exchange.toUpperCase()}</strong></td>
-        <td class="mono"><strong>${t.symbol}</strong></td>
-        <td><span class="tag">${t.instrument === 'spot' ? '现货' : '永续合约'}</span></td>
-        <td><span class="tag tag-cyan">${DEPTH_LABELS[t.depth_tier] || t.depth_tier}</span></td>
-        <td class="mono pos">${t.native_channel}</td>
+    setHtml('sub-topics-tbody', (sub.active_topics || []).map(tp => `<tr>
+        <td><strong>${tp.exchange.toUpperCase()}</strong></td>
+        <td class="mono"><strong>${tp.symbol}</strong></td>
+        <td><span class="tag">${tp.instrument === 'spot' ? t('现货', 'Spot') : t('永续合约', 'Perp')}</span></td>
+        <td><span class="tag tag-cyan">${depthLabel(tp.depth_tier)}</span></td>
+        <td class="mono pos">${tp.native_channel}</td>
     </tr>`).join(''));
 }
 
 function renderAdminInstances(instances) {
     setHtml('adm-instances-tbody', instances.map(i => {
         const nextStage = i.stage === 'shadow_paper' ? 'canary_live' : (i.stage === 'canary_live' ? 'production_live' : 'shadow_paper');
-        const btnTxt = i.stage === 'shadow_paper' ? '升级为小额实盘' : (i.stage === 'canary_live' ? '升级为正式运行' : '切回模拟试跑');
+        const btnTxt = i.stage === 'shadow_paper'
+            ? t('升级为小额实盘', 'Promote to Canary')
+            : (i.stage === 'canary_live' ? t('升级为正式运行', 'Promote to Live') : t('切回模拟试跑', 'Demote to Shadow'));
         const stCls = i.stage === 'production_live' ? 'tag-positive' : (i.stage === 'shadow_paper' ? 'tag-cyan' : 'tag-warning');
         const safeName = localizeName(i.name).replace(/'/g, '');
         return `<tr>
             <td><strong>${localizeName(i.name)}</strong><div class="mono muted">${i.instance_id}</div></td>
             <td>
                 <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                    <span>${ARCH_LABELS[i.archetype] || i.archetype}</span>
-                    <button class="tip-pill-btn" onclick="openStrategyGuideModal('${i.archetype}', '${safeName}')">ⓘ 策略详解</button>
+                    <span>${archLabel(i.archetype)}</span>
+                    <button class="tip-pill-btn" onclick="openStrategyGuideModal('${i.archetype}', '${safeName}')">${t('ⓘ 策略详解', 'ⓘ Strategy Guide')}</button>
                 </div>
             </td>
-            <td><span class="tag ${stCls}">${STAGE_LABELS[i.stage] || i.stage}</span></td>
+            <td><span class="tag ${stCls}">${stageLabel(i.stage)}</span></td>
             <td class="mono">${i.symbols.join(', ')}</td>
-            <td><span class="tag">${DEPTH_LABELS[i.depth_tier] || i.depth_tier}</span></td>
+            <td><span class="tag">${depthLabel(i.depth_tier)}</span></td>
             <td class="num">$${i.order_notional_usd}</td>
             <td class="num pos">${i.alpha_decay_50ms_survival_pct}%</td>
             <td class="num">$${fmtNum(i.realized_pnl_usd, 4)}</td>
             <td>
                 <div style="display:flex;gap:6px;">
-                    <button class="btn btn-xs" onclick="openInstanceModal('${i.instance_id}')">编辑参数</button>
+                    <button class="btn btn-xs" onclick="openInstanceModal('${i.instance_id}')">${t('编辑参数', 'Edit')}</button>
                     <button class="btn btn-xs btn-admin" onclick="promoteInstance('${i.instance_id}', '${nextStage}')">${btnTxt}</button>
                 </div>
             </td>
@@ -1282,16 +2112,16 @@ function renderTreasuryView(tr) {
         <td class="num pos">${r.coverage_pct}%</td>
     </tr>`).join(''));
 
-    setHtml('transfers-tbody', (tr.in_flight_transfers || []).map(t => `<tr>
-        <td class="mono muted">${String(t.transfer_id).slice(0, 8)}</td>
-        <td><strong>${t.asset}</strong> · <span class="tag tag-cyan">${t.chain}</span></td>
-        <td>${t.from_exchange.toUpperCase()} → ${t.to_exchange.toUpperCase()}</td>
-        <td class="num">${t.amount}</td>
-        <td class="num muted">${t.chain_fee}</td>
-        <td class="num pos">${t.net_arrival_amount} ($${fmtNum(t.usd_value, 2)})</td>
-        <td><span class="tag ${t.status === 'in_flight' ? 'tag-warning' : 'tag-positive'}">${t.status === 'in_flight' ? '区块链确认在途中(净值受保护)' : '已确认到账'}</span></td>
-        <td>${t.status === 'in_flight' ? `<button class="btn btn-xs btn-success" onclick="settleTransfer('${t.transfer_id}')">确认已到账</button>` : '<span class="muted">已完成</span>'}</td>
-    </tr>`).join('') || `<tr><td colspan="8" class="muted">暂无跨所提币划转记录</td></tr>`);
+    setHtml('transfers-tbody', (tr.in_flight_transfers || []).map(tx => `<tr>
+        <td class="mono muted">${String(tx.transfer_id).slice(0, 8)}</td>
+        <td><strong>${tx.asset}</strong> · <span class="tag tag-cyan">${tx.chain}</span></td>
+        <td>${tx.from_exchange.toUpperCase()} → ${tx.to_exchange.toUpperCase()}</td>
+        <td class="num">${tx.amount}</td>
+        <td class="num muted">${tx.chain_fee}</td>
+        <td class="num pos">${tx.net_arrival_amount} ($${fmtNum(tx.usd_value, 2)})</td>
+        <td><span class="tag ${tx.status === 'in_flight' ? 'tag-warning' : 'tag-positive'}">${tx.status === 'in_flight' ? t('区块链确认在途中(净值受保护)', 'In-Flight (NAV Protected)') : t('已确认到账', 'Settled')}</span></td>
+        <td>${tx.status === 'in_flight' ? `<button class="btn btn-xs btn-success" onclick="settleTransfer('${tx.transfer_id}')">${t('确认已到账', 'Confirm Arrival')}</button>` : `<span class="muted">${t('已完成', 'Done')}</span>`}</td>
+    </tr>`).join('') || `<tr><td colspan="8" class="muted">${t('暂无跨所提币划转记录', 'No cross-exchange transfer records')}</td></tr>`);
 }
 
 function renderCatalogTable() {
@@ -1302,14 +2132,14 @@ function renderCatalogTable() {
         return `<tr>
             <td class="mono"><strong>${s.symbol}</strong></td>
             <td>${s.exchange.toUpperCase()}</td>
-            <td><span class="tag">${s.instrument === 'spot' ? '现货' : '永续合约'}</span></td>
+            <td><span class="tag">${s.instrument === 'spot' ? t('现货', 'Spot') : t('永续合约', 'Perp')}</span></td>
             <td class="num">${s.price_tick}</td>
             <td class="num">${s.qty_step}</td>
             <td class="num cyan-text">${s.contract_multiplier}</td>
             <td class="num">$${s.min_notional_usd}</td>
-            <td class="num">${s.instrument === 'perp' ? s.funding_interval_hours + ' 小时' : '--'}</td>
-            <td><span class="tag ${healthy ? 'tag-positive' : 'tag-negative'}">${healthy ? '充提正常' : '充提维护暂停'}</span></td>
-            <td><button class="btn btn-xs" onclick="toggleWalletHealth('${s.exchange}', '${s.symbol}', ${!healthy})">${healthy ? '标记充提暂停' : '恢复充提正常'}</button></td>
+            <td class="num">${s.instrument === 'perp' ? s.funding_interval_hours + t(' 小时', 'h') : '--'}</td>
+            <td><span class="tag ${healthy ? 'tag-positive' : 'tag-negative'}">${healthy ? t('充提正常', 'Wallets Open') : t('充提维护暂停', 'Wallets Suspended')}</span></td>
+            <td><button class="btn btn-xs" onclick="toggleWalletHealth('${s.exchange}', '${s.symbol}', ${!healthy})">${healthy ? t('标记充提暂停', 'Mark Suspended') : t('恢复充提正常', 'Mark Open')}</button></td>
         </tr>`;
     }).join(''));
 }
@@ -1346,16 +2176,16 @@ async function refreshAdminExtras() {
             <div>
                 <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
                     <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                        <strong style="font-size:14px;">${currentLang === 'en' ? p.title_en : p.title_zh}</strong>
-                        <button class="tip-pill-btn" onclick="openStrategyGuideModal('${p.archetype}', '${(currentLang === 'en' ? p.title_en : p.title_zh).replace(/'/g, '')}')">ⓘ 策略详解</button>
+                        <strong style="font-size:14px;">${isEn() ? p.title_en : p.title_zh}</strong>
+                        <button class="tip-pill-btn" onclick="openStrategyGuideModal('${p.archetype}', '${(isEn() ? p.title_en : p.title_zh).replace(/'/g, '')}')">${t('ⓘ 策略详解', 'ⓘ Strategy Guide')}</button>
                     </div>
-                    <span class="tag tag-cyan">${DEPTH_LABELS[p.recommended_depth] || p.recommended_depth}</span>
+                    <span class="tag tag-cyan">${depthLabel(p.recommended_depth)}</span>
                 </div>
-                <div class="muted">${currentLang === 'en' ? p.description_en : p.description_zh}</div>
+                <div class="muted">${isEn() ? p.description_en : p.description_zh}</div>
             </div>
             <div style="display:flex;justify-content:space-between;align-items:center;">
-                <span class="muted">最低净利: ${p.min_net_spread_bps} bps · 默认单笔: $${p.default_notional_usd}</span>
-                <button class="btn btn-xs btn-admin" onclick="instantiatePreset('${p.template_id}')">一键添加并试跑</button>
+                <span class="muted">${t(`最低净利: ${p.min_net_spread_bps} bps · 默认单笔: $${p.default_notional_usd}`, `Min Edge: ${p.min_net_spread_bps} bps · Default Size: $${p.default_notional_usd}`)}</span>
+                <button class="btn btn-xs btn-admin" onclick="instantiatePreset('${p.template_id}')">${t('一键添加并试跑', 'Instantiate in Shadow')}</button>
             </div>
         </div>`).join(''));
 
@@ -1364,10 +2194,15 @@ async function refreshAdminExtras() {
             <td class="mono muted">${fmtTime(v.timestamp_ms)}</td>
             <td class="mono">${v.actor}</td>
             <td>${v.note}</td>
-            <td><button class="btn btn-xs btn-admin" onclick="rollbackConfig(${v.version})">恢复此版本</button></td>
+            <td><button class="btn btn-xs btn-admin" onclick="rollbackConfig(${v.version})">${t('恢复此版本', 'Rollback')}</button></td>
         </tr>`).join(''));
 
-        const roleNames = {
+        const roleNames = isEn() ? {
+            super_admin: 'SuperAdmin (Full Control)',
+            risk_officer: 'RiskOfficer',
+            quant_operator: 'QuantOperator',
+            viewer: 'Viewer'
+        } : {
             super_admin: '超级管理员 (全部权限)',
             risk_officer: '风控总监',
             quant_operator: '交易操作员',
@@ -1377,7 +2212,7 @@ async function refreshAdminExtras() {
             <td class="mono"><strong>${u.username}</strong></td>
             <td>${u.display_name}</td>
             <td><span class="tag tag-cyan">${roleNames[u.role] || u.role}</span></td>
-            <td><span class="tag tag-positive">${u.enabled ? '正常启用' : '已禁用'}</span></td>
+            <td><span class="tag tag-positive">${u.enabled ? t('正常启用', 'Active') : t('已禁用', 'Disabled')}</span></td>
         </tr>`).join(''));
 
         setHtml('audit-tbody', (audRes.entries || []).slice(0, 25).map(e => `<tr>
@@ -1935,18 +2770,17 @@ function scheduleWsRawUpdate(rawJson) {
 function connectWebSocket() {
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
-    const badge = document.getElementById('badge-ws');
 
     ws.onopen = () => {
-        badge.className = 'tag tag-positive';
-        badge.innerHTML = '<span class="dot"></span>实时连接正常';
+        wsConnected = true;
+        updateWsBadgeText();
     };
     ws.onmessage = ev => {
         scheduleWsRawUpdate(ev.data);
     };
     ws.onclose = () => {
-        badge.className = 'tag tag-warning';
-        badge.innerHTML = '<span class="dot warn"></span>正在重连...';
+        wsConnected = false;
+        updateWsBadgeText();
         setTimeout(connectWebSocket, 1500);
     };
 }
