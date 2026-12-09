@@ -1071,6 +1071,100 @@ tbody tr:hover { background-color: var(--bg-hover); }
     background-color: var(--bg-surface);
 }
 
+.modal-card.wide {
+    max-width: 860px;
+}
+
+/* Apple HIG Strategy Tips Pill & 6-Dimension Strategy Encyclopedia Cards */
+.tip-pill-btn {
+    appearance: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2.5px 9px;
+    border-radius: 999px;
+    border: 1px solid transparent;
+    background-color: var(--apple-blue-soft);
+    color: var(--apple-blue);
+    font-family: var(--font-sans);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 0.14s ease;
+    white-space: nowrap;
+}
+
+.tip-pill-btn:hover {
+    background-color: var(--apple-blue);
+    color: #FFFFFF;
+}
+
+.guide-hero {
+    background-color: var(--bg-elevated);
+    border: 1px solid var(--border-hairline);
+    border-left: 4px solid var(--apple-blue);
+    border-radius: var(--radius-md);
+    padding: 14px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.guide-hero-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.guide-hero-title {
+    font-size: 15.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+.guide-hero-summary {
+    font-size: 13.5px;
+    line-height: 1.65;
+    color: var(--text-secondary);
+}
+
+.guide-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+}
+
+.guide-card {
+    background-color: var(--bg-elevated);
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-md);
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.guide-card-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.guide-card-body {
+    font-size: 13px;
+    line-height: 1.68;
+    color: var(--text-secondary);
+}
+
+.guide-card-body strong {
+    color: var(--text-primary);
+}
+
 /* Apple Floating Notification Pill */
 .toast {
     position: fixed;
@@ -1098,6 +1192,6 @@ tbody tr:hover { background-color: var(--bg-hover); }
     .app-shell { grid-template-columns: 1fr; }
     .sidebar { position: static; height: auto; }
     .kpi-strip { grid-template-columns: repeat(3, 1fr); }
-    .grid-chart, .grid-2, .grid-3, .grid-4, .waterfall-grid, .depth-cards { grid-template-columns: 1fr; }
+    .grid-chart, .grid-2, .grid-3, .grid-4, .waterfall-grid, .depth-cards, .guide-grid { grid-template-columns: 1fr; }
     .form-grid { grid-template-columns: 1fr 1fr; }
 }

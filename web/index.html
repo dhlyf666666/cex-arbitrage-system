@@ -827,23 +827,44 @@
                 <!-- 3.2 套利规则与策略 -> 套利策略管理 -->
                 <section id="view-adm-instances" class="view-pane">
                     <div class="help-callout">
-                        <strong>功能说明：</strong> 这里管理具体运行的套利策略。每个策略都可以独立设置运行阶段：<br/>
-                        • <strong>模拟试跑 (不真下单)</strong>：接入实时行情计算利润并统计 50 毫秒信号存活率，但不发真实订单，零风险验证策略是否赚钱；<br/>
-                        • <strong>小额实盘验证 ($250上限)</strong>：每次最多只下 $250 小单验证实盘手续费与滑点；<br/>
-                        • <strong>正式全额运行</strong>：按您设定的单笔金额正式自动套利。
+                        <strong>安全上线三步法（运行阶段说明）：</strong> 任何策略上线建议遵循渐进验证原则 ——
+                        ① <strong>模拟试跑（不真下单）</strong>：接入实时行情测算扣除手续费后的真实净利与 50 毫秒信号存活率，零资金风险；
+                        ② <strong>小额实盘验证（$250 上限）</strong>：系统强制锁死单笔不超过 $250，实测您的账户真实手续费折扣与接口延迟；
+                        ③ <strong>正式全额运行</strong>：确认实盘稳定盈利后，按您设定的单笔金额全速自动执行。
+                    </div>
+
+                    <!-- 五大套利策略全景说明书 & 实操 Tips 面板 -->
+                    <div class="panel">
+                        <div class="toolbar">
+                            <div class="toolbar-left">
+                                <span class="panel-title" style="margin-right:4px;">策略原理与实操 Tips 说明书</span>
+                                <div class="inline-seg" id="seg-strategy-guide">
+                                    <button class="inline-seg-btn active" data-arch="spatial_taker_taker" onclick="selectInlineStrategyGuide('spatial_taker_taker')">1. 跨所双边吃单</button>
+                                    <button class="inline-seg-btn" data-arch="spatial_maker_taker" onclick="selectInlineStrategyGuide('spatial_maker_taker')">2. 一挂一吃返佣</button>
+                                    <button class="inline-seg-btn" data-arch="derivatives_funding_lifecycle" onclick="selectInlineStrategyGuide('derivatives_funding_lifecycle')">3. 期现对冲吃息</button>
+                                    <button class="inline-seg-btn" data-arch="auto_graph_triangular" onclick="selectInlineStrategyGuide('auto_graph_triangular')">4. 单所三角循环</button>
+                                    <button class="inline-seg-btn" data-arch="vip_volume_rebalance_assist" onclick="selectInlineStrategyGuide('vip_volume_rebalance_assist')">5. VIP 刷量与搬仓</button>
+                                </div>
+                            </div>
+                            <button id="btn-fold-guide" class="btn btn-xs" onclick="toggleInlineStrategyGuide()">收起说明书 ▴</button>
+                        </div>
+                        <div id="inline-strategy-guide-wrap" class="panel-body" style="display:flex;flex-direction:column;gap:12px;">
+                            <div id="inline-strategy-guide-body"></div>
+                        </div>
                     </div>
 
                     <div class="panel">
                         <div class="toolbar">
                             <div class="toolbar-left">
                                 <span style="font-weight:600;">当前已配置的策略列表</span>
+                                <span class="panel-meta">（点击每行的「ⓘ 策略详解」可随时弹窗查阅该策略的完整赚钱逻辑与配置指南）</span>
                             </div>
                             <button class="btn btn-admin" onclick="switchView('adm-wizard')">+ 从策略模板快速添加</button>
                         </div>
                         <div class="panel-body flush table-scroll">
                             <table>
                                 <thead>
-                                    <tr><th>策略名称</th><th>策略类型说明</th><th>当前运行阶段</th><th>监控套利币对</th><th>采用行情深度</th><th class="num">单笔下单额</th><th class="num">信号存活率</th><th class="num">累计净盈亏</th><th>操作</th></tr>
+                                    <tr><th>策略名称</th><th>策略类型与原理 Tips</th><th>当前运行阶段</th><th>监控套利币对</th><th>采用行情深度</th><th class="num">单笔下单额</th><th class="num">信号存活率</th><th class="num">累计净盈亏</th><th>操作</th></tr>
                                 </thead>
                                 <tbody id="adm-instances-tbody"></tbody>
                             </table>
@@ -1321,10 +1342,13 @@
             </div>
             <div class="modal-body">
                 <input id="inst-id" type="hidden" />
+                <div id="inst-modal-guide-box" class="guide-hero"></div>
+
                 <div class="form-grid-2">
                     <div class="field">
                         <label>策略名称</label>
                         <input id="inst-name" type="text" />
+                        <span class="field-hint">可自定义便于区分的中文名称（如“主流币晚间高波动跨所搬砖”）。</span>
                     </div>
                     <div class="field">
                         <label>运行阶段</label>
@@ -1333,30 +1357,35 @@
                             <option value="canary_live">小额实盘验证（单笔自动限制最高 $250）</option>
                             <option value="production_live">正式全额运行（按下方单笔金额自动下单）</option>
                         </select>
+                        <span class="field-hint">新改参数建议先跑 15~30 分钟「模拟试跑」，观察存活率与胜率后再切正式运行。</span>
                     </div>
                     <div class="field">
                         <label>单笔下单金额 (USD)</label>
-                        <input id="inst-notional" type="number" step="50" />
+                        <input id="inst-notional" type="number" step="50" oninput="updateInstSpreadHint()" />
+                        <span class="field-hint">每次捕捉到机会时的单笔投入美元本金（不可超过风控总监设定的单笔红线）。</span>
                     </div>
                     <div class="field">
                         <label>最低净利要求 (bps，万分之几)</label>
-                        <input id="inst-spread" type="number" step="0.1" />
+                        <input id="inst-spread" type="number" step="0.1" oninput="updateInstSpreadHint()" />
+                        <span id="inst-spread-hint" class="field-hint pos">系统已自动扣除双边手续费，此处填写扣费后还必须净剩的利润门槛。</span>
                     </div>
                     <div class="field">
                         <label>行情深度档位</label>
                         <select id="inst-depth">
-                            <option value="bbo">一档极速行情 (BBO)</option>
-                            <option value="l2_top5">5 档盘口深度 (L2Top5)</option>
-                            <option value="l2_top20">20 档盘口深度 (L2Top20)</option>
-                            <option value="l2_incremental50">50 档本地增量深度</option>
+                            <option value="bbo">一档极速行情 (BBO — 主流币小单抢速度)</option>
+                            <option value="l2_top5">5 档盘口深度 (L2Top5 — 日常默认均衡推荐)</option>
+                            <option value="l2_top20">20 档盘口深度 (L2Top20 — 山寨币/中大单防滑点)</option>
+                            <option value="l2_incremental50">50 档本地增量深度 (大资金专线模式)</option>
                         </select>
+                        <span class="field-hint">档位越高，大单真实成交均价测算越准；档位越低，网络流量越省、延迟越低。</span>
                     </div>
                     <div class="field">
                         <label>启用状态</label>
                         <select id="inst-enabled">
-                            <option value="true">运行中</option>
-                            <option value="false">已暂停</option>
+                            <option value="true">运行中（实时盯盘）</option>
+                            <option value="false">已暂停（不触发信号）</option>
                         </select>
+                        <span class="field-hint">暂停后系统会自动释放该策略独占的闲置行情订阅流。</span>
                     </div>
                 </div>
                 <div class="field">
@@ -1366,6 +1395,29 @@
                 <div class="form-actions">
                     <button class="btn" onclick="closeModal('modal-instance')">取消</button>
                     <button class="btn btn-admin" onclick="saveInstanceModal()">保存策略配置</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- ================= 弹窗 4：套利策略 6 维全景详解 Tips Modal ================= -->
+    <div id="modal-strategy-guide" class="modal-backdrop">
+        <div class="modal-card wide">
+            <div class="modal-header">
+                <span id="modal-guide-title">套利策略原理与实操配置详解</span>
+                <button class="btn btn-xs" onclick="closeModal('modal-strategy-guide')">✕ 关闭</button>
+            </div>
+            <div class="modal-body">
+                <div class="inline-seg" id="modal-seg-strategy-guide">
+                    <button class="inline-seg-btn" data-arch="spatial_taker_taker" onclick="renderModalStrategyGuide('spatial_taker_taker')">1. 跨所双边吃单</button>
+                    <button class="inline-seg-btn" data-arch="spatial_maker_taker" onclick="renderModalStrategyGuide('spatial_maker_taker')">2. 一挂一吃返佣</button>
+                    <button class="inline-seg-btn" data-arch="derivatives_funding_lifecycle" onclick="renderModalStrategyGuide('derivatives_funding_lifecycle')">3. 期现对冲吃息</button>
+                    <button class="inline-seg-btn" data-arch="auto_graph_triangular" onclick="renderModalStrategyGuide('auto_graph_triangular')">4. 单所三角循环</button>
+                    <button class="inline-seg-btn" data-arch="vip_volume_rebalance_assist" onclick="renderModalStrategyGuide('vip_volume_rebalance_assist')">5. VIP 刷量与搬仓</button>
+                </div>
+                <div id="modal-strategy-guide-content" style="display:flex;flex-direction:column;gap:12px;"></div>
+                <div class="form-actions">
+                    <button class="btn btn-admin" onclick="closeModal('modal-strategy-guide')">我已了解，关闭说明</button>
                 </div>
             </div>
         </div>
