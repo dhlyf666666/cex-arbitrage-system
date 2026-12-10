@@ -32,8 +32,8 @@ use crate::persistence::{AuditStore, ConfigManager, SqliteStore};
 use crate::positions::{HedgedPosition, InventoryRebalancer, InventorySkewReport, PositionManager};
 use crate::risk::{RiskEngine, RiskStatusSnapshot};
 use crate::rules::{
-    discover_triangular_cycles, InstanceLifecycleStage, RuleAndInstanceEngine, StrategyArchetype,
-    StrategyInstance, SymbolRoutingRule,
+    discover_triangular_cycles, InstanceLifecycleStage, RuleAndInstanceEngine, StrategyInstance,
+    SymbolRoutingRule,
 };
 use crate::security::{RbacManager, SecretCipher};
 use crate::strategy::spatial::SpatialArbitrageStrategy;
@@ -492,8 +492,9 @@ impl ArbitrageEngine {
         if !self.is_worker_lease_mode() {
             let cfg = self.config_mgr.get();
             let rk = self.risk_engine.status_snapshot();
-            let _ = self.fleet.reconcile_assignments(
+            let _ = self.fleet.reconcile_assignments_with_registry(
                 &self.rule_engine.list_instances(),
+                Some(&self.account_registry),
                 &cfg.risk,
                 rk.circuit_breaker_active,
                 rk.circuit_breaker_reason,
@@ -1019,6 +1020,15 @@ impl ArbitrageEngine {
             true
         });
 
+        let active_instances = self.rule_engine.list_instances();
+        if !active_instances.is_empty() {
+            opportunities.retain(|opp| {
+                active_instances
+                    .iter()
+                    .any(|inst| inst.matches_opportunity(opp, Some(&self.account_registry)))
+            });
+        }
+
         if opportunities.is_empty() {
             return;
         }
@@ -1043,8 +1053,6 @@ impl ArbitrageEngine {
             return;
         }
 
-        let active_instances = self.rule_engine.list_instances();
-
         for mut opp in opportunities.into_iter().take(3) {
             if opp.strategy == StrategyKind::FundingRate
                 && self.position_mgr.open_count() >= sys_cfg.strategies.funding.max_open_positions
@@ -1058,36 +1066,16 @@ impl ArbitrageEngine {
                 .map(|l| l.symbol.clone())
                 .unwrap_or_default();
 
-            // Match StrategyInstance lifecycle stage (ShadowPaper vs CanaryLive vs ProductionLive)
+            // Match 3D (Exchange/Account × Symbol × StrategyArchetype) StrategyInstances
             let matching_insts: Vec<&StrategyInstance> = active_instances
                 .iter()
-                .filter(|inst| {
-                    inst.enabled
-                        && inst.symbols.contains(&primary_sym)
-                        && match opp.strategy {
-                            StrategyKind::Spatial => matches!(
-                                inst.archetype,
-                                StrategyArchetype::SpatialTakerTaker
-                                    | StrategyArchetype::SpatialMakerTaker
-                                    | StrategyArchetype::VipVolumeRebalanceAssist
-                            ),
-                            StrategyKind::FundingRate => matches!(
-                                inst.archetype,
-                                StrategyArchetype::DerivativesFundingLifecycle
-                            ),
-                            StrategyKind::Triangular => {
-                                matches!(inst.archetype, StrategyArchetype::AutoGraphTriangular)
-                            }
-                            StrategyKind::Dislocation => {
-                                matches!(inst.archetype, StrategyArchetype::DislocationWickSniper)
-                            }
-                        }
-                })
+                .filter(|inst| inst.matches_opportunity(&opp, Some(&self.account_registry)))
                 .collect();
 
             let mut matched_live_instance_id: Option<String> = None;
-            if matching_insts.is_empty() && self.is_worker_lease_mode() {
-                // In distributed arb-worker lease mode, strictly forbid executing unleased strategies!
+            if matching_insts.is_empty()
+                && (!active_instances.is_empty() || self.is_worker_lease_mode())
+            {
                 continue;
             }
             if !matching_insts.is_empty() {
@@ -1099,13 +1087,24 @@ impl ArbitrageEngine {
                 });
                 if let Some(inst) = live_inst {
                     matched_live_instance_id = Some(inst.instance_id.clone());
-                    // CanaryLive caps notional to $250 for safe canary verification
-                    if inst.stage == InstanceLifecycleStage::CanaryLive
-                        && opp.notional_usd > dec!(250)
+                    let target_usd = if inst.stage == InstanceLifecycleStage::CanaryLive {
+                        if inst.order_notional_usd > Decimal::ZERO {
+                            inst.order_notional_usd.min(dec!(250))
+                        } else {
+                            dec!(250)
+                        }
+                    } else if inst.order_notional_usd > Decimal::ZERO {
+                        inst.order_notional_usd
+                    } else {
+                        opp.notional_usd
+                    };
+
+                    if target_usd > Decimal::ZERO
                         && opp.notional_usd > Decimal::ZERO
+                        && (target_usd - opp.notional_usd).abs() > dec!(0.01)
                     {
-                        let scale = dec!(250) / opp.notional_usd;
-                        opp.notional_usd = dec!(250);
+                        let scale = target_usd / opp.notional_usd;
+                        opp.notional_usd = target_usd.round_dp(2);
                         opp.expected_profit_usd = (opp.expected_profit_usd * scale).round_dp(4);
                         for leg in &mut opp.legs {
                             leg.quantity = (leg.quantity * scale).round_dp(6);

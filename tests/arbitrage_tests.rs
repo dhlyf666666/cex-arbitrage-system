@@ -2713,3 +2713,219 @@ fn test_live_cloud_postgres_and_mysql_hot_switch_when_env_present() {
         assert_eq!(s, "CLOUD_SEC_PG_MY_002");
     }
 }
+
+#[tokio::test]
+async fn test_same_symbol_btc_exchange_a_runs_strategy_a_exchange_b_runs_strategy_b() {
+    use cex_arbitrage_system::rules::{
+        InstanceLifecycleStage, StrategyArchetype, StrategyInstance,
+    };
+    use cex_arbitrage_system::subscription::DepthTier;
+    use cex_arbitrage_system::types::{VenueLatencyProbe, WorkerRegisterRequest};
+
+    let engine = ArbitrageEngine::new(SystemConfig::default());
+
+    // Remove default instances so we isolate ONLY:
+    // - Strategy A: Binance (`bn-main`) BTC/USDT -> AutoGraphTriangular
+    // - Strategy B: OKX (`okx-uta-01`) BTC/USDT -> DerivativesFundingLifecycle
+    for old in engine.rule_engine.list_instances() {
+        engine.rule_engine.delete_instance(&old.instance_id);
+    }
+
+    let strat_a_binance_btc = engine.rule_engine.upsert_instance(StrategyInstance {
+        instance_id: "inst-bn-btc-tri-a".to_string(),
+        name: "Binance BTC Triangular (Strategy A)".to_string(),
+        archetype: StrategyArchetype::AutoGraphTriangular,
+        stage: InstanceLifecycleStage::ProductionLive,
+        enabled: true,
+        allocated_capital_usd: dec!(15000),
+        symbols: vec![
+            "BTC/USDT".to_string(),
+            "ETH/USDT".to_string(),
+            "ETH/BTC".to_string(),
+        ],
+        account_ids: vec!["bn-main".to_string()],
+        depth_tier: DepthTier::L2Top5,
+        min_net_spread_bps: dec!(3.0),
+        order_notional_usd: dec!(1000),
+        maker_timeout_ms: 0,
+        twap_slice_usd: dec!(1000),
+        max_breakeven_days: dec!(1.0),
+        daily_fee_budget_usd: Decimal::ZERO,
+        realized_pnl_usd: Decimal::ZERO,
+        trades_count: 0,
+        shadow_signals_count: 0,
+        alpha_decay_50ms_survival_pct: dec!(88.0),
+    });
+
+    let _strat_b_okx_btc = engine.rule_engine.upsert_instance(StrategyInstance {
+        instance_id: "inst-okx-btc-funding-b".to_string(),
+        name: "OKX BTC Funding Carry (Strategy B)".to_string(),
+        archetype: StrategyArchetype::DerivativesFundingLifecycle,
+        stage: InstanceLifecycleStage::ProductionLive,
+        enabled: true,
+        allocated_capital_usd: dec!(20000),
+        symbols: vec!["BTC/USDT".to_string()],
+        account_ids: vec!["okx-uta-01".to_string()],
+        depth_tier: DepthTier::L2Top5,
+        min_net_spread_bps: dec!(2.0),
+        order_notional_usd: dec!(1200),
+        maker_timeout_ms: 0,
+        twap_slice_usd: dec!(1200),
+        max_breakeven_days: dec!(2.5),
+        daily_fee_budget_usd: Decimal::ZERO,
+        realized_pnl_usd: Decimal::ZERO,
+        trades_count: 0,
+        shadow_signals_count: 0,
+        alpha_decay_50ms_survival_pct: dec!(94.0),
+    });
+
+    let _ = engine.reconcile_subscriptions();
+
+    // 1. Register Tokyo (Binance 2ms) & HK (OKX 2ms) workers:
+    // Strategy A (Binance BTC) MUST auto-place onto Tokyo, Strategy B (OKX BTC) MUST auto-place onto HK!
+    engine
+        .fleet
+        .register_worker(
+            WorkerRegisterRequest {
+                node_id: "worker-tokyo-01".to_string(),
+                hostname: "tokyo".to_string(),
+                region: "ap-northeast-1".to_string(),
+                zone: "az1".to_string(),
+                listen_addr: "127.0.0.1:9091".to_string(),
+                worker_shards: 4,
+                venue_latencies: vec![
+                    VenueLatencyProbe {
+                        exchange: ExchangeId::Binance,
+                        rtt_ms: 2,
+                    },
+                    VenueLatencyProbe {
+                        exchange: ExchangeId::Okx,
+                        rtt_ms: 20,
+                    },
+                ],
+                tags: vec![],
+                binary_version: "4.0.0".to_string(),
+            },
+            &engine,
+        )
+        .unwrap();
+    engine
+        .fleet
+        .register_worker(
+            WorkerRegisterRequest {
+                node_id: "worker-hk-02".to_string(),
+                hostname: "hk".to_string(),
+                region: "ap-east-1".to_string(),
+                zone: "az1".to_string(),
+                listen_addr: "127.0.0.1:9092".to_string(),
+                worker_shards: 4,
+                venue_latencies: vec![
+                    VenueLatencyProbe {
+                        exchange: ExchangeId::Binance,
+                        rtt_ms: 20,
+                    },
+                    VenueLatencyProbe {
+                        exchange: ExchangeId::Okx,
+                        rtt_ms: 2,
+                    },
+                ],
+                tags: vec![],
+                binary_version: "4.0.0".to_string(),
+            },
+            &engine,
+        )
+        .unwrap();
+
+    let fleet_snap = engine.fleet.snapshot(&engine);
+    let lease_a = fleet_snap
+        .assignments
+        .iter()
+        .find(|a| a.instance_id == "inst-bn-btc-tri-a")
+        .unwrap();
+    let lease_b = fleet_snap
+        .assignments
+        .iter()
+        .find(|a| a.instance_id == "inst-okx-btc-funding-b")
+        .unwrap();
+    assert_eq!(lease_a.allowed_exchanges, vec![ExchangeId::Binance]);
+    assert_eq!(lease_a.assigned_node_id.as_deref(), Some("worker-tokyo-01"));
+    assert_eq!(lease_b.allowed_exchanges, vec![ExchangeId::Okx]);
+    assert_eq!(lease_b.assigned_node_id.as_deref(), Some("worker-hk-02"));
+
+    // 2. Seed even MORE lucrative FundingRate yield on Binance BTC/USDT (12 bps) & Bybit BTC/USDT (11 bps),
+    // and 8 bps FundingRate yield on OKX BTC/USDT:
+    // Because FundingRate (Strategy B) is bound EXCLUSIVELY to `okx-uta-01`, ONLY OKX BTC/USDT may open a position!
+    let now = Utc::now().timestamp_millis();
+    for (ex, rate) in [
+        (ExchangeId::Binance, dec!(0.0012)),
+        (ExchangeId::Bybit, dec!(0.0011)),
+        (ExchangeId::Okx, dec!(0.0008)),
+    ] {
+        engine.store.update_book(make_book(
+            ex,
+            "BTC/USDT",
+            InstrumentType::Spot,
+            vec![(dec!(94990), dec!(5))],
+            vec![(dec!(95000), dec!(5))],
+            now,
+        ));
+        engine.store.update_book(make_book(
+            ex,
+            "BTC/USDT",
+            InstrumentType::Perp,
+            vec![(dec!(95160), dec!(5))],
+            vec![(dec!(95180), dec!(5))],
+            now,
+        ));
+        engine.store.update_funding(FundingRateTick {
+            exchange: ex,
+            symbol: "BTC/USDT".to_string(),
+            funding_rate: rate,
+            mark_price: dec!(95160),
+            index_price: dec!(95000),
+            next_funding_time_ms: now + 3_600_000,
+            timestamp_ms: now,
+            source: FeedSource::Simulated,
+        });
+    }
+
+    engine.evaluate_step().await;
+    let positions = engine.position_mgr.all_positions();
+    assert_eq!(
+        positions.len(),
+        1,
+        "Only OKX BTC/USDT (Strategy B) must execute FundingRate; Binance & Bybit must be filtered out"
+    );
+    assert_eq!(positions[0].exchange, ExchangeId::Okx);
+    assert_eq!(positions[0].symbol, "BTC/USDT");
+
+    // 3. Verify Strategy A (`AutoGraphTriangular` on Binance BTC) accepts Binance triangles and rejects OKX triangles
+    for (ex, should_match) in [(ExchangeId::Binance, true), (ExchangeId::Okx, false)] {
+        let fake_tri = cex_arbitrage_system::types::ArbitrageOpportunity {
+            id: uuid::Uuid::new_v4(),
+            strategy: StrategyKind::Triangular,
+            route_key: format!("tri:{}:USDT-BTC-ETH", ex.as_str()),
+            summary: "Tri test".to_string(),
+            gross_edge_bps: dec!(25.0),
+            estimated_fees_bps: dec!(18.0),
+            net_edge_bps: dec!(7.0),
+            notional_usd: dec!(1000),
+            expected_profit_usd: dec!(0.70),
+            annualized_yield_pct: None,
+            legs: vec![cex_arbitrage_system::types::PlannedLeg {
+                leg_index: 0,
+                exchange: ex,
+                symbol: "BTC/USDT".to_string(),
+                instrument: InstrumentType::Spot,
+                side: cex_arbitrage_system::types::Side::Buy,
+                expected_price: dec!(95000),
+                quantity: dec!(0.01),
+            }],
+            detected_at_ms: now,
+        };
+        assert_eq!(
+            strat_a_binance_btc.matches_opportunity(&fake_tri, Some(&engine.account_registry)),
+            should_match
+        );
+    }
+}

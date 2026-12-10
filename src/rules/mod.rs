@@ -136,6 +136,102 @@ pub struct StrategyInstance {
     pub alpha_decay_50ms_survival_pct: Decimal,
 }
 
+impl StrategyInstance {
+    fn infer_exchange_from_account_id(acc_id: &str) -> Option<ExchangeId> {
+        let lower = acc_id.trim().to_lowercase();
+        if lower.starts_with("bn") || lower.contains("binance") {
+            Some(ExchangeId::Binance)
+        } else if lower.starts_with("okx") {
+            Some(ExchangeId::Okx)
+        } else if lower.starts_with("byb") || lower.contains("bybit") {
+            Some(ExchangeId::Bybit)
+        } else if lower.starts_with("ast") || lower.contains("astralx") {
+            Some(ExchangeId::Astralx)
+        } else {
+            None
+        }
+    }
+
+    /// Resolves the exact list of `ExchangeId`s permitted for this strategy instance from `self.account_ids`.
+    pub fn allowed_exchanges(&self, registry: Option<&AccountRegistry>) -> Vec<ExchangeId> {
+        let mut out = Vec::new();
+        for acc_id in &self.account_ids {
+            let ex_opt = match registry {
+                Some(reg) => reg.get(acc_id).filter(|a| a.enabled).map(|a| a.exchange),
+                None => Self::infer_exchange_from_account_id(acc_id),
+            };
+            if let Some(ex) = ex_opt {
+                if !out.contains(&ex) {
+                    out.push(ex);
+                }
+            }
+        }
+        out
+    }
+
+    /// Enforces 3D `(Exchange/Account × Symbol × StrategyArchetype × MinSpread)` scoping so
+    /// Exchange A's BTC can run Strategy A while Exchange B's BTC runs Strategy B without cross-firing.
+    pub fn matches_opportunity(
+        &self,
+        opp: &crate::types::ArbitrageOpportunity,
+        registry: Option<&AccountRegistry>,
+    ) -> bool {
+        use crate::types::StrategyKind;
+
+        if !self.enabled {
+            return false;
+        }
+        let arch_matches = match opp.strategy {
+            StrategyKind::Spatial => matches!(
+                self.archetype,
+                StrategyArchetype::SpatialTakerTaker
+                    | StrategyArchetype::SpatialMakerTaker
+                    | StrategyArchetype::VipVolumeRebalanceAssist
+            ),
+            StrategyKind::FundingRate => {
+                matches!(
+                    self.archetype,
+                    StrategyArchetype::DerivativesFundingLifecycle
+                )
+            }
+            StrategyKind::Triangular => {
+                matches!(self.archetype, StrategyArchetype::AutoGraphTriangular)
+            }
+            StrategyKind::Dislocation => {
+                matches!(self.archetype, StrategyArchetype::DislocationWickSniper)
+            }
+        };
+        if !arch_matches {
+            return false;
+        }
+
+        let sym_matches = if opp.strategy == StrategyKind::Triangular {
+            opp.legs.iter().any(|l| self.symbols.contains(&l.symbol))
+        } else {
+            opp.legs
+                .first()
+                .is_some_and(|l| self.symbols.contains(&l.symbol))
+        };
+        if !sym_matches {
+            return false;
+        }
+
+        if !self.account_ids.is_empty() {
+            let allowed_ex = self.allowed_exchanges(registry);
+            if allowed_ex.is_empty()
+                || !opp
+                    .legs
+                    .iter()
+                    .all(|leg| allowed_ex.contains(&leg.exchange))
+            {
+                return false;
+            }
+        }
+
+        opp.strategy == StrategyKind::FundingRate || opp.net_edge_bps >= self.min_net_spread_bps
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StrategyPresetTemplate {
     pub template_id: String,

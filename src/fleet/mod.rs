@@ -187,6 +187,18 @@ impl ClusterFleetCoordinator {
         }
     }
 
+    pub fn determine_primary_affinity_for_instance(
+        archetype: StrategyArchetype,
+        allowed_exchanges: &[ExchangeId],
+    ) -> ExchangeId {
+        let default_ex = Self::determine_primary_affinity(archetype);
+        if !allowed_exchanges.is_empty() && !allowed_exchanges.contains(&default_ex) {
+            allowed_exchanges[0]
+        } else {
+            default_ex
+        }
+    }
+
     fn archetype_key(arch: StrategyArchetype) -> String {
         serde_json::to_value(arch)
             .ok()
@@ -279,6 +291,25 @@ impl ClusterFleetCoordinator {
         cb_reason: Option<String>,
         trigger_note: Option<&str>,
     ) -> Vec<FailoverAuditEvent> {
+        self.reconcile_assignments_with_registry(
+            instances,
+            None,
+            risk_cfg,
+            circuit_breaker_active,
+            cb_reason,
+            trigger_note,
+        )
+    }
+
+    pub fn reconcile_assignments_with_registry(
+        &self,
+        instances: &[StrategyInstance],
+        registry: Option<&crate::accounts::AccountRegistry>,
+        risk_cfg: &RiskConfig,
+        circuit_breaker_active: bool,
+        cb_reason: Option<String>,
+        trigger_note: Option<&str>,
+    ) -> Vec<FailoverAuditEvent> {
         let now_ms = Utc::now().timestamp_millis();
         let ttl = self.lease_ttl_ms.load(Ordering::Relaxed);
         let auto_fo = self.auto_failover_enabled.load(Ordering::Relaxed);
@@ -311,7 +342,9 @@ impl ClusterFleetCoordinator {
         }
 
         for inst in instances {
-            let affinity = Self::determine_primary_affinity(inst.archetype);
+            let allowed_ex = inst.allowed_exchanges(registry);
+            let affinity =
+                Self::determine_primary_affinity_for_instance(inst.archetype, &allowed_ex);
             let arch_str = Self::archetype_key(inst.archetype);
             let stage_str = serde_json::to_value(inst.stage)
                 .ok()
@@ -336,6 +369,8 @@ impl ClusterFleetCoordinator {
                     lease_epoch: 1,
                     lease_expires_at_ms: now_ms + ttl,
                     symbols: inst.symbols.clone(),
+                    account_ids: inst.account_ids.clone(),
+                    allowed_exchanges: allowed_ex.clone(),
                     depth_tier_key: depth_str.clone(),
                     min_net_spread_bps: inst.min_net_spread_bps,
                     order_notional_usd: inst.order_notional_usd,
@@ -348,6 +383,8 @@ impl ClusterFleetCoordinator {
             entry.stage_key = stage_str;
             entry.primary_venue_affinity = affinity;
             entry.symbols = inst.symbols.clone();
+            entry.account_ids = inst.account_ids.clone();
+            entry.allowed_exchanges = allowed_ex;
             entry.depth_tier_key = depth_str;
             entry.min_net_spread_bps = inst.min_net_spread_bps;
             entry.order_notional_usd = inst.order_notional_usd;
@@ -663,8 +700,9 @@ impl ClusterFleetCoordinator {
 
         let cfg = engine.config_mgr.get();
         let rk_snap = engine.risk_engine.status_snapshot();
-        let _ = self.reconcile_assignments(
+        let _ = self.reconcile_assignments_with_registry(
             &engine.rule_engine.list_instances(),
+            Some(&engine.account_registry),
             &cfg.risk,
             rk_snap.circuit_breaker_active,
             rk_snap.circuit_breaker_reason,
@@ -724,8 +762,9 @@ impl ClusterFleetCoordinator {
 
         let cfg = engine.config_mgr.get();
         let rk_snap = engine.risk_engine.status_snapshot();
-        let _ = self.reconcile_assignments(
+        let _ = self.reconcile_assignments_with_registry(
             &engine.rule_engine.list_instances(),
+            Some(&engine.account_registry),
             &cfg.risk,
             rk_snap.circuit_breaker_active,
             rk_snap.circuit_breaker_reason,
@@ -898,8 +937,9 @@ impl ClusterFleetCoordinator {
         // Ensure baseline assignments exist
         let cfg = engine.config_mgr.get();
         let rk_snap = engine.risk_engine.status_snapshot();
-        let _ = self.reconcile_assignments(
+        let _ = self.reconcile_assignments_with_registry(
             &engine.rule_engine.list_instances(),
+            Some(&engine.account_registry),
             &cfg.risk,
             rk_snap.circuit_breaker_active,
             rk_snap.circuit_breaker_reason.clone(),
@@ -942,8 +982,9 @@ impl ClusterFleetCoordinator {
             lease.clone()
         };
 
-        let _ = self.reconcile_assignments(
+        let _ = self.reconcile_assignments_with_registry(
             &engine.rule_engine.list_instances(),
+            Some(&engine.account_registry),
             &cfg.risk,
             rk_snap.circuit_breaker_active,
             rk_snap.circuit_breaker_reason,
@@ -981,8 +1022,9 @@ impl ClusterFleetCoordinator {
 
         let cfg = engine.config_mgr.get();
         let rk_snap = engine.risk_engine.status_snapshot();
-        let events = self.reconcile_assignments(
+        let events = self.reconcile_assignments_with_registry(
             &engine.rule_engine.list_instances(),
+            Some(&engine.account_registry),
             &cfg.risk,
             rk_snap.circuit_breaker_active,
             rk_snap.circuit_breaker_reason,
@@ -1014,8 +1056,9 @@ impl ClusterFleetCoordinator {
 
         let cfg = engine.config_mgr.get();
         let rk_snap = engine.risk_engine.status_snapshot();
-        let events = self.reconcile_assignments(
+        let events = self.reconcile_assignments_with_registry(
             &engine.rule_engine.list_instances(),
+            Some(&engine.account_registry),
             &cfg.risk,
             rk_snap.circuit_breaker_active,
             rk_snap.circuit_breaker_reason,
@@ -1058,8 +1101,9 @@ impl ClusterFleetCoordinator {
 
         let cfg = engine.config_mgr.get();
         let rk_snap = engine.risk_engine.status_snapshot();
-        let events = self.reconcile_assignments(
+        let events = self.reconcile_assignments_with_registry(
             &engine.rule_engine.list_instances(),
+            Some(&engine.account_registry),
             &cfg.risk,
             rk_snap.circuit_breaker_active,
             rk_snap.circuit_breaker_reason,
@@ -1107,8 +1151,9 @@ impl ClusterFleetCoordinator {
         let cfg = engine.config_mgr.get();
         let rk_snap = engine.risk_engine.status_snapshot();
         if self.assignments.read().is_empty() {
-            let _ = self.reconcile_assignments(
+            let _ = self.reconcile_assignments_with_registry(
                 &engine.rule_engine.list_instances(),
+                Some(&engine.account_registry),
                 &cfg.risk,
                 rk_snap.circuit_breaker_active,
                 rk_snap.circuit_breaker_reason,

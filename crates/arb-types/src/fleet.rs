@@ -82,10 +82,59 @@ pub struct StrategyAssignmentLease {
     pub lease_epoch: u64,
     pub lease_expires_at_ms: i64,
     pub symbols: Vec<String>,
+    #[serde(default)]
+    pub account_ids: Vec<String>,
+    #[serde(default)]
+    pub allowed_exchanges: Vec<ExchangeId>,
     pub depth_tier_key: String,
     pub min_net_spread_bps: Decimal,
     pub order_notional_usd: Decimal,
     pub enabled: bool,
+}
+
+impl StrategyAssignmentLease {
+    /// Enforces 3D `(Exchange/Account × Symbol × Strategy Archetype × MinSpread)` isolation on `arb-worker` nodes.
+    pub fn matches_opportunity(&self, opp: &ArbitrageOpportunity) -> bool {
+        use crate::strategy::StrategyKind;
+
+        if !self.enabled {
+            return false;
+        }
+        let arch_matches = match opp.strategy {
+            StrategyKind::Spatial => matches!(
+                self.archetype_key.as_str(),
+                "spatial_taker_taker" | "spatial_maker_taker" | "vip_volume_rebalance_assist"
+            ),
+            StrategyKind::FundingRate => self.archetype_key == "derivatives_funding_lifecycle",
+            StrategyKind::Triangular => self.archetype_key == "auto_graph_triangular",
+            StrategyKind::Dislocation => self.archetype_key == "dislocation_wick_sniper",
+        };
+        if !arch_matches {
+            return false;
+        }
+
+        let sym_matches = if opp.strategy == StrategyKind::Triangular {
+            opp.legs.iter().any(|l| self.symbols.contains(&l.symbol))
+        } else {
+            opp.legs
+                .first()
+                .is_some_and(|l| self.symbols.contains(&l.symbol))
+        };
+        if !sym_matches {
+            return false;
+        }
+
+        if !self.allowed_exchanges.is_empty()
+            && !opp
+                .legs
+                .iter()
+                .all(|leg| self.allowed_exchanges.contains(&leg.exchange))
+        {
+            return false;
+        }
+
+        opp.strategy == StrategyKind::FundingRate || opp.net_edge_bps >= self.min_net_spread_bps
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
