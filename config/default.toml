@@ -123,7 +123,7 @@ wal_queue_capacity = 8192
 wal_batch_size = 64
 wal_flush_interval_ms = 40
 strategy_sla_budget_us = 8000
-rcu_books_cap = 48
+rcu_books_cap = 64
 
 [risk]
 max_order_notional_usd = "5000"
