@@ -78,6 +78,7 @@ impl ExchangeAccount {
                 "https://api-testnet.bybit.com"
             }
             (ExchangeId::Bybit, _) => "https://api.bybit.com",
+            (ExchangeId::Astralx, _) => "https://www.astralx.com",
         }
     }
 }
@@ -260,6 +261,30 @@ impl AccountRegistry {
                 last_health_status: "READY (UTA PAPER)".to_string(),
                 withdraw_permission_warning: false,
             },
+            ExchangeAccount {
+                account_id: "astralx-main".to_string(),
+                label: "AstralX Prop Master (Cross)".to_string(),
+                exchange: ExchangeId::Astralx,
+                enabled: true,
+                environment: AccountEnvironment::LocalPaper,
+                margin_mode: AccountMarginMode::ClassicSplit,
+                vip_tier: "VIP1 (OpenAPI V10)".to_string(),
+                spot_maker_bps: dec!(8.00),
+                spot_taker_bps: dec!(10.00),
+                perp_maker_bps: dec!(2.00),
+                perp_taker_bps: dec!(5.00),
+                platform_token_fee_discount: false,
+                max_orders_per_sec: 20,
+                rest_weight_per_min: 1000,
+                api_key_masked: String::new(),
+                encrypted_api_key: String::new(),
+                encrypted_api_secret: String::new(),
+                encrypted_passphrase: String::new(),
+                clock_offset_ms: 0,
+                last_rtt_ms: Some(14),
+                last_health_status: "READY (PAPER)".to_string(),
+                withdraw_permission_warning: false,
+            },
         ];
 
         let mut acc_guard = self.accounts.write();
@@ -419,6 +444,7 @@ impl AccountRegistry {
             ExchangeId::Binance => format!("{}/api/v3/time", acc.effective_spot_rest_url()),
             ExchangeId::Okx => format!("{}/api/v5/public/time", acc.effective_spot_rest_url()),
             ExchangeId::Bybit => format!("{}/v5/market/time", acc.effective_spot_rest_url()),
+            ExchangeId::Astralx => format!("{}/openapi/time", acc.effective_spot_rest_url()),
         };
 
         let start = Instant::now();
@@ -436,6 +462,9 @@ impl AccountRegistry {
                         .as_str()
                         .and_then(|s| s.parse::<i64>().ok()),
                     ExchangeId::Bybit => val["time"].as_i64(),
+                    ExchangeId::Astralx => val["serverTime"]
+                        .as_i64()
+                        .or_else(|| val["data"]["serverTime"].as_i64()),
                 };
                 (
                     true,

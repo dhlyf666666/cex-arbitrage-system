@@ -83,6 +83,7 @@ ARB_DATA_DIR="$CORE_DIR/data/workers/worker-tokyo-01" \
     --binance-rtt-ms 2 \
     --okx-rtt-ms 19 \
     --bybit-rtt-ms 24 \
+    --astralx-rtt-ms 16 \
     > "$LOG_DIR/worker-tokyo-01.log" 2>&1 &
 echo $! >> "$PID_FILE"
 
@@ -98,6 +99,7 @@ ARB_DATA_DIR="$CORE_DIR/data/workers/worker-hk-02" \
     --binance-rtt-ms 18 \
     --okx-rtt-ms 2 \
     --bybit-rtt-ms 14 \
+    --astralx-rtt-ms 4 \
     > "$LOG_DIR/worker-hk-02.log" 2>&1 &
 echo $! >> "$PID_FILE"
 
@@ -113,6 +115,7 @@ ARB_DATA_DIR="$CORE_DIR/data/workers/worker-sg-03" \
     --binance-rtt-ms 22 \
     --okx-rtt-ms 15 \
     --bybit-rtt-ms 2 \
+    --astralx-rtt-ms 6 \
     > "$LOG_DIR/worker-sg-03.log" 2>&1 &
 echo $! >> "$PID_FILE"
 

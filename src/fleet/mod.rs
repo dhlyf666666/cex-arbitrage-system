@@ -512,6 +512,7 @@ impl ClusterFleetCoordinator {
             ExchangeId::Binance => (v.binance_key, v.binance_secret, None),
             ExchangeId::Okx => (v.okx_key, v.okx_secret, v.okx_passphrase),
             ExchangeId::Bybit => (v.bybit_key, v.bybit_secret, None),
+            ExchangeId::Astralx => (v.astralx_key, v.astralx_secret, None),
         }
     }
 
@@ -546,6 +547,8 @@ impl ClusterFleetCoordinator {
         let (okx_key, okx_secret, okx_passphrase) =
             self.resolve_exchange_creds(ExchangeId::Okx, engine);
         let (bybit_key, bybit_secret, _) = self.resolve_exchange_creds(ExchangeId::Bybit, engine);
+        let (astralx_key, astralx_secret, _) =
+            self.resolve_exchange_creds(ExchangeId::Astralx, engine);
 
         let all_insts = engine.rule_engine.list_instances();
         let enable_maker_taker = all_insts
@@ -585,6 +588,7 @@ impl ClusterFleetCoordinator {
             binance_spot_taker_bps: cfg.exchanges.binance.taker_fee_bps,
             okx_spot_taker_bps: cfg.exchanges.okx.taker_fee_bps,
             bybit_spot_taker_bps: cfg.exchanges.bybit.taker_fee_bps,
+            astralx_spot_taker_bps: cfg.exchanges.astralx.taker_fee_bps,
             isolated_venues: rk_snap.isolated_venues,
             binance_key,
             binance_secret,
@@ -593,6 +597,8 @@ impl ClusterFleetCoordinator {
             okx_passphrase,
             bybit_key,
             bybit_secret,
+            astralx_key,
+            astralx_secret,
         };
 
         Ok(WorkerCommandSyncResponse {

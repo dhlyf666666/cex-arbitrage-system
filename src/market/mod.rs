@@ -1,3 +1,4 @@
+pub mod astralx;
 pub mod binance;
 pub mod bybit;
 pub mod okx;
@@ -70,6 +71,23 @@ pub fn spawn_market_feeds(
             )));
             handles.push(tokio::spawn(bybit::run_bybit_feed(
                 config.exchanges.bybit.clone(),
+                perp_symbols.clone(),
+                InstrumentType::Perp,
+                store.clone(),
+                shutdown.clone(),
+            )));
+        }
+
+        if config.exchanges.astralx.enabled {
+            handles.push(tokio::spawn(astralx::run_astralx_feed(
+                config.exchanges.astralx.clone(),
+                config.symbols.clone(),
+                InstrumentType::Spot,
+                store.clone(),
+                shutdown.clone(),
+            )));
+            handles.push(tokio::spawn(astralx::run_astralx_feed(
+                config.exchanges.astralx.clone(),
                 perp_symbols,
                 InstrumentType::Perp,
                 store.clone(),

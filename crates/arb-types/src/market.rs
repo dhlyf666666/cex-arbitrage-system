@@ -10,16 +10,23 @@ pub enum ExchangeId {
     Binance,
     Okx,
     Bybit,
+    Astralx,
 }
 
 impl ExchangeId {
-    pub const ALL: [ExchangeId; 3] = [ExchangeId::Binance, ExchangeId::Okx, ExchangeId::Bybit];
+    pub const ALL: [ExchangeId; 4] = [
+        ExchangeId::Binance,
+        ExchangeId::Okx,
+        ExchangeId::Bybit,
+        ExchangeId::Astralx,
+    ];
 
     pub fn as_str(&self) -> &'static str {
         match self {
             ExchangeId::Binance => "binance",
             ExchangeId::Okx => "okx",
             ExchangeId::Bybit => "bybit",
+            ExchangeId::Astralx => "astralx",
         }
     }
 
@@ -28,6 +35,7 @@ impl ExchangeId {
             ExchangeId::Binance => "Binance",
             ExchangeId::Okx => "OKX",
             ExchangeId::Bybit => "Bybit",
+            ExchangeId::Astralx => "AstralX",
         }
     }
 }
@@ -318,13 +326,18 @@ pub fn to_exchange_symbol(
         (ExchangeId::Okx, InstrumentType::Spot) => format!("{}-{}", base, quote),
         (ExchangeId::Okx, InstrumentType::Perp) => format!("{}-{}-SWAP", base, quote),
         (ExchangeId::Bybit, _) => format!("{}{}", base, quote),
+        (ExchangeId::Astralx, InstrumentType::Spot) => format!("{}{}", base, quote),
+        (ExchangeId::Astralx, InstrumentType::Perp) => format!("{}{}_PERP", base, quote),
     }
 }
 
 /// Converts exchange-native symbol back to unified `"BASE/QUOTE"` when matching known symbols.
 pub fn normalize_exchange_symbol(raw: &str, known_symbols: &[String]) -> Option<String> {
     let cleaned = raw.trim().to_uppercase();
-    let stripped = cleaned.strip_suffix("-SWAP").unwrap_or(&cleaned);
+    let stripped = cleaned
+        .strip_suffix("-SWAP")
+        .or_else(|| cleaned.strip_suffix("_PERP"))
+        .unwrap_or(&cleaned);
     for sym in known_symbols {
         let compact = sym.replace('/', "");
         let dashed = sym.replace('/', "-");

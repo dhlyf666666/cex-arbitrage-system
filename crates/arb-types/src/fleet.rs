@@ -166,6 +166,8 @@ pub struct WorkerRuntimeConfigSync {
     pub okx_spot_taker_bps: Decimal,
     pub bybit_spot_taker_bps: Decimal,
     #[serde(default)]
+    pub astralx_spot_taker_bps: Decimal,
+    #[serde(default)]
     pub isolated_venues: Vec<ExchangeId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binance_key: Option<String>,
@@ -181,6 +183,10 @@ pub struct WorkerRuntimeConfigSync {
     pub bybit_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bybit_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub astralx_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub astralx_secret: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

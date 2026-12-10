@@ -622,7 +622,7 @@ async fn api_sim_inject(
             engine.sim_controller.inject(
                 InjectedScenario::WickDislocation {
                     symbol: "SOL/USDT".to_string(),
-                    target_exchange: ExchangeId::Bybit,
+                    target_exchange: ExchangeId::Astralx,
                     wick_drop_bps: dec!(320),
                 },
                 2_200,
@@ -631,7 +631,7 @@ async fn api_sim_inject(
                 StatusCode::OK,
                 Json(ControlAck {
                     ok: true,
-                    message: "Dispatched -320 bps (3.2%) SOL/USDT flash wick drill to Dislocation Sniper worker!".to_string(),
+                    message: "Dispatched -320 bps (3.2%) SOL/USDT AstralX flash wick drill to Dislocation Sniper worker!".to_string(),
                 }),
             )
                 .into_response()

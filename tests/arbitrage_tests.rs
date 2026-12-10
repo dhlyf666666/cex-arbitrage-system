@@ -2106,3 +2106,165 @@ async fn test_v4_pbkdf2_user_provisioning_password_reset_lockout_and_sqlite_pers
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn test_astralx_v10_hmac_signature_ws_parsing_and_arbitrage_routing() {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::AtomicU64;
+
+    use cex_arbitrage_system::catalog::quantize_dual_leg;
+    use cex_arbitrage_system::execution::live::{
+        sign_astralx_query, sign_astralx_user_ws_handshake,
+    };
+    use cex_arbitrage_system::market::astralx::{parse_astralx_ws_frame, ParsedAstralxWsFrame};
+    use cex_arbitrage_system::strategy::dislocation::DislocationWickSniperStrategy;
+    use cex_arbitrage_system::types::{
+        normalize_exchange_symbol, to_exchange_symbol, FeedSource, OrderBookSnapshot, PriceLevel,
+    };
+
+    // 1. Verify AstralX symbol mapping (`BTCUSDT` Spot vs `BTCUSDT_PERP` Perp) & normalization
+    assert_eq!(
+        to_exchange_symbol(ExchangeId::Astralx, "BTC/USDT", InstrumentType::Spot),
+        "BTCUSDT"
+    );
+    assert_eq!(
+        to_exchange_symbol(ExchangeId::Astralx, "BTC/USDT", InstrumentType::Perp),
+        "BTCUSDT_PERP"
+    );
+    let known = vec!["BTC/USDT".to_string(), "SOL/USDT".to_string()];
+    assert_eq!(
+        normalize_exchange_symbol("BTCUSDT_PERP", &known),
+        Some("BTC/USDT".to_string())
+    );
+
+    // 2. Verify AstralX V10 alphabetical query HMAC-SHA256 signing & official User WS handshake vector
+    let mut params = BTreeMap::new();
+    params.insert("stockCode".to_string(), "AAPL".to_string());
+    params.insert("pageSize".to_string(), "20".to_string());
+    params.insert("timestamp".to_string(), "1752974767759".to_string());
+    params.insert("emptyIgnored".to_string(), "   ".to_string());
+    params.insert("signature".to_string(), "must_be_excluded".to_string());
+    let (sorted_query, sig_hex) = sign_astralx_query(&params, "astralx_test_secret_v10");
+    assert_eq!(
+        sorted_query,
+        "pageSize=20&stockCode=AAPL&timestamp=1752974767759"
+    );
+    assert_eq!(sig_hex.len(), 64);
+    assert!(sig_hex
+        .chars()
+        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+
+    let ws_sig = sign_astralx_user_ws_handshake(
+        "secret",
+        123,
+        "nonce-1",
+        "key-1",
+        "/spot/openapi/ws/user/v1",
+    );
+    assert_eq!(ws_sig.len(), 64);
+    assert!(ws_sig
+        .chars()
+        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+
+    // 3. Verify AstralX V10 exact `depth_full` and `feeRate` WS payloads from OpenApi接口文档-V10.md
+    let seq = AtomicU64::new(1);
+    let depth_json = r#"{"code":0,"data":{"a":[["63993.7","2115.95000"],["63993.8","0.02000"]],"b":[["63993.6","412.92000"],["63993.5","0.01000"]],"s":"BTCUSDT_PERP","t":1781778985472},"event":"sub","f":false,"id":"depth_full","msg":"Success","params":{"binary":false,"scale":1},"sendTime":1781778985472,"symbol":"BTCUSDT_PERP","topic":"depth_full"}"#;
+    match parse_astralx_ws_frame(depth_json, &known, InstrumentType::Perp, &seq) {
+        Some(ParsedAstralxWsFrame::OrderBook(book)) => {
+            assert_eq!(book.exchange, ExchangeId::Astralx);
+            assert_eq!(book.symbol, "BTC/USDT");
+            assert_eq!(book.instrument, InstrumentType::Perp);
+            assert_eq!(book.best_bid().unwrap().price, dec!(63993.6));
+            assert_eq!(book.best_ask().unwrap().price, dec!(63993.7));
+            assert_eq!(book.source, FeedSource::LiveWs);
+        }
+        other => panic!("Expected ParsedAstralxWsFrame::OrderBook, got {:?}", other),
+    }
+
+    let fee_json = r#"{"code":0,"data":{"curServerTime":"1784185293421","fundingRate":0.000037898966030400,"lastSettleTime":1781020800000,"nextSettleTime":1784188800000,"settleRate":0.000037898966030400,"tokenId":"BTCUSDT_PERP"},"event":"sub","f":false,"id":"fundRate_BTCUSDT_PERP","msg":"Success","params":{"binary":false},"sendTime":1784185293421,"symbol":"BTCUSDT_PERP","topic":"feeRate"}"#;
+    match parse_astralx_ws_frame(fee_json, &known, InstrumentType::Perp, &seq) {
+        Some(ParsedAstralxWsFrame::Funding {
+            symbol,
+            funding_rate,
+            next_funding_time_ms,
+            ..
+        }) => {
+            assert_eq!(symbol, "BTC/USDT");
+            assert!(funding_rate > dec!(0.000037) && funding_rate < dec!(0.000038));
+            assert_eq!(next_funding_time_ms, 1784188800000);
+        }
+        other => panic!("Expected ParsedAstralxWsFrame::Funding, got {:?}", other),
+    }
+
+    // 4. Verify AstralX default account, Perp contractMultiplier (0.001 BTC), and 4-venue Dislocation Wick Sniper
+    let cfg = SystemConfig::default();
+    let engine = ArbitrageEngine::new(cfg.clone());
+    assert!(engine.account_registry.get("astralx-main").is_some());
+
+    let ast_perp_spec = engine
+        .catalog
+        .get(ExchangeId::Astralx, "BTC/USDT", InstrumentType::Perp)
+        .expect("AstralX BTC/USDT Perp spec");
+    assert_eq!(ast_perp_spec.contract_multiplier, dec!(0.001));
+    let bn_spot_spec = engine
+        .catalog
+        .get(ExchangeId::Binance, "BTC/USDT", InstrumentType::Spot)
+        .unwrap();
+    let plan = quantize_dual_leg(
+        &bn_spot_spec,
+        &ast_perp_spec,
+        dec!(1500),
+        dec!(95000),
+        dec!(95120),
+        dec!(5.0),
+        None,
+    )
+    .expect("quantized dual leg plan");
+    assert_eq!(plan.common_base_step, dec!(0.001));
+
+    // Seed Binance & OKX anchors at $200 SOL/USDT, Bybit at $200.05, and AstralX flash wick at $193.20 (-340 bps)
+    let now_ms = 1_760_000_000_000i64;
+    for (ex, bid, ask) in [
+        (ExchangeId::Binance, dec!(199.98), dec!(200.02)),
+        (ExchangeId::Okx, dec!(199.96), dec!(200.04)),
+        (ExchangeId::Bybit, dec!(200.01), dec!(200.07)),
+        (ExchangeId::Astralx, dec!(193.10), dec!(193.20)),
+    ] {
+        engine.store.update_book(OrderBookSnapshot {
+            exchange: ex,
+            symbol: "SOL/USDT".to_string(),
+            instrument: InstrumentType::Spot,
+            bids: vec![PriceLevel::new(bid, dec!(50))],
+            asks: vec![PriceLevel::new(ask, dec!(50))],
+            timestamp_ms: now_ms,
+            sequence: 1,
+            source: FeedSource::Simulated,
+        });
+    }
+    engine.store.update_book(OrderBookSnapshot {
+        exchange: ExchangeId::Binance,
+        symbol: "SOL/USDT".to_string(),
+        instrument: InstrumentType::Perp,
+        bids: vec![PriceLevel::new(dec!(200.05), dec!(50))],
+        asks: vec![PriceLevel::new(dec!(200.10), dec!(50))],
+        timestamp_ms: now_ms,
+        sequence: 1,
+        source: FeedSource::Simulated,
+    });
+
+    let opps = DislocationWickSniperStrategy::evaluate_for_symbols(
+        &cfg.strategies.dislocation,
+        &["SOL/USDT".to_string()],
+        &engine.store,
+        &cfg.exchanges,
+        None,
+        now_ms,
+    );
+    assert!(
+        opps.iter()
+            .any(|o| o.legs[0].exchange == ExchangeId::Astralx
+                && o.legs[1].exchange == ExchangeId::Binance),
+        "Expected DislocationWickSniper to snipe AstralX Spot wick and hedge on Binance Perp, got {:?}",
+        opps
+    );
+}

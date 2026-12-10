@@ -2,7 +2,7 @@
 
 **English** | **[简体中文](./README.zh-CN.md)**
 
-**ArbitrageOS** is architected as a **5-Repository Commercial Polyrepo Suite** enforcing strict Git source-code access boundaries, independent CI/CD pipelines, and physical network-zone isolation across **Binance**, **OKX**, and **Bybit**:
+**ArbitrageOS** is architected as a **5-Repository Commercial Polyrepo Suite** enforcing strict Git source-code access boundaries, independent CI/CD pipelines, and physical network-zone isolation across **Binance**, **OKX**, **Bybit**, and **AstralX (OpenAPI V10)**:
 
 ## ArbitrageOS Five-Repository Commercial Suite
 

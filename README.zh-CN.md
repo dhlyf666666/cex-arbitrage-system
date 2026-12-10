@@ -2,7 +2,7 @@
 
 **[English](./README.md)** | **简体中文**
 
-**ArbitrageOS** 严格按照商业金融机构代码权限隔离与生产网络分区规范，拆分为 **5 个完全独立的 GitHub 仓库（Polyrepo 架构）**，各团队按岗位职责独立授权 Git 权限、独立编译 CI/CD、独立跨机房/跨网段部署：
+**ArbitrageOS** 严格按照商业金融机构代码权限隔离与生产网络分区规范，拆分为 **5 个完全独立的 GitHub 仓库（Polyrepo 架构）**，原生接入 **Binance（币安）**、**OKX（欧易）**、**Bybit** 与 **AstralX（OpenAPI V10 现货 + 永续）** 四大交易所，各团队按岗位职责独立授权 Git 权限、独立编译 CI/CD、独立跨机房/跨网段部署：
 
 ## ArbitrageOS 五大独立 GitHub 仓库矩阵
 
