@@ -3103,3 +3103,258 @@ async fn test_per_asset_wallet_deposit_withdraw_propagates_to_base_quote_risk_an
     assert!(worker_catalog.is_wallet_healthy(ExchangeId::Binance, "ETH/BTC"));
     assert!(worker_catalog.is_wallet_healthy(ExchangeId::Okx, "ETH/USDT"));
 }
+
+#[tokio::test]
+async fn test_disabling_spot_on_pair_rule_halts_all_spot_strategies_unsubscribes_ws_and_pauses_worker_lease(
+) {
+    use cex_arbitrage_system::rules::{
+        InstanceLifecycleStage, StrategyArchetype, StrategyInstance,
+    };
+    use cex_arbitrage_system::subscription::DepthTier;
+    use cex_arbitrage_system::types::{
+        PlannedLeg, Side, VenueLatencyProbe, WorkerHeartbeatRequest, WorkerRegisterRequest,
+    };
+
+    let engine = ArbitrageEngine::new(SystemConfig::default());
+    let now = Utc::now().timestamp_millis();
+
+    // Create a dedicated BTC/USDT Spot Spatial strategy instance
+    let btc_spot_inst = engine.rule_engine.upsert_instance(StrategyInstance {
+        instance_id: "inst-btc-only-spot".to_string(),
+        name: "BTC Only Spot Spatial".to_string(),
+        archetype: StrategyArchetype::SpatialTakerTaker,
+        stage: InstanceLifecycleStage::ProductionLive,
+        enabled: true,
+        allocated_capital_usd: dec!(10000),
+        symbols: vec!["BTC/USDT".to_string()],
+        account_ids: vec!["bn-main".to_string(), "okx-uta-01".to_string()],
+        depth_tier: DepthTier::Bbo,
+        min_net_spread_bps: dec!(4.0),
+        order_notional_usd: dec!(1000),
+        maker_timeout_ms: 0,
+        twap_slice_usd: dec!(1000),
+        max_breakeven_days: dec!(1.0),
+        daily_fee_budget_usd: Decimal::ZERO,
+        realized_pnl_usd: Decimal::ZERO,
+        trades_count: 0,
+        shadow_signals_count: 0,
+        alpha_decay_50ms_survival_pct: dec!(90.0),
+    });
+    assert!(btc_spot_inst.enabled);
+
+    engine
+        .fleet
+        .register_worker(
+            WorkerRegisterRequest {
+                node_id: "worker-spot-check-01".to_string(),
+                hostname: "tyo".to_string(),
+                region: "ap-northeast-1".to_string(),
+                zone: "az1".to_string(),
+                listen_addr: "127.0.0.1:9191".to_string(),
+                worker_shards: 4,
+                venue_latencies: vec![VenueLatencyProbe {
+                    exchange: ExchangeId::Binance,
+                    rtt_ms: 3,
+                }],
+                tags: vec![],
+                binary_version: "4.0.0".to_string(),
+            },
+            &engine,
+        )
+        .unwrap();
+
+    let make_opp = |strategy: StrategyKind, legs: Vec<PlannedLeg>| {
+        cex_arbitrage_system::types::ArbitrageOpportunity {
+            id: uuid::Uuid::new_v4(),
+            strategy,
+            route_key: "test-route".to_string(),
+            summary: "test".to_string(),
+            gross_edge_bps: dec!(30),
+            estimated_fees_bps: dec!(12),
+            net_edge_bps: dec!(18),
+            notional_usd: dec!(1000),
+            expected_profit_usd: dec!(1.8),
+            annualized_yield_pct: Some(dec!(30)),
+            legs,
+            detected_at_ms: now,
+        }
+    };
+
+    let spatial_spot_opp = make_opp(
+        StrategyKind::Spatial,
+        vec![
+            PlannedLeg {
+                leg_index: 0,
+                exchange: ExchangeId::Binance,
+                symbol: "BTC/USDT".to_string(),
+                instrument: InstrumentType::Spot,
+                side: Side::Buy,
+                expected_price: dec!(95000),
+                quantity: dec!(0.01),
+            },
+            PlannedLeg {
+                leg_index: 1,
+                exchange: ExchangeId::Okx,
+                symbol: "BTC/USDT".to_string(),
+                instrument: InstrumentType::Spot,
+                side: Side::Sell,
+                expected_price: dec!(95200),
+                quantity: dec!(0.01),
+            },
+        ],
+    );
+    let tri_spot_opp = make_opp(
+        StrategyKind::Triangular,
+        vec![
+            PlannedLeg {
+                leg_index: 0,
+                exchange: ExchangeId::Binance,
+                symbol: "BTC/USDT".to_string(),
+                instrument: InstrumentType::Spot,
+                side: Side::Buy,
+                expected_price: dec!(95000),
+                quantity: dec!(0.01),
+            },
+            PlannedLeg {
+                leg_index: 1,
+                exchange: ExchangeId::Binance,
+                symbol: "ETH/BTC".to_string(),
+                instrument: InstrumentType::Spot,
+                side: Side::Buy,
+                expected_price: dec!(0.035),
+                quantity: dec!(0.28),
+            },
+            PlannedLeg {
+                leg_index: 2,
+                exchange: ExchangeId::Binance,
+                symbol: "ETH/USDT".to_string(),
+                instrument: InstrumentType::Spot,
+                side: Side::Sell,
+                expected_price: dec!(3335),
+                quantity: dec!(0.28),
+            },
+        ],
+    );
+    let funding_spot_perp_opp = make_opp(
+        StrategyKind::FundingRate,
+        vec![
+            PlannedLeg {
+                leg_index: 0,
+                exchange: ExchangeId::Binance,
+                symbol: "BTC/USDT".to_string(),
+                instrument: InstrumentType::Spot,
+                side: Side::Buy,
+                expected_price: dec!(95000),
+                quantity: dec!(0.01),
+            },
+            PlannedLeg {
+                leg_index: 1,
+                exchange: ExchangeId::Binance,
+                symbol: "BTC/USDT".to_string(),
+                instrument: InstrumentType::Perp,
+                side: Side::Sell,
+                expected_price: dec!(95100),
+                quantity: dec!(0.01),
+            },
+        ],
+    );
+
+    // Initially, BTC/USDT Spot is allowed -> all 3 pass!
+    assert!(engine
+        .rule_engine
+        .rule_allows_opportunity(&spatial_spot_opp, &engine.account_registry));
+    assert!(engine
+        .rule_engine
+        .rule_allows_opportunity(&tri_spot_opp, &engine.account_registry));
+    assert!(engine
+        .rule_engine
+        .rule_allows_opportunity(&funding_spot_perp_opp, &engine.account_registry));
+
+    // Now turn OFF Spot (`spot_account_ids = []`) on BTC/USDT in Layer-1 Pair Rules while keeping Perp open!
+    let orig_btc_rule = engine.rule_engine.get_rule("BTC/USDT").unwrap();
+    let mut no_spot_rule = orig_btc_rule.clone();
+    no_spot_rule.spot_account_ids.clear();
+    engine.rule_engine.upsert_rule(no_spot_rule);
+    let _ = engine.reconcile_subscriptions();
+
+    // 1) All BTC/USDT Spot WS streams must be unsubscribed, while BTC/USDT Perp streams remain active!
+    let active_topics = engine.sub_governor.snapshot().active_topics;
+    assert!(!active_topics
+        .iter()
+        .any(|t| t.symbol == "BTC/USDT" && t.instrument == InstrumentType::Spot));
+    assert!(active_topics
+        .iter()
+        .any(|t| t.symbol == "BTC/USDT" && t.instrument == InstrumentType::Perp));
+
+    // 2) ALL Spot-touching opportunities on BTC/USDT (Spatial, Triangular, Spot-Perp Funding) must be blocked!
+    assert!(!engine
+        .rule_engine
+        .rule_allows_opportunity(&spatial_spot_opp, &engine.account_registry));
+    assert!(!engine
+        .rule_engine
+        .rule_allows_opportunity(&tri_spot_opp, &engine.account_registry));
+    assert!(!engine
+        .rule_engine
+        .rule_allows_opportunity(&funding_spot_perp_opp, &engine.account_registry));
+
+    // 3) Distributed worker heartbeat must NOT receive active lease for `inst-btc-only-spot` while BTC/USDT Spot is off!
+    let hb_sync = engine
+        .fleet
+        .heartbeat_worker(
+            WorkerHeartbeatRequest {
+                node_id: "worker-spot-check-01".to_string(),
+                cpu_usage_pct: dec!(5.0),
+                memory_mb: 64,
+                worker_shards: 4,
+                active_ws_streams: 4,
+                venue_latencies: vec![],
+                processed_ticks_total: 100,
+                opportunities_total: 0,
+                fills_total: 0,
+                realized_pnl_usd: Decimal::ZERO,
+                current_exposure_usd: Decimal::ZERO,
+                outbox_buffered: 0,
+                in_flight_legs: 0,
+                shard_runtime: None,
+            },
+            &engine,
+        )
+        .unwrap();
+    assert!(
+        !hb_sync
+            .assigned_leases
+            .iter()
+            .any(|l| l.instance_id == "inst-btc-only-spot"),
+        "BTC-only Spot lease must be automatically suspended on worker while BTC/USDT Spot accounts are cleared"
+    );
+
+    // 4) Saved StrategyInstance config remains intact -> restoring BTC/USDT Spot accounts immediately resumes lease & execution!
+    engine.rule_engine.upsert_rule(orig_btc_rule);
+    let _ = engine.reconcile_subscriptions();
+    let hb_restored = engine
+        .fleet
+        .heartbeat_worker(
+            WorkerHeartbeatRequest {
+                node_id: "worker-spot-check-01".to_string(),
+                cpu_usage_pct: dec!(5.0),
+                memory_mb: 64,
+                worker_shards: 4,
+                active_ws_streams: 4,
+                venue_latencies: vec![],
+                processed_ticks_total: 200,
+                opportunities_total: 0,
+                fills_total: 0,
+                realized_pnl_usd: Decimal::ZERO,
+                current_exposure_usd: Decimal::ZERO,
+                outbox_buffered: 0,
+                in_flight_legs: 0,
+                shard_runtime: None,
+            },
+            &engine,
+        )
+        .unwrap();
+    assert!(hb_restored
+        .assigned_leases
+        .iter()
+        .any(|l| l.instance_id == "inst-btc-only-spot"));
+}

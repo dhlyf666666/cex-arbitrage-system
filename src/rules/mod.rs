@@ -41,6 +41,68 @@ impl SymbolRoutingRule {
         })
     }
 
+    pub fn allows_perp_exchange(&self, ex: ExchangeId, registry: &AccountRegistry) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        self.perp_account_ids.iter().any(|acc_id| {
+            registry
+                .get(acc_id)
+                .map(|a| a.enabled && a.exchange == ex)
+                .unwrap_or(false)
+        })
+    }
+
+    pub fn allows_leg(
+        &self,
+        instrument: InstrumentType,
+        ex: ExchangeId,
+        registry: &AccountRegistry,
+    ) -> bool {
+        match instrument {
+            InstrumentType::Spot => self.allows_spot_exchange(ex, registry),
+            InstrumentType::Perp => self.allows_perp_exchange(ex, registry),
+        }
+    }
+
+    pub fn is_direction_blocked(
+        &self,
+        buy_ex: ExchangeId,
+        sell_ex: ExchangeId,
+        registry: &AccountRegistry,
+    ) -> bool {
+        let pattern_ex = format!("{}->{}", buy_ex.as_str(), sell_ex.as_str());
+        if self
+            .blocked_directions
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(&pattern_ex))
+        {
+            return true;
+        }
+        let all_acc_ids: Vec<&String> = self
+            .spot_account_ids
+            .iter()
+            .chain(self.perp_account_ids.iter())
+            .collect();
+        for b_id in &all_acc_ids {
+            for s_id in &all_acc_ids {
+                if let (Some(ba), Some(sa)) = (registry.get(b_id), registry.get(s_id)) {
+                    if ba.exchange == buy_ex && sa.exchange == sell_ex {
+                        let pat = format!("{}->{}", b_id, s_id);
+                        if self
+                            .blocked_directions
+                            .iter()
+                            .any(|d| d.eq_ignore_ascii_case(&pat))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     pub fn allows_direction(
         &self,
         buy_ex: ExchangeId,
@@ -52,32 +114,7 @@ impl SymbolRoutingRule {
         {
             return false;
         }
-        let pattern_ex = format!("{}->{}", buy_ex.as_str(), sell_ex.as_str());
-        if self
-            .blocked_directions
-            .iter()
-            .any(|d| d.eq_ignore_ascii_case(&pattern_ex))
-        {
-            return false;
-        }
-        // Also check account-id level blocks
-        for b_id in &self.spot_account_ids {
-            for s_id in &self.spot_account_ids {
-                if let (Some(ba), Some(sa)) = (registry.get(b_id), registry.get(s_id)) {
-                    if ba.exchange == buy_ex && sa.exchange == sell_ex {
-                        let pat = format!("{}->{}", b_id, s_id);
-                        if self
-                            .blocked_directions
-                            .iter()
-                            .any(|d| d.eq_ignore_ascii_case(&pat))
-                        {
-                            return false;
-                        }
-                    }
-                }
-            }
-        }
-        true
+        !self.is_direction_blocked(buy_ex, sell_ex, registry)
     }
 }
 
@@ -934,5 +971,161 @@ impl RuleAndInstanceEngine {
         ));
 
         topics
+    }
+
+    /// Universal Layer-1 (`SymbolRoutingRule`) gate across ALL strategy archetypes:
+    /// Every Spot leg must be permitted by its pair's `spot_account_ids`, every Perp leg by `perp_account_ids`,
+    /// cross-exchange 2-leg routes must respect `blocked_directions`, and `Spatial` enforces `min_net_spread_bps_override`.
+    pub fn rule_allows_opportunity(
+        &self,
+        opp: &crate::types::ArbitrageOpportunity,
+        registry: &AccountRegistry,
+    ) -> bool {
+        use crate::types::StrategyKind;
+
+        if opp.legs.is_empty() {
+            return false;
+        }
+        for leg in &opp.legs {
+            if let Some(rule) = self.get_rule(&leg.symbol) {
+                if !rule.allows_leg(leg.instrument, leg.exchange, registry) {
+                    return false;
+                }
+            }
+        }
+        if matches!(
+            opp.strategy,
+            StrategyKind::Spatial | StrategyKind::Dislocation
+        ) && opp.legs.len() >= 2
+        {
+            if let Some(rule) = self.get_rule(&opp.legs[0].symbol) {
+                if opp.legs[0].exchange != opp.legs[1].exchange
+                    && rule.is_direction_blocked(
+                        opp.legs[0].exchange,
+                        opp.legs[1].exchange,
+                        registry,
+                    )
+                {
+                    return false;
+                }
+                if opp.strategy == StrategyKind::Spatial {
+                    if let Some(min_override) = rule.min_net_spread_bps_override {
+                        if opp.net_edge_bps < min_override {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Intersects a distributed `arb-worker` `StrategyAssignmentLease` with Layer-1 `SymbolRoutingRule` permissions
+    /// so unchecking Spot/Perp accounts or disabling a pair in `套利币对管理` immediately prunes/pauses worker execution.
+    pub fn filter_lease_by_rules(
+        &self,
+        lease: &crate::types::StrategyAssignmentLease,
+        registry: &AccountRegistry,
+    ) -> Option<crate::types::StrategyAssignmentLease> {
+        if !lease.enabled {
+            return None;
+        }
+        let inst_ex_filter: Vec<ExchangeId> = if lease.allowed_exchanges.is_empty() {
+            ExchangeId::ALL.to_vec()
+        } else {
+            lease.allowed_exchanges.clone()
+        };
+
+        let mut runnable_symbols: Vec<String> = Vec::new();
+        let mut union_allowed_exchanges: Vec<ExchangeId> = Vec::new();
+        let mut effective_min_spread = lease.min_net_spread_bps;
+        let mut min_pair_cap_usd: Option<Decimal> = None;
+
+        for sym in &lease.symbols {
+            let Some(rule) = self.get_rule(sym) else {
+                runnable_symbols.push(sym.clone());
+                for ex in &inst_ex_filter {
+                    if !union_allowed_exchanges.contains(ex) {
+                        union_allowed_exchanges.push(*ex);
+                    }
+                }
+                continue;
+            };
+            if !rule.enabled {
+                continue;
+            }
+
+            let spot_ex: Vec<ExchangeId> = inst_ex_filter
+                .iter()
+                .copied()
+                .filter(|ex| rule.allows_spot_exchange(*ex, registry))
+                .collect();
+            let perp_ex: Vec<ExchangeId> = inst_ex_filter
+                .iter()
+                .copied()
+                .filter(|ex| rule.allows_perp_exchange(*ex, registry))
+                .collect();
+
+            let (can_run, participating_ex): (bool, Vec<ExchangeId>) =
+                match lease.archetype_key.as_str() {
+                    "spatial_taker_taker"
+                    | "spatial_maker_taker"
+                    | "vip_volume_rebalance_assist" => (spot_ex.len() >= 2, spot_ex),
+                    "auto_graph_triangular" => (!spot_ex.is_empty(), spot_ex),
+                    "derivatives_funding_lifecycle" => {
+                        let both: Vec<ExchangeId> = spot_ex
+                            .into_iter()
+                            .filter(|ex| perp_ex.contains(ex))
+                            .collect();
+                        (!both.is_empty(), both)
+                    }
+                    "dislocation_wick_sniper" => {
+                        let ok = !spot_ex.is_empty() && !perp_ex.is_empty();
+                        let mut merged = spot_ex;
+                        for ex in perp_ex {
+                            if !merged.contains(&ex) {
+                                merged.push(ex);
+                            }
+                        }
+                        (ok, merged)
+                    }
+                    _ => (!spot_ex.is_empty(), spot_ex),
+                };
+
+            if can_run {
+                runnable_symbols.push(sym.clone());
+                for ex in participating_ex {
+                    if !union_allowed_exchanges.contains(&ex) {
+                        union_allowed_exchanges.push(ex);
+                    }
+                }
+                if let Some(sp) = rule.min_net_spread_bps_override {
+                    if sp > effective_min_spread {
+                        effective_min_spread = sp;
+                    }
+                }
+                if let Some(cap) = rule.max_order_usd_override {
+                    if cap > Decimal::ZERO {
+                        min_pair_cap_usd =
+                            Some(min_pair_cap_usd.map(|prev| prev.min(cap)).unwrap_or(cap));
+                    }
+                }
+            }
+        }
+
+        if runnable_symbols.is_empty() {
+            return None;
+        }
+
+        let mut filtered = lease.clone();
+        filtered.symbols = runnable_symbols;
+        filtered.allowed_exchanges = union_allowed_exchanges;
+        filtered.min_net_spread_bps = effective_min_spread;
+        if let Some(cap) = min_pair_cap_usd {
+            if filtered.order_notional_usd <= Decimal::ZERO || filtered.order_notional_usd > cap {
+                filtered.order_notional_usd = cap;
+            }
+        }
+        Some(filtered)
     }
 }

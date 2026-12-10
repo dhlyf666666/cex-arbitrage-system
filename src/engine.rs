@@ -987,37 +987,10 @@ impl ArbitrageEngine {
     ) {
         let sys_cfg = self.config_mgr.get();
 
-        // Filter through granular SymbolRoutingRule Matrix (account mapping, directional blocks, spread overrides)
+        // Filter through granular Layer-1 SymbolRoutingRule Matrix across ALL strategy archetypes (Spot/Perp account permissions, directional blocks, spread overrides)
         opportunities.retain(|opp| {
-            let Some(first_leg) = opp.legs.first() else {
-                return false;
-            };
-            if let Some(rule) = self.rule_engine.get_rule(&first_leg.symbol) {
-                if !rule.enabled {
-                    return false;
-                }
-                if matches!(
-                    opp.strategy,
-                    StrategyKind::Spatial | StrategyKind::Dislocation
-                ) && opp.legs.len() >= 2
-                {
-                    if !rule.allows_direction(
-                        opp.legs[0].exchange,
-                        opp.legs[1].exchange,
-                        &self.account_registry,
-                    ) {
-                        return false;
-                    }
-                    if opp.strategy == StrategyKind::Spatial {
-                        if let Some(min_override) = rule.min_net_spread_bps_override {
-                            if opp.net_edge_bps < min_override {
-                                return false;
-                            }
-                        }
-                    }
-                }
-            }
-            true
+            self.rule_engine
+                .rule_allows_opportunity(opp, &self.account_registry)
         });
 
         let active_instances = self.rule_engine.list_instances();

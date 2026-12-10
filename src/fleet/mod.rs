@@ -569,7 +569,11 @@ impl ClusterFleetCoordinator {
             .read()
             .values()
             .filter(|l| l.enabled && l.assigned_node_id.as_deref() == Some(node_id))
-            .cloned()
+            .filter_map(|l| {
+                engine
+                    .rule_engine
+                    .filter_lease_by_rules(l, &engine.account_registry)
+            })
             .collect();
         let pending_sim_scenarios = self
             .pending_scenarios
