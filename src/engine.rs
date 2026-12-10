@@ -1087,7 +1087,7 @@ impl ArbitrageEngine {
                 });
                 if let Some(inst) = live_inst {
                     matched_live_instance_id = Some(inst.instance_id.clone());
-                    let target_usd = if inst.stage == InstanceLifecycleStage::CanaryLive {
+                    let mut target_usd = if inst.stage == InstanceLifecycleStage::CanaryLive {
                         if inst.order_notional_usd > Decimal::ZERO {
                             inst.order_notional_usd.min(dec!(250))
                         } else {
@@ -1098,6 +1098,15 @@ impl ArbitrageEngine {
                     } else {
                         opp.notional_usd
                     };
+                    if let Some(cap_usd) = self
+                        .rule_engine
+                        .get_rule(&primary_sym)
+                        .and_then(|r| r.max_order_usd_override)
+                    {
+                        if cap_usd > Decimal::ZERO {
+                            target_usd = target_usd.min(cap_usd);
+                        }
+                    }
 
                     if target_usd > Decimal::ZERO
                         && opp.notional_usd > Decimal::ZERO
