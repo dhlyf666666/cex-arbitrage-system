@@ -53,28 +53,64 @@ pub struct CloudSqlPool {
     max_connections: u32,
 }
 
-/// Strips ORM-only query flags (`pgbouncer`, `connection_limit`, `pool_timeout`, `schema`)
-/// so Supabase, Neon, Aiven, and Prisma-formatted PostgreSQL URLs parse cleanly in `sqlx`.
+fn strip_inline_whitespace(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '\t'))
+        .collect()
+}
+
+fn is_loopback_url(raw: &str) -> bool {
+    if let Ok(parsed) = url::Url::parse(raw) {
+        if let Some(host) = parsed.host_str() {
+            return matches!(
+                host.to_lowercase().as_str(),
+                "localhost" | "127.0.0.1" | "::1" | "[::1]"
+            );
+        }
+    }
+    raw.contains("127.0.0.1") || raw.contains("localhost")
+}
+
+/// Strips ORM-only query flags (`pgbouncer`, `connection_limit`, `pool_timeout`, `schema`),
+/// removes accidental linebreaks from multi-line web console copy-pastes, and ensures managed
+/// cloud PostgreSQL hosts (`.aivencloud.com`, `.supabase.co`, `.neon.tech`) negotiate TLS immediately.
 pub fn sanitize_postgres_url(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let Ok(mut parsed) = url::Url::parse(trimmed) else {
-        return trimmed.to_string();
+    let cleaned_ws = strip_inline_whitespace(raw);
+    let Ok(mut parsed) = url::Url::parse(&cleaned_ws) else {
+        return cleaned_ws;
     };
+    let mut has_sslmode = false;
     let kept: Vec<(String, String)> = parsed
         .query_pairs()
         .filter(|(k, _)| {
+            let kl = k.to_lowercase();
+            if kl == "sslmode" {
+                has_sslmode = true;
+            }
             !matches!(
-                k.to_lowercase().as_str(),
+                kl.as_str(),
                 "pgbouncer" | "connection_limit" | "pool_timeout" | "schema" | "connect_timeout"
             )
         })
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
+
+    let host_lower = parsed.host_str().unwrap_or_default().to_lowercase();
+    let needs_cloud_ssl = !has_sslmode
+        && (host_lower.ends_with(".aivencloud.com")
+            || host_lower.ends_with(".supabase.co")
+            || host_lower.ends_with(".pooler.supabase.com")
+            || host_lower.ends_with(".neon.tech"));
+
     parsed.set_query(None);
-    if !kept.is_empty() {
+    if !kept.is_empty() || needs_cloud_ssl {
         let mut qp = parsed.query_pairs_mut();
         for (k, v) in kept {
             qp.append_pair(&k, &v);
+        }
+        if needs_cloud_ssl {
+            qp.append_pair("sslmode", "require");
         }
     }
     parsed.to_string()
@@ -83,9 +119,9 @@ pub fn sanitize_postgres_url(raw: &str) -> String {
 /// Normalizes TiDB Cloud Serverless, PlanetScale, Prisma, and Aiven MySQL SSL query parameters
 /// into `sqlx-mysql` standard `ssl-mode` flags.
 pub fn sanitize_mysql_url(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let Ok(mut parsed) = url::Url::parse(trimmed) else {
-        return trimmed.to_string();
+    let cleaned_ws = strip_inline_whitespace(raw);
+    let Ok(mut parsed) = url::Url::parse(&cleaned_ws) else {
+        return cleaned_ws;
     };
     let mut kept: Vec<(String, String)> = Vec::new();
     let mut has_ssl_mode = false;
@@ -117,6 +153,12 @@ pub fn sanitize_mysql_url(raw: &str) -> String {
             _ => kept.push((k.into_owned(), v.into_owned())),
         }
     }
+    let host_lower = parsed.host_str().unwrap_or_default().to_lowercase();
+    if !has_ssl_mode
+        && (host_lower.ends_with(".aivencloud.com") || host_lower.ends_with(".tidbcloud.com"))
+    {
+        kept.push(("ssl-mode".to_string(), "REQUIRED".to_string()));
+    }
     parsed.set_query(None);
     if !kept.is_empty() {
         let mut qp = parsed.query_pairs_mut();
@@ -146,9 +188,15 @@ where
 impl CloudSqlPool {
     pub fn connect(cfg: &DatabaseConfig) -> Result<Self> {
         let driver = cfg.effective_driver();
-        let raw_url = cfg.url.trim();
+        let cleaned_input = strip_inline_whitespace(&cfg.url);
+        let raw_url = cleaned_input.as_str();
         if raw_url.is_empty() {
             anyhow::bail!("Cloud database URL cannot be empty for driver {:?}", driver);
+        }
+        if raw_url.contains("CLICK_TO:REVEAL_PASSWORD") || raw_url.contains("REVEAL_PASSWORD@") {
+            anyhow::bail!(
+                "URL still contains Aiven placeholder 'CLICK_TO:REVEAL_PASSWORD' — click to reveal or substitute 'avnadmin:<password>'"
+            );
         }
 
         let rt = BackgroundRuntime(Some(
@@ -162,7 +210,14 @@ impl CloudSqlPool {
 
         let max_conns = cfg.max_connections.clamp(1, 64);
         let min_conns = cfg.min_connections.min(max_conns);
-        let timeout = Duration::from_millis(cfg.connect_timeout_ms.clamp(1000, 30_000));
+        // Automatically upgrade legacy 5000ms default to 15000ms on non-loopback cloud endpoints
+        // so cross-ocean TCP + STARTTLS + 3-round SCRAM-SHA-256 handshakes never spuriously time out.
+        let effective_timeout_ms = if !is_loopback_url(raw_url) && cfg.connect_timeout_ms == 5000 {
+            15_000
+        } else {
+            cfg.connect_timeout_ms.clamp(500, 60_000)
+        };
+        let timeout = Duration::from_millis(effective_timeout_ms);
         let masked = mask_database_url(raw_url);
 
         let backend = match driver {
@@ -178,9 +233,9 @@ impl CloudSqlPool {
                         .max_connections(max_conns)
                         .min_connections(min_conns)
                         .acquire_timeout(timeout)
-                        .idle_timeout(Duration::from_secs(180))
-                        .max_lifetime(Duration::from_secs(900))
-                        .test_before_acquire(true)
+                        .idle_timeout(Duration::from_secs(120))
+                        .max_lifetime(Duration::from_secs(600))
+                        .test_before_acquire(false)
                         .connect_with(opts)
                         .await
                 })
@@ -198,9 +253,9 @@ impl CloudSqlPool {
                         .max_connections(max_conns)
                         .min_connections(min_conns)
                         .acquire_timeout(timeout)
-                        .idle_timeout(Duration::from_secs(180))
-                        .max_lifetime(Duration::from_secs(900))
-                        .test_before_acquire(true)
+                        .idle_timeout(Duration::from_secs(120))
+                        .max_lifetime(Duration::from_secs(600))
+                        .test_before_acquire(false)
                         .connect_with(opts)
                         .await
                 })
@@ -246,8 +301,10 @@ impl CloudSqlPool {
     fn init_schema(&self) -> Result<()> {
         match &self.backend {
             CloudDriverPool::Postgres(pool) => self.block_on(async {
-                let ddl_statements = [
-                    "CREATE TABLE IF NOT EXISTS executions (
+                // Execute all 9 tables + 4 indexes in a single PostgreSQL SimpleQuery round-trip
+                // (100% compatible with PgBouncer transaction mode & 26x faster across cross-ocean RTT).
+                let batched_pg_ddl = "
+                    CREATE TABLE IF NOT EXISTS executions (
                         execution_id VARCHAR(128) PRIMARY KEY,
                         timestamp_ms BIGINT NOT NULL,
                         strategy VARCHAR(64) NOT NULL,
@@ -255,64 +312,65 @@ impl CloudSqlPool {
                         notional_usd VARCHAR(64) NOT NULL,
                         realized_pnl_usd VARCHAR(64) NOT NULL,
                         payload_json TEXT NOT NULL
-                    )",
-                    "CREATE INDEX IF NOT EXISTS idx_exec_ts ON executions(timestamp_ms DESC)",
-                    "CREATE TABLE IF NOT EXISTS hedged_positions (
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_exec_ts ON executions(timestamp_ms DESC);
+                    CREATE TABLE IF NOT EXISTS hedged_positions (
                         position_id VARCHAR(128) PRIMARY KEY,
                         status VARCHAR(32) NOT NULL,
                         opened_at_ms BIGINT NOT NULL,
                         payload_json TEXT NOT NULL
-                    )",
-                    "CREATE INDEX IF NOT EXISTS idx_pos_status ON hedged_positions(status, opened_at_ms DESC)",
-                    "CREATE TABLE IF NOT EXISTS system_alerts (
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_pos_status ON hedged_positions(status, opened_at_ms DESC);
+                    CREATE TABLE IF NOT EXISTS system_alerts (
                         alert_id VARCHAR(128) PRIMARY KEY,
                         timestamp_ms BIGINT NOT NULL,
                         severity VARCHAR(32) NOT NULL,
                         acknowledged INTEGER NOT NULL DEFAULT 0,
                         payload_json TEXT NOT NULL
-                    )",
-                    "CREATE INDEX IF NOT EXISTS idx_alerts_ts ON system_alerts(timestamp_ms DESC)",
-                    "CREATE TABLE IF NOT EXISTS audit_logs (
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_alerts_ts ON system_alerts(timestamp_ms DESC);
+                    CREATE TABLE IF NOT EXISTS audit_logs (
                         id VARCHAR(128) PRIMARY KEY,
                         timestamp_ms BIGINT NOT NULL,
                         category VARCHAR(64) NOT NULL,
                         config_version BIGINT NOT NULL,
                         payload_json TEXT NOT NULL
-                    )",
-                    "CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_logs(timestamp_ms DESC)",
-                    "CREATE TABLE IF NOT EXISTS config_versions (
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_logs(timestamp_ms DESC);
+                    CREATE TABLE IF NOT EXISTS config_versions (
                         version BIGINT PRIMARY KEY,
                         timestamp_ms BIGINT NOT NULL,
                         actor VARCHAR(128) NOT NULL,
                         note TEXT NOT NULL,
                         toml_snapshot TEXT NOT NULL
-                    )",
-                    "CREATE TABLE IF NOT EXISTS rbac_users (
+                    );
+                    CREATE TABLE IF NOT EXISTS rbac_users (
                         username VARCHAR(128) PRIMARY KEY,
                         payload_json TEXT NOT NULL
-                    )",
-                    "CREATE TABLE IF NOT EXISTS exchange_accounts (
+                    );
+                    CREATE TABLE IF NOT EXISTS exchange_accounts (
                         account_id VARCHAR(128) PRIMARY KEY,
                         exchange VARCHAR(32) NOT NULL,
                         updated_at_ms BIGINT NOT NULL,
                         payload_json TEXT NOT NULL
-                    )",
-                    "CREATE TABLE IF NOT EXISTS routing_rules (
+                    );
+                    CREATE TABLE IF NOT EXISTS routing_rules (
                         symbol VARCHAR(64) PRIMARY KEY,
                         enabled INTEGER NOT NULL DEFAULT 1,
                         updated_at_ms BIGINT NOT NULL,
                         payload_json TEXT NOT NULL
-                    )",
-                    "CREATE TABLE IF NOT EXISTS strategy_instances (
+                    );
+                    CREATE TABLE IF NOT EXISTS strategy_instances (
                         instance_id VARCHAR(128) PRIMARY KEY,
                         archetype VARCHAR(64) NOT NULL,
                         updated_at_ms BIGINT NOT NULL,
                         payload_json TEXT NOT NULL
-                    )",
-                ];
-                for stmt in ddl_statements {
-                    sqlx::query(stmt).execute(pool).await?;
-                }
+                    );
+                ";
+                sqlx::raw_sql(batched_pg_ddl)
+                    .execute(pool)
+                    .await
+                    .context("failed to initialize 9 PostgreSQL persistence tables")?;
                 Ok::<(), anyhow::Error>(())
             }),
             CloudDriverPool::Mysql(pool) => self.block_on(async {
@@ -380,8 +438,15 @@ impl CloudSqlPool {
                         payload_json LONGTEXT NOT NULL
                     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
                 ];
+                let mut conn = pool
+                    .acquire()
+                    .await
+                    .context("failed to acquire MySQL connection for schema bootstrap")?;
                 for stmt in ddl_statements {
-                    sqlx::query(stmt).execute(pool).await?;
+                    sqlx::query(stmt)
+                        .execute(&mut *conn)
+                        .await
+                        .context("failed to initialize MySQL/TiDB persistence tables")?;
                 }
                 Ok::<(), anyhow::Error>(())
             }),

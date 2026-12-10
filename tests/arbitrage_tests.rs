@@ -2539,6 +2539,94 @@ async fn test_database_admin_api_rbac_and_zero_password_leakage() {
     assert_eq!(probe_val["ok"], true);
     assert_eq!(probe_val["probe"]["driver"], "sqlite");
 
+    // 3b. Verify unreachable PostgreSQL probe surfaces inner sqlx root cause + diagnostic hint WITHOUT leaking password,
+    //     unrevealed Aiven CLICK_TO:REVEAL_PASSWORD placeholder is caught explicitly, and multiline cloud URLs sanitize cleanly!
+    use cex_arbitrage_system::persistence::cloud_sql::sanitize_postgres_url;
+    let sanitized_aiven = sanitize_postgres_url(
+        "postgres://avnadmin:secret@pg-demo-\r\n9d83.j.aivencloud.com:10470/defaultdb",
+    );
+    assert_eq!(
+        sanitized_aiven,
+        "postgres://avnadmin:secret@pg-demo-9d83.j.aivencloud.com:10470/defaultdb?sslmode=require"
+    );
+
+    let resp_fail = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/database/test")
+                .header("authorization", format!("Bearer {}", admin_tok))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "driver": "postgres",
+                        "url": "postgres://avnadmin:NeverLeakThisSecret99!@127.0.0.1:59998/defaultdb?sslmode=require",
+                        "max_connections": 2,
+                        "min_connections": 0,
+                        "connect_timeout_ms": 600,
+                        "fallback_to_sqlite": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_fail.status(), StatusCode::BAD_REQUEST);
+    let fail_val: Value =
+        serde_json::from_slice(&to_bytes(resp_fail.into_body(), 65536).await.unwrap()).unwrap();
+    let err_msg = fail_val["error"].as_str().unwrap_or_default();
+    assert!(
+        !err_msg.contains("NeverLeakThisSecret99!"),
+        "Database error message leaked raw password: {}",
+        err_msg
+    );
+    assert!(
+        err_msg.contains("failed to connect to PostgreSQL") && err_msg.contains(':'),
+        "Database error message should include full inner sqlx cause chain, got: {}",
+        err_msg
+    );
+    assert!(
+        err_msg.contains("Connection refused")
+            || err_msg.contains("timed out")
+            || err_msg.contains("communicating with database"),
+        "Inner sqlx cause was swallowed: {}",
+        err_msg
+    );
+
+    let resp_placeholder = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/database/test")
+                .header("authorization", format!("Bearer {}", admin_tok))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "driver": "postgres",
+                        "url": "postgres://CLICK_TO:REVEAL_PASSWORD@pg-demo.aivencloud.com:10470/defaultdb?sslmode=require",
+                        "max_connections": 2,
+                        "min_connections": 0,
+                        "connect_timeout_ms": 600,
+                        "fallback_to_sqlite": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_placeholder.status(), StatusCode::BAD_REQUEST);
+    let ph_val: Value =
+        serde_json::from_slice(&to_bytes(resp_placeholder.into_body(), 65536).await.unwrap())
+            .unwrap();
+    assert!(ph_val["error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("CLICK_TO:REVEAL_PASSWORD"));
+
     // 4. When live PostgreSQL / MySQL URLs are present, verify HTTP PUT /api/admin/database/config
     // and async Axum domain mutations inside an active Tokio runtime!
     for (drv, env_key) in [

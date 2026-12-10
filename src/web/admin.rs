@@ -225,6 +225,7 @@ pub async fn test_database_connection(
     }
 
     let resolved = engine.resolve_candidate_database_config(payload);
+    let raw_url_for_err = resolved.url.clone();
     let db = engine.db.clone();
     match tokio::task::spawn_blocking(move || db.probe_candidate(&resolved)).await {
         Ok(Ok(report)) => Json(json!({
@@ -237,7 +238,7 @@ pub async fn test_database_connection(
             StatusCode::BAD_REQUEST,
             Json(json!({
                 "ok": false,
-                "error": err.to_string(),
+                "error": crate::config::format_database_error(&err, &raw_url_for_err),
             })),
         )
             .into_response(),
@@ -269,6 +270,9 @@ pub async fn update_database_config(
             .into_response();
     }
 
+    let raw_url_for_err = engine
+        .resolve_candidate_database_config(payload.clone())
+        .url;
     let eng_clone = engine.clone();
     let actor = sess.username.clone();
     match tokio::task::spawn_blocking(move || eng_clone.hot_switch_database(&actor, payload)).await
@@ -288,7 +292,7 @@ pub async fn update_database_config(
             StatusCode::BAD_REQUEST,
             Json(json!({
                 "ok": false,
-                "error": err.to_string(),
+                "error": crate::config::format_database_error(&err, &raw_url_for_err),
             })),
         )
             .into_response(),

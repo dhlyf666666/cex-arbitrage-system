@@ -22,7 +22,7 @@ driver = "postgres"             # "postgres" (default: Aiven / Supabase / Neon /
 url = ""                        # Cloud DSN or set ARB_DATABASE_URL / DATABASE_URL in .env (e.g. postgres://... or mysql://...)
 max_connections = 10
 min_connections = 1
-connect_timeout_ms = 5000
+connect_timeout_ms = 15000
 fallback_to_sqlite = true       # Auto-fallback to local data/arbitrage.db when url is empty; set false in strict prod to fail-fast
 
 [exchanges.binance]

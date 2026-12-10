@@ -65,7 +65,7 @@ fn default_db_min_conns() -> u32 {
     1
 }
 fn default_db_connect_timeout_ms() -> u64 {
-    5000
+    15_000
 }
 fn default_db_fallback_sqlite() -> bool {
     true
@@ -94,7 +94,7 @@ impl Default for DatabaseConfig {
             url: String::new(),
             max_connections: 10,
             min_connections: 1,
-            connect_timeout_ms: 5000,
+            connect_timeout_ms: 15_000,
             fallback_to_sqlite: true,
         }
     }
@@ -117,6 +117,74 @@ impl DatabaseConfig {
 
     pub fn masked_url(&self) -> String {
         mask_database_url(&self.url)
+    }
+}
+
+/// Extracts a raw password from a database URL if present so error formatters can scrub it.
+fn extract_raw_password(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        if let Some(pwd) = parsed.password() {
+            if !pwd.is_empty() && pwd != "****" {
+                return Some(pwd.to_string());
+            }
+        }
+    }
+    if let (Some(scheme_sep), Some(at_pos)) = (trimmed.find("://"), trimmed.rfind('@')) {
+        let auth_part = &trimmed[scheme_sep + 3..at_pos];
+        if let Some(colon_pos) = auth_part.find(':') {
+            let pwd = &auth_part[colon_pos + 1..];
+            if !pwd.is_empty() && pwd != "****" {
+                return Some(pwd.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Formats the full `anyhow::Error` causal chain (`{:#}`) so inner `sqlx` / TLS / DNS / auth diagnostics
+/// are never swallowed, while scrubbing any password from `raw_url` and appending actionable hints.
+pub fn format_database_error(err: &anyhow::Error, raw_url: &str) -> String {
+    let mut full = format!("{:#}", err);
+    if let Some(pwd) = extract_raw_password(raw_url) {
+        full = full.replace(&pwd, "****");
+        if let Ok(decoded) = url::Url::parse(&format!("http://u:{}@localhost", pwd)) {
+            if let Some(dp) = decoded.password() {
+                if !dp.is_empty() && dp != "****" {
+                    full = full.replace(dp, "****");
+                }
+            }
+        }
+    }
+
+    let lower = full.to_lowercase();
+    let hint = if lower.contains("click_to") || lower.contains("reveal_password") {
+        Some("排查建议: 连接串仍包含 Aiven 占位符 CLICK_TO:REVEAL_PASSWORD，请先在 Aiven 控制台显示真实密码后再复制 (Replace CLICK_TO:REVEAL_PASSWORD with real password)")
+    } else if lower.contains("password authentication failed")
+        || lower.contains("access denied for user")
+    {
+        Some("排查建议: 数据库账号或密码认证失败，请核对 Aiven Service URI 中的最新密码并确保无多余空格 (Verify database username & latest password)")
+    } else if lower.contains("lookup address")
+        || lower.contains("nodename nor servname")
+        || lower.contains("name or service not known")
+        || lower.contains("no such host")
+    {
+        Some("排查建议: DNS 尚未生效或被本地代理拦截 — 若刚创建 Aiven 实例，请等待左上角状态从 Rebuilding 变为绿色 Running（约 2~4 分钟）；若使用代理软件请开启 TUN 模式 (Wait for Aiven status 'Running' or check DNS/TUN proxy)")
+    } else if lower.contains("unknownissuer") || lower.contains("invalidcertificate") {
+        Some("排查建议: 云数据库使用私有自签 CA 证书，请确保连接串末尾带有 ?sslmode=require (Append ?sslmode=require for self-signed cloud CA)")
+    } else if lower.contains("timed out")
+        || lower.contains("connection refused")
+        || lower.contains("connection reset")
+    {
+        Some("排查建议: TCP/TLS 握手超时或端口不可达 — ① 请确认 Aiven 左上角状态已变为绿色 Running；② 跨洋连接北美/欧洲节点建议将超时设为 15000~20000 ms；③ 若本机开有系统代理（仅代理网页 443 端口），非标数据库端口（如 10470）需开启 TUN 模式或确认网络可直连 (Ensure service is 'Running', timeout >= 15000ms, and custom DB TCP port is reachable)")
+    } else {
+        None
+    };
+
+    if let Some(h) = hint {
+        format!("{} | {}", full, h)
+    } else {
+        full
     }
 }
 

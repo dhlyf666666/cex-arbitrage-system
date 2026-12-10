@@ -18,7 +18,9 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::alerts::SystemAlert;
-use crate::config::{mask_database_url, DatabaseConfig, DatabaseDriver, SystemConfig};
+use crate::config::{
+    format_database_error, mask_database_url, DatabaseConfig, DatabaseDriver, SystemConfig,
+};
 use crate::persistence::cloud_sql::{CloudSqlPool, DatabaseTableCounts};
 use crate::positions::HedgedPosition;
 use crate::types::ExecutionReport;
@@ -331,11 +333,12 @@ impl RelationalStore {
                         Ok(StorageBackend::Cloud(Arc::new(pool)))
                     }
                     Err(err) => {
+                        let full_err = format_database_error(&err, trimmed_url);
                         if db_cfg.fallback_to_sqlite {
                             warn!(
-                                "Cloud {} database unreachable ({:#}); falling back to local SQLite WAL!",
+                                "Cloud {} database unreachable ({}); falling back to local SQLite WAL!",
                                 effective.as_str(),
-                                err
+                                full_err
                             );
                             let sq = LocalSqliteBackend::open_path(data_dir)?;
                             Ok(StorageBackend::Sqlite {
@@ -343,7 +346,7 @@ impl RelationalStore {
                                 is_fallback: true,
                                 fallback_reason: format!(
                                     "Cloud connect failed ({}); fallback active",
-                                    err
+                                    full_err
                                 ),
                             })
                         } else {
@@ -386,6 +389,8 @@ impl RelationalStore {
 
         let mut strict_cfg = candidate.clone();
         strict_cfg.fallback_to_sqlite = false;
+        strict_cfg.max_connections = 1;
+        strict_cfg.min_connections = 0;
         let pool = CloudSqlPool::connect(&strict_cfg)?;
         let (rtt_ms, ver) = pool.ping_and_version()?;
         Ok(DatabaseProbeReport {

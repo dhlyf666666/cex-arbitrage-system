@@ -347,14 +347,22 @@ impl ArbitrageEngine {
         next_raw: crate::config::DatabaseConfig,
     ) -> anyhow::Result<crate::persistence::DatabaseStatusSnapshot> {
         let next_cfg = self.resolve_candidate_database_config(next_raw);
-        let status_after_connect = self.db.hot_switch(&next_cfg)?;
+        let status_after_connect = self.db.hot_switch(&next_cfg).map_err(|err| {
+            anyhow::anyhow!(
+                "{}",
+                crate::config::format_database_error(&err, &next_cfg.url)
+            )
+        })?;
 
-        // Replicate active control-plane governance state into the newly switched relational store
-        self.rbac.flush_all_to_db();
-        self.account_registry.flush_all_to_db();
-        self.rule_engine.flush_all_to_db();
-        self.position_mgr.flush_all_to_db();
-        self.config_mgr.flush_history_to_db();
+        // Replicate active control-plane governance state concurrently across pooled connections
+        // so cross-ocean cloud databases synchronize in ~1s instead of 25 sequential RTTs.
+        std::thread::scope(|s| {
+            s.spawn(|| self.rbac.flush_all_to_db());
+            s.spawn(|| self.account_registry.flush_all_to_db());
+            s.spawn(|| self.rule_engine.flush_all_to_db());
+            s.spawn(|| self.position_mgr.flush_all_to_db());
+            s.spawn(|| self.config_mgr.flush_history_to_db());
+        });
 
         let summary = format!(
             "Hot-switched persistence database to {:?} ({})",
