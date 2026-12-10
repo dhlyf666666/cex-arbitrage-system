@@ -316,71 +316,6 @@ impl ArbitrageEngine {
         engine
     }
 
-    /// Resolves a candidate `DatabaseConfig` whose `url` may contain masked `:****@` placeholder
-    /// from the Admin Console UI by substituting the active in-memory password when applicable.
-    pub fn resolve_candidate_database_config(
-        &self,
-        mut candidate: crate::config::DatabaseConfig,
-    ) -> crate::config::DatabaseConfig {
-        let current = self.config_mgr.get().database;
-        if candidate.url.contains(":****@") {
-            if candidate.url.trim() == current.masked_url().trim() {
-                candidate.url = current.url;
-            } else if let (Ok(mut cand_u), Ok(curr_u)) = (
-                url::Url::parse(candidate.url.trim()),
-                url::Url::parse(current.url.trim()),
-            ) {
-                if let Some(pwd) = curr_u.password() {
-                    let _ = cand_u.set_password(Some(pwd));
-                    candidate.url = cand_u.to_string();
-                }
-            }
-        }
-        candidate
-    }
-
-    /// Connects to a new database backend (Cloud PostgreSQL, Cloud MySQL / TiDB, or Local SQLite)
-    /// without restarting the process and replicates active control-plane governance state into it.
-    pub fn hot_switch_database(
-        &self,
-        actor: &str,
-        next_raw: crate::config::DatabaseConfig,
-    ) -> anyhow::Result<crate::persistence::DatabaseStatusSnapshot> {
-        let next_cfg = self.resolve_candidate_database_config(next_raw);
-        let status_after_connect = self.db.hot_switch(&next_cfg).map_err(|err| {
-            anyhow::anyhow!(
-                "{}",
-                crate::config::format_database_error(&err, &next_cfg.url)
-            )
-        })?;
-
-        // Replicate active control-plane governance state concurrently across pooled connections
-        // so cross-ocean cloud databases synchronize in ~1s instead of 25 sequential RTTs.
-        std::thread::scope(|s| {
-            s.spawn(|| self.rbac.flush_all_to_db());
-            s.spawn(|| self.account_registry.flush_all_to_db());
-            s.spawn(|| self.rule_engine.flush_all_to_db());
-            s.spawn(|| self.position_mgr.flush_all_to_db());
-            s.spawn(|| self.config_mgr.flush_history_to_db());
-        });
-
-        let summary = format!(
-            "Hot-switched persistence database to {:?} ({})",
-            status_after_connect.active_driver, status_after_connect.endpoint_masked
-        );
-        let (ver, _) = self
-            .config_mgr
-            .update_with_note(true, actor, &summary, |cfg| {
-                cfg.database = next_cfg.clone();
-                Ok(())
-            })?;
-
-        self.audit_store
-            .record(actor, "database", "hot_switch_database", summary, ver);
-
-        Ok(self.db.status_snapshot(&next_cfg))
-    }
-
     /// Rebuilds the O(1) FNV-1a Inverted Symbol Dispatch Index & registers isolated strategy sandboxes
     /// whenever active routing rules, strategy instances, or shard count changes.
     pub fn sync_cluster_index(&self) {
@@ -995,10 +930,37 @@ impl ArbitrageEngine {
     ) {
         let sys_cfg = self.config_mgr.get();
 
-        // Filter through granular Layer-1 SymbolRoutingRule Matrix across ALL strategy archetypes (Spot/Perp account permissions, directional blocks, spread overrides)
+        // Filter through granular SymbolRoutingRule Matrix (account mapping, directional blocks, spread overrides)
         opportunities.retain(|opp| {
-            self.rule_engine
-                .rule_allows_opportunity(opp, &self.account_registry)
+            let Some(first_leg) = opp.legs.first() else {
+                return false;
+            };
+            if let Some(rule) = self.rule_engine.get_rule(&first_leg.symbol) {
+                if !rule.enabled {
+                    return false;
+                }
+                if matches!(
+                    opp.strategy,
+                    StrategyKind::Spatial | StrategyKind::Dislocation
+                ) && opp.legs.len() >= 2
+                {
+                    if !rule.allows_direction(
+                        opp.legs[0].exchange,
+                        opp.legs[1].exchange,
+                        &self.account_registry,
+                    ) {
+                        return false;
+                    }
+                    if opp.strategy == StrategyKind::Spatial {
+                        if let Some(min_override) = rule.min_net_spread_bps_override {
+                            if opp.net_edge_bps < min_override {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            true
         });
 
         let active_instances = self.rule_engine.list_instances();
@@ -1068,7 +1030,7 @@ impl ArbitrageEngine {
                 });
                 if let Some(inst) = live_inst {
                     matched_live_instance_id = Some(inst.instance_id.clone());
-                    let mut target_usd = if inst.stage == InstanceLifecycleStage::CanaryLive {
+                    let target_usd = if inst.stage == InstanceLifecycleStage::CanaryLive {
                         if inst.order_notional_usd > Decimal::ZERO {
                             inst.order_notional_usd.min(dec!(250))
                         } else {
@@ -1079,15 +1041,6 @@ impl ArbitrageEngine {
                     } else {
                         opp.notional_usd
                     };
-                    if let Some(cap_usd) = self
-                        .rule_engine
-                        .get_rule(&primary_sym)
-                        .and_then(|r| r.max_order_usd_override)
-                    {
-                        if cap_usd > Decimal::ZERO {
-                            target_usd = target_usd.min(cap_usd);
-                        }
-                    }
 
                     if target_usd > Decimal::ZERO
                         && opp.notional_usd > Decimal::ZERO
@@ -1440,5 +1393,34 @@ impl ArbitrageEngine {
                 .aggregated_cluster_runtime(self.cluster.snapshot()),
             fleet: self.fleet.snapshot(self),
         }
+    }
+
+    /// 结合在线多节点集群延迟与 HTTP 时间端点响应头，自动检测单个交易所账户的服务器时区与推荐地区。
+    pub async fn probe_account_region(
+        &self,
+        account_id: &str,
+    ) -> anyhow::Result<crate::accounts::AccountDiagnosticsReport> {
+        let fleet_hint = self
+            .account_registry
+            .get(account_id)
+            .and_then(|acc| self.fleet.lowest_rtt_region_for_exchange(acc.exchange));
+        self.account_registry
+            .run_diagnostics_with_fleet(account_id, fleet_hint)
+            .await
+    }
+
+    /// 并发探测当前已注册的全部交易所账户，自动刷新服务器所在时区、推荐部署地区与时钟同步状态并广播最新快照。
+    pub async fn auto_detect_all_accounts(&self) {
+        let account_ids: Vec<String> = self
+            .account_registry
+            .list()
+            .into_iter()
+            .map(|a| a.account_id)
+            .collect();
+        let tasks = account_ids
+            .iter()
+            .map(|id| self.probe_account_region(id.as_str()));
+        let _ = futures_util::future::join_all(tasks).await;
+        self.publish_rcu_snapshot();
     }
 }

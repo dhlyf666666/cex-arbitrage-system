@@ -2269,42 +2269,69 @@ async fn test_astralx_v10_hmac_signature_ws_parsing_and_arbitrage_routing() {
     );
 }
 
+/// 验证数据库配置默认退化为本地 SQLite、离散环境变量组装 DSN、密码脱敏与云数据库 URL 规范化逻辑。
 #[test]
 fn test_cloud_database_default_postgres_url_masking_and_dsn_sanitizers() {
     use cex_arbitrage_system::config::{mask_database_url, DatabaseConfig, DatabaseDriver};
     use cex_arbitrage_system::persistence::cloud_sql::{sanitize_mysql_url, sanitize_postgres_url};
+    use std::collections::HashMap;
 
-    // 1. Default driver MUST be PostgreSQL with safe SQLite cold-boot fallback
+    // 1. 未设置环境变量时默认必须退化为本地 SQLite
     let def_cfg = SystemConfig::default();
-    assert_eq!(def_cfg.database.driver, DatabaseDriver::Postgres);
-    assert!(def_cfg.database.fallback_to_sqlite);
-    assert_eq!(def_cfg.database.max_connections, 10);
+    assert_eq!(def_cfg.database.driver, DatabaseDriver::Sqlite);
+    assert!(def_cfg.database.url.is_empty());
+    let empty_env_cfg = DatabaseConfig::from_env_vars(|_| None);
+    assert_eq!(empty_env_cfg.driver, DatabaseDriver::Sqlite);
+    assert!(empty_env_cfg.url.is_empty());
 
-    // 2. Scheme inference overrides mismatched driver string cleanly
-    let auto_mysql = DatabaseConfig {
-        driver: DatabaseDriver::Postgres,
-        url: "mysql://root:SuperSecret99!@gateway01.tidbcloud.com:4000/arbitrage?sslaccept=strict"
-            .to_string(),
-        ..DatabaseConfig::default()
-    };
-    assert_eq!(auto_mysql.effective_driver(), DatabaseDriver::Mysql);
+    // 2. 离散环境变量（类型 + 主机 + 端口 + 账号 + 含特殊字符密码 + 库名 + SSL）自动拼装编码后的 PostgreSQL / MySQL DSN
+    let pg_vars = HashMap::from([
+        ("ARB_DB_DRIVER", "postgres"),
+        ("ARB_DB_HOST", "pg-prod.internal"),
+        ("ARB_DB_PORT", "25060"),
+        ("ARB_DB_USER", "arb_admin"),
+        ("ARB_DB_PASSWORD", "p@ss:1/2#"),
+        ("ARB_DB_NAME", "arb_core"),
+        ("ARB_DB_SSL_MODE", "require"),
+        ("ARB_DB_MAX_CONNECTIONS", "16"),
+    ]);
+    let pg_env = DatabaseConfig::from_env_vars(|k| pg_vars.get(k).map(|v| (*v).to_string()));
+    assert_eq!(pg_env.driver, DatabaseDriver::Postgres);
+    assert_eq!(pg_env.max_connections, 16);
+    assert!(pg_env.url.starts_with("postgres://arb_admin:p%40ss%3A1%2F2%23@pg-prod.internal:25060/arb_core"));
+    assert!(pg_env.url.contains("sslmode=require"));
 
-    // 3. Password masking redacts credentials without losing host/port/db/query
+    let my_vars = HashMap::from([
+        ("DB_DRIVER", "mysql"),
+        ("DB_HOST", "tidb.internal"),
+        ("DB_USER", "root"),
+        ("DB_PASSWORD", "secret88"),
+        ("DB_NAME", "arbitrage"),
+        ("DB_SSL_MODE", "REQUIRED"),
+    ]);
+    let my_env = DatabaseConfig::from_env_vars(|k| my_vars.get(k).map(|v| (*v).to_string()));
+    assert_eq!(my_env.driver, DatabaseDriver::Mysql);
+    assert_eq!(my_env.url, "mysql://root:secret88@tidb.internal:3306/arbitrage?ssl-mode=REQUIRED");
+
+    // 3. 完整 DSN 环境变量与 URL scheme 自动推断驱动类型
+    let dsn_env = DatabaseConfig::from_env_vars(|k| {
+        (k == "ARB_DATABASE_URL")
+            .then(|| "mysql://root:SuperSecret99!@gateway01.tidbcloud.com:4000/arbitrage".to_string())
+    });
+    assert_eq!(dsn_env.driver, DatabaseDriver::Mysql);
+
+    // 4. 密码脱敏与 Supabase / TiDB DSN 兼容清洗
     let masked = mask_database_url(
         "postgres://avnadmin:TopSecretPass123@pg-demo.aivencloud.com:25060/defaultdb?sslmode=require",
     );
     assert!(!masked.contains("TopSecretPass123"));
     assert!(masked.contains("avnadmin:****@pg-demo.aivencloud.com:25060/defaultdb?sslmode=require"));
 
-    // 4. Supabase PgBouncer port-6543 query flags are stripped for sqlx compatibility
     let supa = sanitize_postgres_url(
         "postgresql://postgres.ref:pwd@aws-0-ap-northeast-1.pooler.supabase.com:6543/postgres?pgbouncer=true&connection_limit=5&sslmode=require",
     );
-    assert!(!supa.contains("pgbouncer="));
-    assert!(!supa.contains("connection_limit="));
-    assert!(supa.contains("sslmode=require"));
+    assert!(!supa.contains("pgbouncer=") && !supa.contains("connection_limit=") && supa.contains("sslmode=require"));
 
-    // 5. TiDB Cloud Serverless sslaccept=strict normalizes to sqlx ssl-mode=VERIFY_IDENTITY
     let tidb = sanitize_mysql_url(
         "mysql://user.root:pwd@gateway01.ap-northeast-1.prod.aws.tidbcloud.com:4000/test?sslaccept=strict",
     );
@@ -2389,6 +2416,8 @@ fn test_full_9_table_governance_and_encrypted_vault_restart_recovery() {
             allocated_capital_usd: dec!(5000),
             symbols: vec!["AVAX/USDT".to_string()],
             account_ids: vec!["bn-main".to_string(), "astralx-main".to_string()],
+            primary_account_id: Some("bn-main".to_string()),
+            target_account_ids: vec!["astralx-main".to_string()],
             depth_tier: DepthTier::L2Top20,
             min_net_spread_bps: dec!(175.0),
             order_notional_usd: dec!(500),
@@ -2439,6 +2468,7 @@ fn test_full_9_table_governance_and_encrypted_vault_restart_recovery() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
+/// 验证后台配置接口不泄露数据库密码、运行时数据库探测与热切换接口已物理移除，且配置导入无法篡改环境变量驱动的数据库设置。
 #[tokio::test]
 async fn test_database_admin_api_rbac_and_zero_password_leakage() {
     use cex_arbitrage_system::config::DatabaseDriver;
@@ -2447,16 +2477,18 @@ async fn test_database_admin_api_rbac_and_zero_password_leakage() {
     cfg.database.driver = DatabaseDriver::Postgres;
     cfg.database.url =
         "postgres://dbadmin:UltraConfidentialPwd88!@127.0.0.1:59999/arbitrage".to_string();
-    cfg.database.connect_timeout_ms = 600;
-    cfg.database.fallback_to_sqlite = true;
 
     let engine = ArbitrageEngine::new(cfg);
     let app = build_router(engine.clone());
 
     let admin_tok = engine.rbac.login("admin", "admin123").unwrap().token;
-    let trader_tok = engine.rbac.login("trader", "trader123").unwrap().token;
+    let auditor_desk_tok = engine
+        .rbac
+        .login_for_portal("auditor", "auditor123", "desk")
+        .unwrap()
+        .token;
 
-    // 1. GET /api/admin/config MUST mask the database password in BOTH JSON config and toml_raw
+    // 1. GET /api/admin/config 必须在 JSON 与 toml_raw 中同时脱敏数据库密码
     let resp_cfg = app
         .clone()
         .oneshot(
@@ -2471,212 +2503,59 @@ async fn test_database_admin_api_rbac_and_zero_password_leakage() {
         .unwrap();
     assert_eq!(resp_cfg.status(), StatusCode::OK);
     let body_str = String::from_utf8(
-        to_bytes(resp_cfg.into_body(), 1024 * 1024)
-            .await
-            .unwrap()
-            .to_vec(),
+        to_bytes(resp_cfg.into_body(), 1024 * 1024).await.unwrap().to_vec(),
     )
     .unwrap();
-    assert!(
-        !body_str.contains("UltraConfidentialPwd88!"),
-        "Raw DB password leaked in /api/admin/config!"
-    );
+    assert!(!body_str.contains("UltraConfidentialPwd88!"), "Raw DB password leaked!");
     assert!(body_str.contains("dbadmin:****@127.0.0.1:59999/arbitrage"));
 
-    // 2. QuantOperator (`trader`) MUST receive 403 Forbidden on POST /api/admin/database/test & PUT /api/admin/database/config
-    let resp_forbidden = app
+    // 2. 只读状态接口拒绝只读门户 Viewer 会话 (403)，且已彻底移除 /api/admin/database/test 与 /api/admin/database/config (404)
+    let resp_status_forbidden = app
         .clone()
         .oneshot(
             Request::builder()
-                .method("POST")
-                .uri("/api/admin/database/test")
-                .header("authorization", format!("Bearer {}", trader_tok))
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({
-                        "driver": "sqlite",
-                        "url": "",
-                        "max_connections": 5,
-                        "min_connections": 1,
-                        "connect_timeout_ms": 2000,
-                        "fallback_to_sqlite": true
-                    })
-                    .to_string(),
-                ))
+                .method("GET")
+                .uri("/api/admin/database/status")
+                .header("authorization", format!("Bearer {}", auditor_desk_tok))
+                .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(resp_forbidden.status(), StatusCode::FORBIDDEN);
+    assert_eq!(resp_status_forbidden.status(), StatusCode::FORBIDDEN);
 
-    // 3. SuperAdmin (`admin`) succeeds probing & hot-switching to explicit SQLite mode
-    let resp_probe = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/admin/database/test")
-                .header("authorization", format!("Bearer {}", admin_tok))
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({
-                        "driver": "sqlite",
-                        "url": "",
-                        "max_connections": 5,
-                        "min_connections": 1,
-                        "connect_timeout_ms": 2000,
-                        "fallback_to_sqlite": true
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp_probe.status(), StatusCode::OK);
-    let probe_val: Value =
-        serde_json::from_slice(&to_bytes(resp_probe.into_body(), 65536).await.unwrap()).unwrap();
-    assert_eq!(probe_val["ok"], true);
-    assert_eq!(probe_val["probe"]["driver"], "sqlite");
-
-    // 3b. Verify unreachable PostgreSQL probe surfaces inner sqlx root cause + diagnostic hint WITHOUT leaking password,
-    //     unrevealed Aiven CLICK_TO:REVEAL_PASSWORD placeholder is caught explicitly, and multiline cloud URLs sanitize cleanly!
-    use cex_arbitrage_system::persistence::cloud_sql::sanitize_postgres_url;
-    let sanitized_aiven = sanitize_postgres_url(
-        "postgres://avnadmin:secret@pg-demo-\r\n9d83.j.aivencloud.com:10470/defaultdb",
-    );
-    assert_eq!(
-        sanitized_aiven,
-        "postgres://avnadmin:secret@pg-demo-9d83.j.aivencloud.com:10470/defaultdb?sslmode=require"
-    );
-
-    let resp_fail = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/admin/database/test")
-                .header("authorization", format!("Bearer {}", admin_tok))
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({
-                        "driver": "postgres",
-                        "url": "postgres://avnadmin:NeverLeakThisSecret99!@127.0.0.1:59998/defaultdb?sslmode=require",
-                        "max_connections": 2,
-                        "min_connections": 0,
-                        "connect_timeout_ms": 600,
-                        "fallback_to_sqlite": true
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp_fail.status(), StatusCode::BAD_REQUEST);
-    let fail_val: Value =
-        serde_json::from_slice(&to_bytes(resp_fail.into_body(), 65536).await.unwrap()).unwrap();
-    let err_msg = fail_val["error"].as_str().unwrap_or_default();
-    assert!(
-        !err_msg.contains("NeverLeakThisSecret99!"),
-        "Database error message leaked raw password: {}",
-        err_msg
-    );
-    assert!(
-        err_msg.contains("failed to connect to PostgreSQL") && err_msg.contains(':'),
-        "Database error message should include full inner sqlx cause chain, got: {}",
-        err_msg
-    );
-    assert!(
-        err_msg.contains("Connection refused")
-            || err_msg.contains("timed out")
-            || err_msg.contains("communicating with database"),
-        "Inner sqlx cause was swallowed: {}",
-        err_msg
-    );
-
-    let resp_placeholder = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/admin/database/test")
-                .header("authorization", format!("Bearer {}", admin_tok))
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({
-                        "driver": "postgres",
-                        "url": "postgres://CLICK_TO:REVEAL_PASSWORD@pg-demo.aivencloud.com:10470/defaultdb?sslmode=require",
-                        "max_connections": 2,
-                        "min_connections": 0,
-                        "connect_timeout_ms": 600,
-                        "fallback_to_sqlite": true
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp_placeholder.status(), StatusCode::BAD_REQUEST);
-    let ph_val: Value =
-        serde_json::from_slice(&to_bytes(resp_placeholder.into_body(), 65536).await.unwrap())
-            .unwrap();
-    assert!(ph_val["error"]
-        .as_str()
-        .unwrap_or_default()
-        .contains("CLICK_TO:REVEAL_PASSWORD"));
-
-    // 4. When live PostgreSQL / MySQL URLs are present, verify HTTP PUT /api/admin/database/config
-    // and async Axum domain mutations inside an active Tokio runtime!
-    for (drv, env_key) in [
-        ("postgres", "TEST_POSTGRES_URL"),
-        ("mysql", "TEST_MYSQL_URL"),
+    for (method, removed_uri) in [
+        ("POST", "/api/admin/database/test"),
+        ("PUT", "/api/admin/database/config"),
     ] {
-        if let Ok(live_url) = std::env::var(env_key) {
-            if live_url.trim().is_empty() {
-                continue;
-            }
-            let resp_sw = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method("PUT")
-                        .uri("/api/admin/database/config")
-                        .header("authorization", format!("Bearer {}", admin_tok))
-                        .header("content-type", "application/json")
-                        .body(Body::from(
-                            json!({
-                                "driver": drv,
-                                "url": live_url,
-                                "max_connections": 6,
-                                "min_connections": 1,
-                                "connect_timeout_ms": 5000,
-                                "fallback_to_sqlite": true
-                            })
-                            .to_string(),
-                        ))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(resp_sw.status(), StatusCode::OK);
-            let sw_val: Value =
-                serde_json::from_slice(&to_bytes(resp_sw.into_body(), 65536).await.unwrap())
-                    .unwrap();
-            assert_eq!(sw_val["ok"], true);
-            assert_eq!(sw_val["status"]["active_driver"], drv);
-            assert!(
-                sw_val["config"]["database"]["url"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .contains(":****@"),
-                "PUT /api/admin/database/config response must mask password"
-            );
-        }
+        let resp_removed = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(removed_uri)
+                    .header("authorization", format!("Bearer {}", admin_tok))
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_removed.status(), StatusCode::NOT_FOUND);
     }
+
+    // 3. 导入 TOML 即使携带不同 [database] 地址，也不允许篡改启动环境变量锁定的数据库配置
+    let mut tampered = engine.config_mgr.get();
+    tampered.database.url = "postgres://attacker:evil@evil.example.com:5432/pwn".to_string();
+    let tampered_toml = toml::to_string_pretty(&tampered).unwrap();
+    engine.config_mgr.import_toml(&tampered_toml, false).unwrap();
+    assert!(
+        engine.config_mgr.get().database.url.contains("127.0.0.1:59999/arbitrage"),
+        "Database config must stay locked to startup environment config"
+    );
 }
 
+/// 当测试环境显式提供 `TEST_POSTGRES_URL` 或 `TEST_MYSQL_URL` 时，验证由配置直接冷启动云端持久化、WAL 批量落库与密钥金库解密恢复。
 #[test]
 fn test_live_cloud_postgres_and_mysql_hot_switch_when_env_present() {
     use cex_arbitrage_system::accounts::{
@@ -2686,39 +2565,11 @@ fn test_live_cloud_postgres_and_mysql_hot_switch_when_env_present() {
     use cex_arbitrage_system::persistence::{ConfigManager, WalPersistenceOp};
     use cex_arbitrage_system::types::ExecutionReport;
 
-    let pg_url = std::env::var("TEST_POSTGRES_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let my_url = std::env::var("TEST_MYSQL_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
+    let pg_url = std::env::var("TEST_POSTGRES_URL").ok().filter(|s| !s.trim().is_empty());
+    let my_url = std::env::var("TEST_MYSQL_URL").ok().filter(|s| !s.trim().is_empty());
     if pg_url.is_none() && my_url.is_none() {
         return;
     }
-
-    let engine = ArbitrageEngine::new(SystemConfig::default());
-    engine
-        .account_registry
-        .upsert(UpsertAccountPayload {
-            account_id: "astralx-cloud-vault".to_string(),
-            label: "AstralX Cloud Synced Vault".to_string(),
-            exchange: ExchangeId::Astralx,
-            enabled: true,
-            environment: AccountEnvironment::Mainnet,
-            margin_mode: AccountMarginMode::ClassicSplit,
-            vip_tier: "VIP2".to_string(),
-            spot_maker_bps: dec!(6.0),
-            spot_taker_bps: dec!(8.0),
-            perp_maker_bps: dec!(2.0),
-            perp_taker_bps: dec!(4.0),
-            platform_token_fee_discount: false,
-            max_orders_per_sec: 25,
-            rest_weight_per_min: 1200,
-            raw_api_key: Some("CLOUD_KEY_PG_MY_001".to_string()),
-            raw_api_secret: Some("CLOUD_SEC_PG_MY_002".to_string()),
-            raw_passphrase: None,
-        })
-        .unwrap();
 
     for (driver, url_opt) in [
         (DatabaseDriver::Postgres, pg_url),
@@ -2727,30 +2578,43 @@ fn test_live_cloud_postgres_and_mysql_hot_switch_when_env_present() {
         let Some(dsn) = url_opt else { continue };
         let target_cfg = DatabaseConfig {
             driver,
-            url: dsn.clone(),
+            url: dsn,
             max_connections: 6,
             min_connections: 1,
             connect_timeout_ms: 8000,
             fallback_to_sqlite: false,
         };
+        let boot_sys = SystemConfig {
+            database: target_cfg.clone(),
+            ..SystemConfig::default()
+        };
+        let engine =
+            ArbitrageEngine::try_new_with_persistence(ConfigManager::new(boot_sys, None), None)
+                .expect("cold boot engine from env-configured cloud database");
 
-        // 1. Probe connection
-        let probe = engine.db.probe_candidate(&target_cfg).unwrap();
-        assert!(probe.ok);
-        assert_eq!(probe.driver, driver);
-
-        // 2. Live zero-downtime hot-switch -> replicates all 9 governance domains into real Postgres / MySQL!
-        let snap = engine
-            .hot_switch_database("admin", target_cfg.clone())
+        engine
+            .account_registry
+            .upsert(UpsertAccountPayload {
+                account_id: "astralx-cloud-vault".to_string(),
+                label: "AstralX Cloud Synced Vault".to_string(),
+                exchange: ExchangeId::Astralx,
+                enabled: true,
+                environment: AccountEnvironment::Mainnet,
+                margin_mode: AccountMarginMode::ClassicSplit,
+                vip_tier: "VIP2".to_string(),
+                spot_maker_bps: dec!(6.0),
+                spot_taker_bps: dec!(8.0),
+                perp_maker_bps: dec!(2.0),
+                perp_taker_bps: dec!(4.0),
+                platform_token_fee_discount: false,
+                max_orders_per_sec: 25,
+                rest_weight_per_min: 1200,
+                raw_api_key: Some("CLOUD_KEY_PG_MY_001".to_string()),
+                raw_api_secret: Some("CLOUD_SEC_PG_MY_002".to_string()),
+                raw_passphrase: None,
+            })
             .unwrap();
-        assert_eq!(snap.active_driver, driver);
-        assert!(!snap.using_sqlite_fallback);
-        assert!(snap.counts.rbac_users >= 4);
-        assert!(snap.counts.exchange_accounts >= 5);
-        assert!(snap.counts.routing_rules >= 7);
-        assert!(snap.counts.strategy_instances >= 5);
 
-        // 3. Test transactional WAL batch write + filtered query_executions
         let sample_exec = ExecutionReport {
             execution_id: uuid::Uuid::new_v4(),
             opportunity_id: uuid::Uuid::new_v4(),
@@ -2771,28 +2635,20 @@ fn test_live_cloud_postgres_and_mysql_hot_switch_when_env_present() {
             .db
             .insert_wal_batch(&[WalPersistenceOp::Execution(Box::new(sample_exec.clone()))])
             .unwrap();
-
-        let queried_all = engine.db.query_executions(None, None, 10).unwrap();
-        assert!(queried_all
-            .iter()
-            .any(|e| e.execution_id == sample_exec.execution_id));
-        let queried_spatial = engine
+        assert!(engine
             .db
             .query_executions(Some("Spatial"), Some("Filled"), 10)
-            .unwrap();
-        assert!(queried_spatial
+            .unwrap()
             .iter()
             .any(|e| e.execution_id == sample_exec.execution_id));
 
-        // 4. Cold-boot a second ArbitrageEngine directly against this real Postgres / MySQL database
-        // and verify AES-256-GCM credentials decrypt identically!
         let cold_sys = SystemConfig {
             database: target_cfg,
             ..SystemConfig::default()
         };
         let cold_engine =
             ArbitrageEngine::try_new_with_persistence(ConfigManager::new(cold_sys, None), None)
-                .expect("cold boot directly from live cloud SQL engine");
+                .expect("reload engine directly from cloud SQL");
         let (k, s, _) = cold_engine
             .account_registry
             .decrypt_credentials("astralx-cloud-vault")
@@ -2832,6 +2688,8 @@ async fn test_same_symbol_btc_exchange_a_runs_strategy_a_exchange_b_runs_strateg
             "ETH/BTC".to_string(),
         ],
         account_ids: vec!["bn-main".to_string()],
+        primary_account_id: None,
+        target_account_ids: Vec::new(),
         depth_tier: DepthTier::L2Top5,
         min_net_spread_bps: dec!(3.0),
         order_notional_usd: dec!(1000),
@@ -2854,6 +2712,8 @@ async fn test_same_symbol_btc_exchange_a_runs_strategy_a_exchange_b_runs_strateg
         allocated_capital_usd: dec!(20000),
         symbols: vec!["BTC/USDT".to_string()],
         account_ids: vec!["okx-uta-01".to_string()],
+        primary_account_id: None,
+        target_account_ids: Vec::new(),
         depth_tier: DepthTier::L2Top5,
         min_net_spread_bps: dec!(2.0),
         order_notional_usd: dec!(1200),
@@ -3216,6 +3076,8 @@ async fn test_disabling_spot_on_pair_rule_halts_all_spot_strategies_unsubscribes
         allocated_capital_usd: dec!(10000),
         symbols: vec!["BTC/USDT".to_string()],
         account_ids: vec!["bn-main".to_string(), "okx-uta-01".to_string()],
+        primary_account_id: None,
+        target_account_ids: Vec::new(),
         depth_tier: DepthTier::Bbo,
         min_net_spread_bps: dec!(4.0),
         order_notional_usd: dec!(1000),
@@ -3347,7 +3209,6 @@ async fn test_disabling_spot_on_pair_rule_halts_all_spot_strategies_unsubscribes
         ],
     );
 
-    // Initially, BTC/USDT Spot is allowed -> all 3 pass!
     assert!(engine
         .rule_engine
         .rule_allows_opportunity(&spatial_spot_opp, &engine.account_registry));
@@ -3358,14 +3219,12 @@ async fn test_disabling_spot_on_pair_rule_halts_all_spot_strategies_unsubscribes
         .rule_engine
         .rule_allows_opportunity(&funding_spot_perp_opp, &engine.account_registry));
 
-    // Now turn OFF Spot (`spot_account_ids = []`) on BTC/USDT in Layer-1 Pair Rules while keeping Perp open!
     let orig_btc_rule = engine.rule_engine.get_rule("BTC/USDT").unwrap();
     let mut no_spot_rule = orig_btc_rule.clone();
     no_spot_rule.spot_account_ids.clear();
     engine.rule_engine.upsert_rule(no_spot_rule);
     let _ = engine.reconcile_subscriptions();
 
-    // 1) All BTC/USDT Spot WS streams must be unsubscribed, while BTC/USDT Perp streams remain active!
     let active_topics = engine.sub_governor.snapshot().active_topics;
     assert!(!active_topics
         .iter()
@@ -3374,7 +3233,6 @@ async fn test_disabling_spot_on_pair_rule_halts_all_spot_strategies_unsubscribes
         .iter()
         .any(|t| t.symbol == "BTC/USDT" && t.instrument == InstrumentType::Perp));
 
-    // 2) ALL Spot-touching opportunities on BTC/USDT (Spatial, Triangular, Spot-Perp Funding) must be blocked!
     assert!(!engine
         .rule_engine
         .rule_allows_opportunity(&spatial_spot_opp, &engine.account_registry));
@@ -3385,7 +3243,6 @@ async fn test_disabling_spot_on_pair_rule_halts_all_spot_strategies_unsubscribes
         .rule_engine
         .rule_allows_opportunity(&funding_spot_perp_opp, &engine.account_registry));
 
-    // 3) Distributed worker heartbeat must NOT receive active lease for `inst-btc-only-spot` while BTC/USDT Spot is off!
     let hb_sync = engine
         .fleet
         .heartbeat_worker(
@@ -3416,7 +3273,6 @@ async fn test_disabling_spot_on_pair_rule_halts_all_spot_strategies_unsubscribes
         "BTC-only Spot lease must be automatically suspended on worker while BTC/USDT Spot accounts are cleared"
     );
 
-    // 4) Saved StrategyInstance config remains intact -> restoring BTC/USDT Spot accounts immediately resumes lease & execution!
     engine.rule_engine.upsert_rule(orig_btc_rule);
     let _ = engine.reconcile_subscriptions();
     let hb_restored = engine
@@ -3445,4 +3301,453 @@ async fn test_disabling_spot_on_pair_rule_halts_all_spot_strategies_unsubscribes
         .assigned_leases
         .iter()
         .any(|l| l.instance_id == "inst-btc-only-spot"));
+}
+
+/// 验证交易所账户推荐部署地区与服务器时区的自动识别：覆盖默认撮合机房基线、HTTP 响应头 IATA POP 提取及集群多节点最低 RTT 定位。
+#[test]
+fn test_exchange_account_region_and_timezone_auto_detection() {
+    use axum::http::{HeaderMap, HeaderValue};
+    use cex_arbitrage_system::accounts::{
+        default_exchange_region_profile, extract_edge_pop_from_headers,
+        region_timezone_from_iata_pop,
+    };
+    use cex_arbitrage_system::types::{VenueLatencyProbe, WorkerRegisterRequest};
+
+    let engine = ArbitrageEngine::new(SystemConfig::default());
+    let bn = engine.account_registry.get("bn-main").unwrap();
+    assert_eq!(bn.recommended_region, "ap-northeast-1");
+    assert_eq!(bn.server_timezone, "Asia/Tokyo");
+    assert_eq!(bn.server_utc_offset, "UTC+9");
+
+    let okx = engine.account_registry.get("okx-uta-01").unwrap();
+    assert_eq!(okx.recommended_region, "ap-east-1");
+    assert_eq!(okx.server_timezone, "Asia/Hong_Kong");
+    assert_eq!(okx.server_utc_offset, "UTC+8");
+
+    let bybit = engine.account_registry.get("bybit-uta-01").unwrap();
+    assert_eq!(bybit.recommended_region, "ap-southeast-1");
+    assert_eq!(bybit.server_timezone, "Asia/Singapore");
+    assert_eq!(bybit.server_utc_offset, "UTC+8");
+
+    assert_eq!(
+        default_exchange_region_profile(ExchangeId::Astralx),
+        ("ap-east-1", "Asia/Hong_Kong", "UTC+8")
+    );
+
+    let mut cf_headers = HeaderMap::new();
+    cf_headers.insert("x-amz-cf-pop", HeaderValue::from_static("NRT57-P2"));
+    assert_eq!(extract_edge_pop_from_headers(&cf_headers).as_deref(), Some("NRT"));
+    assert_eq!(
+        region_timezone_from_iata_pop("NRT"),
+        Some(("ap-northeast-1", "Asia/Tokyo", "UTC+9"))
+    );
+
+    let mut ray_headers = HeaderMap::new();
+    ray_headers.insert("cf-ray", HeaderValue::from_static("8ff1a2b3c4d5-SIN"));
+    assert_eq!(extract_edge_pop_from_headers(&ray_headers).as_deref(), Some("SIN"));
+    assert_eq!(
+        region_timezone_from_iata_pop("SIN"),
+        Some(("ap-southeast-1", "Asia/Singapore", "UTC+8"))
+    );
+
+    engine
+        .fleet
+        .register_worker(
+            WorkerRegisterRequest {
+                node_id: "worker-sg-03".to_string(),
+                hostname: "sg".to_string(),
+                region: "ap-southeast-1".to_string(),
+                zone: "apse1-az1".to_string(),
+                listen_addr: "127.0.0.1:9093".to_string(),
+                worker_shards: 4,
+                venue_latencies: vec![VenueLatencyProbe {
+                    exchange: ExchangeId::Astralx,
+                    rtt_ms: 3,
+                }],
+                tags: vec![],
+                binary_version: "4.0.0".to_string(),
+            },
+            &engine,
+        )
+        .unwrap();
+    let best = engine
+        .fleet
+        .lowest_rtt_region_for_exchange(ExchangeId::Astralx)
+        .unwrap();
+    assert_eq!(best, ("ap-southeast-1".to_string(), "worker-sg-03".to_string(), 3));
+}
+
+/// 验证跨所策略「主交易所 + 套利目标所」角色约束：支持 1 主 1 从双所脱钩检测、禁止主从倒置，以及禁止多个二线目标所绕开主所直接互打。
+#[test]
+fn test_cross_exchange_primary_vs_target_roles_and_two_venue_dislocation() {
+    use cex_arbitrage_system::rules::{
+        InstanceLifecycleStage, StrategyArchetype, StrategyInstance,
+    };
+    use cex_arbitrage_system::strategy::dislocation::DislocationWickSniperStrategy;
+    use cex_arbitrage_system::subscription::DepthTier;
+    use cex_arbitrage_system::types::{ArbitrageOpportunity, PlannedLeg, Side};
+
+    let mut two_venue_cfg = SystemConfig::default();
+    two_venue_cfg.exchanges.okx.enabled = false;
+    two_venue_cfg.exchanges.bybit.enabled = false;
+    two_venue_cfg.exchanges.astralx.enabled = true;
+    let engine = ArbitrageEngine::new(two_venue_cfg.clone());
+    let now = Utc::now().timestamp_millis();
+
+    engine.store.update_book(make_book(
+        ExchangeId::Binance,
+        "BTC/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(99990), dec!(10))],
+        vec![(dec!(100010), dec!(10))],
+        now,
+    ));
+    engine.store.update_book(make_book(
+        ExchangeId::Binance,
+        "BTC/USDT",
+        InstrumentType::Perp,
+        vec![(dec!(100000), dec!(15))],
+        vec![(dec!(100020), dec!(15))],
+        now,
+    ));
+    engine.store.update_book(make_book(
+        ExchangeId::Astralx,
+        "BTC/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(96900), dec!(5))],
+        vec![(dec!(97000), dec!(5))],
+        now,
+    ));
+
+    let opps = DislocationWickSniperStrategy::evaluate_for_symbols(
+        &two_venue_cfg.strategies.dislocation,
+        &["BTC/USDT".to_string()],
+        &engine.store,
+        &two_venue_cfg.exchanges,
+        None,
+        now,
+    );
+    let forward_wick = opps
+        .iter()
+        .find(|o| {
+            o.route_key.contains("->hedge-")
+                && o.legs[0].exchange == ExchangeId::Astralx
+                && o.legs[1].exchange == ExchangeId::Binance
+        })
+        .expect("1-Primary + 1-Target (Binance + AstralX) must detect AstralX wick directly")
+        .clone();
+
+    let sniper_inst = engine.rule_engine.upsert_instance(StrategyInstance {
+        instance_id: "inst-role-sniper".to_string(),
+        name: "Binance Anchor -> AstralX Sniper".to_string(),
+        archetype: StrategyArchetype::DislocationWickSniper,
+        stage: InstanceLifecycleStage::ShadowPaper,
+        enabled: true,
+        allocated_capital_usd: dec!(10000),
+        symbols: vec!["BTC/USDT".to_string()],
+        account_ids: vec!["astralx-main".to_string(), "bn-main".to_string()],
+        primary_account_id: None,
+        target_account_ids: Vec::new(),
+        depth_tier: DepthTier::L2Top5,
+        min_net_spread_bps: dec!(100.0),
+        order_notional_usd: dec!(500),
+        maker_timeout_ms: 0,
+        twap_slice_usd: dec!(500),
+        max_breakeven_days: dec!(0.5),
+        daily_fee_budget_usd: Decimal::ZERO,
+        realized_pnl_usd: Decimal::ZERO,
+        trades_count: 0,
+        shadow_signals_count: 0,
+        alpha_decay_50ms_survival_pct: dec!(90.0),
+    });
+    assert_eq!(sniper_inst.primary_account_id.as_deref(), Some("bn-main"));
+    assert_eq!(sniper_inst.target_account_ids, vec!["astralx-main".to_string()]);
+    assert!(sniper_inst.matches_opportunity(&forward_wick, Some(&engine.account_registry)));
+
+    let inverted_wick = ArbitrageOpportunity {
+        route_key: "dislocation:BTC/USDT:buy-binance->hedge-astralx".to_string(),
+        legs: vec![
+            PlannedLeg {
+                leg_index: 0,
+                exchange: ExchangeId::Binance,
+                symbol: "BTC/USDT".to_string(),
+                instrument: InstrumentType::Spot,
+                side: Side::Buy,
+                expected_price: dec!(97000),
+                quantity: dec!(0.01),
+            },
+            PlannedLeg {
+                leg_index: 1,
+                exchange: ExchangeId::Astralx,
+                symbol: "BTC/USDT".to_string(),
+                instrument: InstrumentType::Perp,
+                side: Side::Sell,
+                expected_price: dec!(100000),
+                quantity: dec!(0.01),
+            },
+        ],
+        ..forward_wick.clone()
+    };
+    assert!(
+        !sniper_inst.matches_opportunity(&inverted_wick, Some(&engine.account_registry)),
+        "Must reject inverted Dislocation where Primary Exchange is treated as dislocated target!"
+    );
+
+    // 3. 跨所搬砖绑定 主所=Binance + 套利所=[AstralX, Bybit] 时，仅允许 Binance<->AstralX 与 Binance<->Bybit，拦截 AstralX<->Bybit 小所互打
+    let spatial_inst = engine.rule_engine.upsert_instance(StrategyInstance {
+        instance_id: "inst-role-spatial".to_string(),
+        name: "Binance Hub -> Secondary Venues".to_string(),
+        archetype: StrategyArchetype::SpatialMakerTaker,
+        stage: InstanceLifecycleStage::ShadowPaper,
+        enabled: true,
+        allocated_capital_usd: dec!(10000),
+        symbols: vec!["BTC/USDT".to_string()],
+        account_ids: Vec::new(),
+        primary_account_id: Some("bn-main".to_string()),
+        target_account_ids: vec!["astralx-main".to_string(), "bybit-uta-01".to_string()],
+        depth_tier: DepthTier::L2Top5,
+        min_net_spread_bps: dec!(5.0),
+        order_notional_usd: dec!(500),
+        maker_timeout_ms: 2000,
+        twap_slice_usd: dec!(500),
+        max_breakeven_days: dec!(1.0),
+        daily_fee_budget_usd: Decimal::ZERO,
+        realized_pnl_usd: Decimal::ZERO,
+        trades_count: 0,
+        shadow_signals_count: 0,
+        alpha_decay_50ms_survival_pct: dec!(90.0),
+    });
+    let make_spatial = |ex0: ExchangeId, ex1: ExchangeId| ArbitrageOpportunity {
+        id: uuid::Uuid::new_v4(),
+        strategy: StrategyKind::Spatial,
+        route_key: format!("spatial:BTC/USDT:{}:{}", ex0.as_str(), ex1.as_str()),
+        summary: "Spatial role test".to_string(),
+        gross_edge_bps: dec!(25.0),
+        estimated_fees_bps: dec!(15.0),
+        net_edge_bps: dec!(10.0),
+        notional_usd: dec!(500),
+        expected_profit_usd: dec!(0.50),
+        annualized_yield_pct: None,
+        legs: vec![
+            PlannedLeg {
+                leg_index: 0,
+                exchange: ex0,
+                symbol: "BTC/USDT".to_string(),
+                instrument: InstrumentType::Spot,
+                side: Side::Buy,
+                expected_price: dec!(99900),
+                quantity: dec!(0.005),
+            },
+            PlannedLeg {
+                leg_index: 1,
+                exchange: ex1,
+                symbol: "BTC/USDT".to_string(),
+                instrument: InstrumentType::Spot,
+                side: Side::Sell,
+                expected_price: dec!(100150),
+                quantity: dec!(0.005),
+            },
+        ],
+        detected_at_ms: now,
+    };
+    assert!(spatial_inst.matches_opportunity(
+        &make_spatial(ExchangeId::Astralx, ExchangeId::Binance),
+        Some(&engine.account_registry)
+    ));
+    assert!(!spatial_inst.matches_opportunity(
+        &make_spatial(ExchangeId::Astralx, ExchangeId::Bybit),
+        Some(&engine.account_registry)
+    ));
+}
+
+/// 验证 Hotcoin 符号映射、SignatureVersion 2 (`HmacSHA256` + 大写 `%XX` + `Base64`) 签名算法，以及 GZIP 二进制行情帧解压与现货/永续协议解析。
+#[test]
+fn test_hotcoin_v2_signature_and_gzip_ws_frame_decoding() {
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine;
+    use cex_arbitrage_system::execution::live::{hotcoin_percent_encode, sign_hotcoin_v2};
+    use cex_arbitrage_system::market::hotcoin::{
+        decode_hotcoin_ws_bytes, parse_hotcoin_ws_frame, ParsedHotcoinWsFrame,
+    };
+    use cex_arbitrage_system::types::{normalize_exchange_symbol, to_exchange_symbol};
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::AtomicU64;
+
+    // 1. 现货下划线小写 (`btc_usdt`) 与永续紧凑小写 (`btcusdt`) 双向标准化
+    let tracked = vec!["BTC/USDT".to_string(), "SOL/USDT".to_string()];
+    assert_eq!(to_exchange_symbol(ExchangeId::Hotcoin, "BTC/USDT", InstrumentType::Spot), "btc_usdt");
+    assert_eq!(to_exchange_symbol(ExchangeId::Hotcoin, "BTC/USDT", InstrumentType::Perp), "btcusdt");
+    assert_eq!(normalize_exchange_symbol("btc_usdt", &tracked).as_deref(), Some("BTC/USDT"));
+    assert_eq!(normalize_exchange_symbol("btcusdt", &tracked).as_deref(), Some("BTC/USDT"));
+
+    // 2. SignatureVersion 2: RFC 3986 大写百分号编码与 HmacSHA256 Base64 摘要校验
+    assert_eq!(hotcoin_percent_encode("2026-12-10T10:30:00.123Z"), "2026-12-10T10%3A30%3A00.123Z");
+    let mut params = BTreeMap::new();
+    params.insert("AccessKeyId".to_string(), "hc-ak-demo".to_string());
+    params.insert("SignatureMethod".to_string(), "HmacSHA256".to_string());
+    params.insert("SignatureVersion".to_string(), "2".to_string());
+    params.insert("Timestamp".to_string(), "2026-12-10T10:30:00.123Z".to_string());
+    params.insert("symbol".to_string(), "btc_usdt".to_string());
+    params.insert("type".to_string(), "buy".to_string());
+    let (query, sig_b64) = sign_hotcoin_v2("POST", "api.hotcoinfin.com", "/v1/order/place", &params, "hc-sec-key");
+    let expected_payload = format!("POST\napi.hotcoinfin.com\n/v1/order/place\n{}", query);
+    let mut mac = Hmac::<Sha256>::new_from_slice(b"hc-sec-key").unwrap();
+    mac.update(expected_payload.as_bytes());
+    assert_eq!(sig_b64, B64.encode(mac.finalize().into_bytes()));
+
+    // 3. 标准 RFC 1952 GZIP 动态哈夫曼压缩帧解压 + 现货深度/心跳/永续深度与资金费率解析
+    let gz_spot_depth: [u8; 132] = [
+        31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 69, 140, 65, 10, 195, 32, 16, 69, 239, 242, 215, 50,
+        204, 88, 108, 171, 87, 9, 82, 140, 10, 9, 82, 40, 209, 174, 66, 238, 94, 165, 41, 157,
+        229, 123, 255, 205, 142, 184, 192, 225, 25, 182, 146, 27, 205, 45, 62, 222, 53, 53, 106,
+        91, 72, 153, 82, 126, 181, 5, 10, 173, 194, 201, 141, 207, 19, 125, 233, 104, 141, 5, 110,
+        199, 188, 166, 46, 167, 9, 214, 8, 51, 25, 238, 115, 33, 109, 224, 213, 96, 108, 45, 241,
+        96, 122, 40, 239, 21, 66, 45, 255, 64, 190, 146, 233, 206, 103, 32, 172, 127, 79, 174, 35,
+        56, 142, 15, 105, 195, 97, 244, 162, 0, 0, 0,
+    ];
+    let decoded = decode_hotcoin_ws_bytes(&gz_spot_depth).expect("GZIP binary frame must inflate cleanly");
+    let seq = AtomicU64::new(1);
+    match parse_hotcoin_ws_frame(&decoded, &tracked, InstrumentType::Spot, &seq) {
+        Some(ParsedHotcoinWsFrame::OrderBook(book)) => {
+            assert_eq!(book.exchange, ExchangeId::Hotcoin);
+            assert_eq!(book.symbol, "BTC/USDT");
+            assert_eq!(book.instrument, InstrumentType::Spot);
+            assert_eq!(book.bids[0].price, dec!(95100.50));
+            assert_eq!(book.asks[0].price, dec!(95101.00));
+        }
+        other => panic!("Expected Hotcoin Spot OrderBook, got {:?}", other),
+    }
+    match parse_hotcoin_ws_frame(r#"{"ping":"ping"}"#, &tracked, InstrumentType::Spot, &seq) {
+        Some(ParsedHotcoinWsFrame::Ping(pong)) => assert_eq!(pong, r#"{"pong":"ping"}"#),
+        other => panic!("Expected Ping->Pong reply, got {:?}", other),
+    }
+    let perp_funding = r#"{"biz":"perpetual","type":"fund_rates","data":[{"contractCode":"solusdt","feeRate":"0.00045","nextLiquidationInterval":1700028800000}]}"#;
+    match parse_hotcoin_ws_frame(perp_funding, &tracked, InstrumentType::Perp, &seq) {
+        Some(ParsedHotcoinWsFrame::Funding(items)) => {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].symbol, "SOL/USDT");
+            assert_eq!(items[0].funding_rate, dec!(0.00045));
+        }
+        other => panic!("Expected Hotcoin Perp Funding frame, got {:?}", other),
+    }
+}
+
+/// 验证 Hotcoin 默认账户种子、新加坡机房时区配置，以及「Binance 主所 + Hotcoin 套利所」插针狙击路由与节点租约能力协商。
+#[test]
+fn test_hotcoin_account_seeding_primary_target_arbitrage_and_worker_lease_compat() {
+    use cex_arbitrage_system::accounts::default_exchange_region_profile;
+    use cex_arbitrage_system::rules::{
+        InstanceLifecycleStage, StrategyArchetype, StrategyInstance,
+    };
+    use cex_arbitrage_system::strategy::dislocation::DislocationWickSniperStrategy;
+    use cex_arbitrage_system::subscription::DepthTier;
+    use cex_arbitrage_system::types::{VenueLatencyProbe, WorkerRegisterRequest};
+
+    let mut cfg = SystemConfig::default();
+    cfg.exchanges.okx.enabled = false;
+    cfg.exchanges.bybit.enabled = false;
+    cfg.exchanges.astralx.enabled = false;
+    cfg.exchanges.hotcoin.enabled = true;
+    let engine = ArbitrageEngine::new(cfg.clone());
+
+    // 1. 默认账户表包含 hotcoin-main 且自动识别为新加坡 ap-southeast-1 (UTC+8)
+    let hc_acc = engine.account_registry.get("hotcoin-main").expect("hotcoin-main seeded");
+    assert_eq!(hc_acc.exchange, ExchangeId::Hotcoin);
+    assert_eq!(
+        default_exchange_region_profile(ExchangeId::Hotcoin),
+        ("ap-southeast-1", "Asia/Singapore", "UTC+8")
+    );
+    assert_eq!(hc_acc.recommended_region, "ap-southeast-1");
+    assert_eq!(hc_acc.server_timezone, "Asia/Singapore");
+    assert_eq!(hc_acc.server_utc_offset, "UTC+8");
+
+    // 2. Binance (主所) + Hotcoin (套利从盘) 1主1从插针检测与对冲路由
+    let now = Utc::now().timestamp_millis();
+    engine.store.update_book(make_book(
+        ExchangeId::Binance,
+        "SOL/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(199.90), dec!(200))],
+        vec![(dec!(200.10), dec!(200))],
+        now,
+    ));
+    engine.store.update_book(make_book(
+        ExchangeId::Binance,
+        "SOL/USDT",
+        InstrumentType::Perp,
+        vec![(dec!(200.00), dec!(300))],
+        vec![(dec!(200.20), dec!(300))],
+        now,
+    ));
+    engine.store.update_book(make_book(
+        ExchangeId::Hotcoin,
+        "SOL/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(193.50), dec!(80))],
+        vec![(dec!(193.80), dec!(80))],
+        now,
+    ));
+
+    let opps = DislocationWickSniperStrategy::evaluate_for_symbols(
+        &cfg.strategies.dislocation,
+        &["SOL/USDT".to_string()],
+        &engine.store,
+        &cfg.exchanges,
+        None,
+        now,
+    );
+    let hotcoin_wick = opps
+        .iter()
+        .find(|o| o.legs[0].exchange == ExchangeId::Hotcoin && o.legs[1].exchange == ExchangeId::Binance)
+        .expect("Must detect Hotcoin Spot flash wick against Binance Primary Anchor");
+
+    let inst = engine.rule_engine.upsert_instance(StrategyInstance {
+        instance_id: "inst-bn-hotcoin-sniper".to_string(),
+        name: "Binance Primary -> Hotcoin Sniper".to_string(),
+        archetype: StrategyArchetype::DislocationWickSniper,
+        stage: InstanceLifecycleStage::ShadowPaper,
+        enabled: true,
+        allocated_capital_usd: dec!(8000),
+        symbols: vec!["SOL/USDT".to_string()],
+        account_ids: Vec::new(),
+        primary_account_id: Some("bn-main".to_string()),
+        target_account_ids: vec!["hotcoin-main".to_string()],
+        depth_tier: DepthTier::L2Top5,
+        min_net_spread_bps: dec!(100.0),
+        order_notional_usd: dec!(500),
+        maker_timeout_ms: 0,
+        twap_slice_usd: dec!(500),
+        max_breakeven_days: dec!(0.5),
+        daily_fee_budget_usd: Decimal::ZERO,
+        realized_pnl_usd: Decimal::ZERO,
+        trades_count: 0,
+        shadow_signals_count: 0,
+        alpha_decay_50ms_survival_pct: dec!(90.0),
+    });
+    assert!(inst.matches_opportunity(hotcoin_wick, Some(&engine.account_registry)));
+
+    // 3. 工作节点上报 Hotcoin RTT 时租约保留 Hotcoin；旧版三所节点自动过滤扩展枚举防反序列化报错
+    let legacy_sync = engine
+        .fleet
+        .register_worker(
+            WorkerRegisterRequest {
+                node_id: "worker-legacy-3ex".to_string(),
+                hostname: "legacy".to_string(),
+                region: "ap-southeast-1".to_string(),
+                zone: "az1".to_string(),
+                listen_addr: "127.0.0.1:9191".to_string(),
+                worker_shards: 2,
+                venue_latencies: vec![VenueLatencyProbe { exchange: ExchangeId::Binance, rtt_ms: 5 }],
+                tags: vec![],
+                binary_version: "4.0.0".to_string(),
+            },
+            &engine,
+        )
+        .unwrap();
+    assert!(legacy_sync
+        .assigned_leases
+        .iter()
+        .all(|l| !l.allowed_exchanges.contains(&ExchangeId::Hotcoin)));
 }

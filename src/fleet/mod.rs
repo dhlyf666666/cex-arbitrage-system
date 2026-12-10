@@ -175,6 +175,26 @@ impl ClusterFleetCoordinator {
             .count()
     }
 
+    /// 从当前在线执行节点上报的交易所实测延迟中，选出指定交易所延迟最低的节点区域 `(region, node_id, rtt_ms)`。
+    pub fn lowest_rtt_region_for_exchange(
+        &self,
+        exchange: ExchangeId,
+    ) -> Option<(String, String, u64)> {
+        self.nodes
+            .iter()
+            .filter(|entry| entry.value().status == WorkerNodeStatus::Online)
+            .filter_map(|entry| {
+                let info = entry.value();
+                let rtt = info
+                    .venue_latencies
+                    .iter()
+                    .find(|probe| probe.exchange == exchange)?
+                    .rtt_ms;
+                Some((info.region.clone(), info.node_id.clone(), rtt))
+            })
+            .min_by_key(|(_, _, rtt)| *rtt)
+    }
+
     pub fn determine_primary_affinity(archetype: StrategyArchetype) -> ExchangeId {
         match archetype {
             StrategyArchetype::AutoGraphTriangular => ExchangeId::Binance,
@@ -343,8 +363,19 @@ impl ClusterFleetCoordinator {
 
         for inst in instances {
             let allowed_ex = inst.allowed_exchanges(registry);
-            let affinity =
-                Self::determine_primary_affinity_for_instance(inst.archetype, &allowed_ex);
+            let primary_ex = inst.primary_exchange(registry);
+            let target_exs = inst.target_exchanges(registry);
+            let affinity = match inst.archetype {
+                StrategyArchetype::SpatialMakerTaker | StrategyArchetype::DislocationWickSniper
+                    if !target_exs.is_empty() =>
+                {
+                    Self::determine_primary_affinity_for_instance(inst.archetype, &target_exs)
+                }
+                _ if inst.archetype.is_cross_exchange() && primary_ex.is_some() => {
+                    primary_ex.unwrap()
+                }
+                _ => Self::determine_primary_affinity_for_instance(inst.archetype, &allowed_ex),
+            };
             let arch_str = Self::archetype_key(inst.archetype);
             let stage_str = serde_json::to_value(inst.stage)
                 .ok()
@@ -370,6 +401,8 @@ impl ClusterFleetCoordinator {
                     lease_expires_at_ms: now_ms + ttl,
                     symbols: inst.symbols.clone(),
                     account_ids: inst.account_ids.clone(),
+                    primary_exchange: primary_ex,
+                    target_exchanges: target_exs.clone(),
                     allowed_exchanges: allowed_ex.clone(),
                     depth_tier_key: depth_str.clone(),
                     min_net_spread_bps: inst.min_net_spread_bps,
@@ -384,6 +417,8 @@ impl ClusterFleetCoordinator {
             entry.primary_venue_affinity = affinity;
             entry.symbols = inst.symbols.clone();
             entry.account_ids = inst.account_ids.clone();
+            entry.primary_exchange = primary_ex;
+            entry.target_exchanges = target_exs;
             entry.allowed_exchanges = allowed_ex;
             entry.depth_tier_key = depth_str;
             entry.min_net_spread_bps = inst.min_net_spread_bps;
@@ -550,7 +585,44 @@ impl ClusterFleetCoordinator {
             ExchangeId::Okx => (v.okx_key, v.okx_secret, v.okx_passphrase),
             ExchangeId::Bybit => (v.bybit_key, v.bybit_secret, None),
             ExchangeId::Astralx => (v.astralx_key, v.astralx_secret, None),
+            ExchangeId::Hotcoin => (v.hotcoin_key, v.hotcoin_secret, None),
         }
+    }
+
+    /// 判断指定工作节点是否已编译支持给定的扩展交易所（基础三所默认全版本兼容，扩展所按节点上报的 RTT 探测列表识别）。
+    fn worker_supports_exchange(node: &WorkerNodeInfo, ex: ExchangeId) -> bool {
+        match ex {
+            ExchangeId::Binance | ExchangeId::Okx | ExchangeId::Bybit => true,
+            ExchangeId::Astralx | ExchangeId::Hotcoin => {
+                node.venue_latencies.iter().any(|p| p.exchange == ex)
+            }
+        }
+    }
+
+    /// 按目标工作节点的交易所枚举兼容能力裁剪下发租约中的交易所字段，保障滚动升级期间旧版 `arb-worker` 反序列化零报错。
+    fn sanitize_lease_for_worker(
+        mut lease: StrategyAssignmentLease,
+        node: &WorkerNodeInfo,
+    ) -> StrategyAssignmentLease {
+        lease
+            .allowed_exchanges
+            .retain(|ex| Self::worker_supports_exchange(node, *ex));
+        lease
+            .target_exchanges
+            .retain(|ex| Self::worker_supports_exchange(node, *ex));
+        if let Some(pex) = lease.primary_exchange {
+            if !Self::worker_supports_exchange(node, pex) {
+                lease.primary_exchange = lease.allowed_exchanges.first().copied();
+            }
+        }
+        if !Self::worker_supports_exchange(node, lease.primary_venue_affinity) {
+            lease.primary_venue_affinity = lease
+                .allowed_exchanges
+                .first()
+                .copied()
+                .unwrap_or(ExchangeId::Binance);
+        }
+        lease
     }
 
     fn build_sync_response(
@@ -574,6 +646,7 @@ impl ClusterFleetCoordinator {
                     .rule_engine
                     .filter_lease_by_rules(l, &engine.account_registry)
             })
+            .map(|l| Self::sanitize_lease_for_worker(l, &node))
             .collect();
         let pending_sim_scenarios = self
             .pending_scenarios
@@ -583,6 +656,11 @@ impl ClusterFleetCoordinator {
 
         let cfg = engine.config_mgr.get();
         let rk_snap = engine.risk_engine.status_snapshot();
+        let isolated_venues: Vec<ExchangeId> = rk_snap
+            .isolated_venues
+            .into_iter()
+            .filter(|ex| Self::worker_supports_exchange(&node, *ex))
+            .collect();
         let (binance_key, binance_secret, _) =
             self.resolve_exchange_creds(ExchangeId::Binance, engine);
         let (okx_key, okx_secret, okx_passphrase) =
@@ -590,6 +668,8 @@ impl ClusterFleetCoordinator {
         let (bybit_key, bybit_secret, _) = self.resolve_exchange_creds(ExchangeId::Bybit, engine);
         let (astralx_key, astralx_secret, _) =
             self.resolve_exchange_creds(ExchangeId::Astralx, engine);
+        let (hotcoin_key, hotcoin_secret, _) =
+            self.resolve_exchange_creds(ExchangeId::Hotcoin, engine);
 
         let all_insts = engine.rule_engine.list_instances();
         let enable_maker_taker = all_insts
@@ -630,7 +710,8 @@ impl ClusterFleetCoordinator {
             okx_spot_taker_bps: cfg.exchanges.okx.taker_fee_bps,
             bybit_spot_taker_bps: cfg.exchanges.bybit.taker_fee_bps,
             astralx_spot_taker_bps: cfg.exchanges.astralx.taker_fee_bps,
-            isolated_venues: rk_snap.isolated_venues,
+            hotcoin_spot_taker_bps: cfg.exchanges.hotcoin.taker_fee_bps,
+            isolated_venues,
             wallet_overrides: engine.catalog.list_non_default_wallets(),
             binance_key,
             binance_secret,
@@ -641,6 +722,8 @@ impl ClusterFleetCoordinator {
             bybit_secret,
             astralx_key,
             astralx_secret,
+            hotcoin_key,
+            hotcoin_secret,
         };
 
         Ok(WorkerCommandSyncResponse {

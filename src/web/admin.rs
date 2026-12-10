@@ -160,12 +160,7 @@ pub async fn get_admin_config(
         return err.into_response();
     }
     let raw_db_cfg = engine.config_mgr.get().database;
-    let db_status = tokio::task::spawn_blocking({
-        let db = engine.db.clone();
-        move || db.status_snapshot(&raw_db_cfg)
-    })
-    .await
-    .unwrap_or_else(|_| engine.db.status_snapshot(&engine.config_mgr.get().database));
+    let db_status = engine.db.lightweight_status_snapshot(&raw_db_cfg);
 
     let cfg = engine.config_mgr.get_sanitized();
     let toml_raw = engine.config_mgr.export_toml().unwrap_or_default();
@@ -181,127 +176,28 @@ pub async fn get_admin_config(
     .into_response()
 }
 
+/// 返回由启动环境变量决定的当前持久化存储状态只读快照（仅允许管理门户角色访问）。
 pub async fn get_database_status(
     headers: HeaderMap,
     State(engine): State<ArbitrageEngine>,
 ) -> impl IntoResponse {
-    if let Err(err) = resolve_request_session(&headers, &engine) {
-        return err.into_response();
+    let sess = match resolve_request_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    if !sess.role.can_access_admin_portal() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "RBAC Denied: Admin portal permission required" })),
+        )
+            .into_response();
     }
     let db_cfg = engine.config_mgr.get().database;
-    let db = engine.db.clone();
-    match tokio::task::spawn_blocking(move || db.status_snapshot(&db_cfg)).await {
-        Ok(status) => Json(json!({
-            "ok": true,
-            "status": status,
-        }))
-        .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "ok": false, "error": err.to_string() })),
-        )
-            .into_response(),
-    }
-}
-
-pub async fn test_database_connection(
-    headers: HeaderMap,
-    State(engine): State<ArbitrageEngine>,
-    Json(payload): Json<crate::config::DatabaseConfig>,
-) -> impl IntoResponse {
-    let sess = match require_mutation_session(&headers, &engine) {
-        Ok(s) => s,
-        Err(err) => return err.into_response(),
-    };
-    if !sess.role.can_manage_accounts_and_users() {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({
-                "ok": false,
-                "error": "RBAC Denied: only SuperAdmin may probe or modify database endpoints"
-            })),
-        )
-            .into_response();
-    }
-
-    let resolved = engine.resolve_candidate_database_config(payload);
-    let raw_url_for_err = resolved.url.clone();
-    let db = engine.db.clone();
-    match tokio::task::spawn_blocking(move || db.probe_candidate(&resolved)).await {
-        Ok(Ok(report)) => Json(json!({
-            "ok": true,
-            "probe": report,
-            "message": report.message.clone(),
-        }))
-        .into_response(),
-        Ok(Err(err)) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "ok": false,
-                "error": crate::config::format_database_error(&err, &raw_url_for_err),
-            })),
-        )
-            .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "ok": false, "error": err.to_string() })),
-        )
-            .into_response(),
-    }
-}
-
-pub async fn update_database_config(
-    headers: HeaderMap,
-    State(engine): State<ArbitrageEngine>,
-    Json(payload): Json<crate::config::DatabaseConfig>,
-) -> impl IntoResponse {
-    let sess = match require_mutation_session(&headers, &engine) {
-        Ok(s) => s,
-        Err(err) => return err.into_response(),
-    };
-    if !sess.role.can_manage_accounts_and_users() {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({
-                "ok": false,
-                "error": "RBAC Denied: only SuperAdmin may reconfigure persistence database"
-            })),
-        )
-            .into_response();
-    }
-
-    let raw_url_for_err = engine
-        .resolve_candidate_database_config(payload.clone())
-        .url;
-    let eng_clone = engine.clone();
-    let actor = sess.username.clone();
-    match tokio::task::spawn_blocking(move || eng_clone.hot_switch_database(&actor, payload)).await
-    {
-        Ok(Ok(status)) => Json(json!({
-            "ok": true,
-            "version": engine.config_mgr.version(),
-            "status": status,
-            "config": engine.config_mgr.get_sanitized(),
-            "message": format!(
-                "Database switched to {:?} ({}) and governance state synchronized",
-                status.active_driver, status.endpoint_masked
-            ),
-        }))
-        .into_response(),
-        Ok(Err(err)) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "ok": false,
-                "error": crate::config::format_database_error(&err, &raw_url_for_err),
-            })),
-        )
-            .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "ok": false, "error": err.to_string() })),
-        )
-            .into_response(),
-    }
+    Json(json!({
+        "ok": true,
+        "status": engine.db.lightweight_status_snapshot(&db_cfg),
+    }))
+    .into_response()
 }
 
 pub async fn update_strategies_config(
@@ -415,14 +311,15 @@ pub async fn update_exchanges_config(
     }
 
     let summary = format!(
-        "Updated gateways & modes: exec={:?}, feed={:?}, symbols={}, binance={}, okx={}, bybit={}, astralx={}",
+        "Updated gateways & modes: exec={:?}, feed={:?}, symbols={}, binance={}, okx={}, bybit={}, astralx={}, hotcoin={}",
         payload.execution_mode,
         payload.feed_mode,
         cleaned_symbols.len(),
         payload.exchanges.binance.enabled,
         payload.exchanges.okx.enabled,
         payload.exchanges.bybit.enabled,
-        payload.exchanges.astralx.enabled
+        payload.exchanges.astralx.enabled,
+        payload.exchanges.hotcoin.enabled
     );
 
     match engine
@@ -897,11 +794,12 @@ pub async fn update_credentials(
         format!("Cleared API credentials for {}", ex)
     } else {
         format!(
-            "Updated exchange API credentials (configured: binance={}, okx={}, bybit={}, astralx={})",
+            "Updated exchange API credentials (configured: binance={}, okx={}, bybit={}, astralx={}, hotcoin={})",
             status.binance_configured,
             status.okx_configured,
             status.bybit_configured,
-            status.astralx_configured
+            status.astralx_configured,
+            status.hotcoin_configured
         )
     };
 

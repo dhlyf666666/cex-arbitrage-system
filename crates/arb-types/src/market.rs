@@ -11,14 +11,16 @@ pub enum ExchangeId {
     Okx,
     Bybit,
     Astralx,
+    Hotcoin,
 }
 
 impl ExchangeId {
-    pub const ALL: [ExchangeId; 4] = [
+    pub const ALL: [ExchangeId; 5] = [
         ExchangeId::Binance,
         ExchangeId::Okx,
         ExchangeId::Bybit,
         ExchangeId::Astralx,
+        ExchangeId::Hotcoin,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -27,6 +29,7 @@ impl ExchangeId {
             ExchangeId::Okx => "okx",
             ExchangeId::Bybit => "bybit",
             ExchangeId::Astralx => "astralx",
+            ExchangeId::Hotcoin => "hotcoin",
         }
     }
 
@@ -36,6 +39,7 @@ impl ExchangeId {
             ExchangeId::Okx => "OKX",
             ExchangeId::Bybit => "Bybit",
             ExchangeId::Astralx => "AstralX",
+            ExchangeId::Hotcoin => "Hotcoin",
         }
     }
 }
@@ -328,6 +332,12 @@ pub fn to_exchange_symbol(
         (ExchangeId::Bybit, _) => format!("{}{}", base, quote),
         (ExchangeId::Astralx, InstrumentType::Spot) => format!("{}{}", base, quote),
         (ExchangeId::Astralx, InstrumentType::Perp) => format!("{}{}_PERP", base, quote),
+        (ExchangeId::Hotcoin, InstrumentType::Spot) => {
+            format!("{}_{}", base.to_lowercase(), quote.to_lowercase())
+        }
+        (ExchangeId::Hotcoin, InstrumentType::Perp) => {
+            format!("{}{}", base.to_lowercase(), quote.to_lowercase())
+        }
     }
 }
 
@@ -341,7 +351,12 @@ pub fn normalize_exchange_symbol(raw: &str, known_symbols: &[String]) -> Option<
     for sym in known_symbols {
         let compact = sym.replace('/', "");
         let dashed = sym.replace('/', "-");
-        if stripped == compact || stripped == dashed || stripped == sym.as_str() {
+        let underscored = sym.replace('/', "_");
+        if stripped == compact
+            || stripped == dashed
+            || stripped == underscored
+            || stripped == sym.as_str()
+        {
             return Some(sym.clone());
         }
     }

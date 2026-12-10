@@ -194,6 +194,12 @@ pub async fn run_market_simulator(
                         {
                             *offset -= 27.0;
                         }
+                        if tick_count.is_multiple_of(47)
+                            && ex == ExchangeId::Hotcoin
+                            && sym == "BTC/USDT"
+                        {
+                            *offset += if rng.gen_bool(0.5) { 29.0 } else { -29.0 };
+                        }
 
                         let mut forced_override = false;
                         let mut applied_offset_bps = *offset;

@@ -419,13 +419,6 @@ impl RbacManager {
         }
     }
 
-    pub fn flush_all_to_db(&self) {
-        let snapshot: Vec<RbacUser> = self.users.read().values().cloned().collect();
-        for u in &snapshot {
-            self.persist_user(u);
-        }
-    }
-
     fn generate_session_token() -> String {
         let mut entropy = [0u8; 16];
         rand::thread_rng().fill_bytes(&mut entropy);

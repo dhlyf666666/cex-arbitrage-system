@@ -60,6 +60,16 @@ pub struct ExchangeAccount {
     pub last_rtt_ms: Option<u64>,
     pub last_health_status: String,
     pub withdraw_permission_warning: bool,
+    #[serde(default)]
+    pub recommended_region: String,
+    #[serde(default)]
+    pub server_timezone: String,
+    #[serde(default)]
+    pub server_utc_offset: String,
+    #[serde(default)]
+    pub detected_edge_pop: String,
+    #[serde(default)]
+    pub region_detect_source: String,
 }
 
 /// Internal database storage model that preserves AES-256-GCM `enc:v1:...` ciphertexts at rest
@@ -95,6 +105,16 @@ struct PersistedExchangeAccount {
     last_health_status: String,
     #[serde(default)]
     withdraw_permission_warning: bool,
+    #[serde(default)]
+    recommended_region: String,
+    #[serde(default)]
+    server_timezone: String,
+    #[serde(default)]
+    server_utc_offset: String,
+    #[serde(default)]
+    detected_edge_pop: String,
+    #[serde(default)]
+    region_detect_source: String,
 }
 
 impl From<&ExchangeAccount> for PersistedExchangeAccount {
@@ -122,13 +142,18 @@ impl From<&ExchangeAccount> for PersistedExchangeAccount {
             last_rtt_ms: a.last_rtt_ms,
             last_health_status: a.last_health_status.clone(),
             withdraw_permission_warning: a.withdraw_permission_warning,
+            recommended_region: a.recommended_region.clone(),
+            server_timezone: a.server_timezone.clone(),
+            server_utc_offset: a.server_utc_offset.clone(),
+            detected_edge_pop: a.detected_edge_pop.clone(),
+            region_detect_source: a.region_detect_source.clone(),
         }
     }
 }
 
 impl From<PersistedExchangeAccount> for ExchangeAccount {
     fn from(a: PersistedExchangeAccount) -> Self {
-        Self {
+        let mut acc = Self {
             account_id: a.account_id,
             label: a.label,
             exchange: a.exchange,
@@ -151,7 +176,14 @@ impl From<PersistedExchangeAccount> for ExchangeAccount {
             last_rtt_ms: a.last_rtt_ms,
             last_health_status: a.last_health_status,
             withdraw_permission_warning: a.withdraw_permission_warning,
-        }
+            recommended_region: a.recommended_region,
+            server_timezone: a.server_timezone,
+            server_utc_offset: a.server_utc_offset,
+            detected_edge_pop: a.detected_edge_pop,
+            region_detect_source: a.region_detect_source,
+        };
+        acc.ensure_region_populated();
+        acc
     }
 }
 
@@ -173,8 +205,151 @@ impl ExchangeAccount {
             }
             (ExchangeId::Bybit, _) => "https://api.bybit.com",
             (ExchangeId::Astralx, _) => "https://www.astralx.com",
+            (ExchangeId::Hotcoin, _) => "https://api.hotcoinfin.com",
         }
     }
+
+    /// 当推荐地区与服务器时区尚未填充（例如反序列化旧版历史记录）时，按交易所撮合核心机房基线自动补全。
+    pub fn ensure_region_populated(&mut self) {
+        if !self.recommended_region.is_empty() && !self.server_timezone.is_empty() {
+            return;
+        }
+        let (region, tz, offset) = default_exchange_region_profile(self.exchange);
+        self.recommended_region = region.to_string();
+        self.server_timezone = tz.to_string();
+        self.server_utc_offset = offset.to_string();
+        if self.region_detect_source.is_empty() {
+            self.region_detect_source = "topology_auto".to_string();
+        }
+    }
+}
+
+/// 返回各交易所撮合引擎核心机房所在的标准云区域代码、IANA 时区与 UTC 偏移量。
+pub fn default_exchange_region_profile(
+    exchange: ExchangeId,
+) -> (&'static str, &'static str, &'static str) {
+    match exchange {
+        ExchangeId::Binance => ("ap-northeast-1", "Asia/Tokyo", "UTC+9"),
+        ExchangeId::Okx => ("ap-east-1", "Asia/Hong_Kong", "UTC+8"),
+        ExchangeId::Bybit => ("ap-southeast-1", "Asia/Singapore", "UTC+8"),
+        ExchangeId::Astralx => ("ap-east-1", "Asia/Hong_Kong", "UTC+8"),
+        ExchangeId::Hotcoin => ("ap-southeast-1", "Asia/Singapore", "UTC+8"),
+    }
+}
+
+/// 将云厂商标准区域代码映射为 `(云区域代码, IANA 时区, UTC 偏移)`。
+pub fn region_timezone_from_cloud_region(
+    region: &str,
+) -> Option<(&'static str, &'static str, &'static str)> {
+    match region.trim().to_lowercase().as_str() {
+        "ap-northeast-1" | "ap-northeast-3" => Some(("ap-northeast-1", "Asia/Tokyo", "UTC+9")),
+        "ap-northeast-2" => Some(("ap-northeast-2", "Asia/Seoul", "UTC+9")),
+        "ap-east-1" => Some(("ap-east-1", "Asia/Hong_Kong", "UTC+8")),
+        "ap-east-2" => Some(("ap-east-2", "Asia/Taipei", "UTC+8")),
+        "ap-southeast-1" => Some(("ap-southeast-1", "Asia/Singapore", "UTC+8")),
+        "eu-central-1" => Some(("eu-central-1", "Europe/Berlin", "UTC+1")),
+        "eu-west-1" | "eu-west-2" => Some(("eu-west-2", "Europe/London", "UTC+0")),
+        "us-east-1" | "us-east-2" => Some(("us-east-1", "America/New_York", "UTC-5")),
+        "us-west-1" | "us-west-2" => Some(("us-west-1", "America/Los_Angeles", "UTC-8")),
+        _ => None,
+    }
+}
+
+/// 将 HTTP 响应头（CloudFront / Cloudflare / Fastly）中的 3 位 IATA 机场 POP 代码映射为云区域与标准时区。
+pub fn region_timezone_from_iata_pop(
+    pop: &str,
+) -> Option<(&'static str, &'static str, &'static str)> {
+    match pop.trim().to_uppercase().as_str() {
+        "NRT" | "HND" | "KIX" => Some(("ap-northeast-1", "Asia/Tokyo", "UTC+9")),
+        "ICN" | "GMP" => Some(("ap-northeast-2", "Asia/Seoul", "UTC+9")),
+        "HKG" => Some(("ap-east-1", "Asia/Hong_Kong", "UTC+8")),
+        "TPE" => Some(("ap-east-2", "Asia/Taipei", "UTC+8")),
+        "SIN" | "KUL" => Some(("ap-southeast-1", "Asia/Singapore", "UTC+8")),
+        "FRA" | "MUC" | "AMS" => Some(("eu-central-1", "Europe/Berlin", "UTC+1")),
+        "LHR" | "DUB" => Some(("eu-west-2", "Europe/London", "UTC+0")),
+        "IAD" | "EWR" | "JFK" | "BOS" | "ORD" | "ATL" => {
+            Some(("us-east-1", "America/New_York", "UTC-5"))
+        }
+        "SJC" | "SFO" | "LAX" | "SEA" | "PDX" => {
+            Some(("us-west-1", "America/Los_Angeles", "UTC-8"))
+        }
+        _ => None,
+    }
+}
+
+/// 从交易所 HTTP 响应头提取 3 位大写 IATA 接入机房代码（支持 `x-amz-cf-pop`、`cf-ray` 与 `x-served-by`）。
+pub fn extract_edge_pop_from_headers(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    if let Some(cf_pop) = headers.get("x-amz-cf-pop").and_then(|v| v.to_str().ok()) {
+        let prefix: String = cf_pop
+            .trim()
+            .chars()
+            .take(3)
+            .filter(|c| c.is_ascii_alphabetic())
+            .collect();
+        if prefix.len() == 3 {
+            return Some(prefix.to_uppercase());
+        }
+    }
+    for key in ["cf-ray", "x-served-by"] {
+        if let Some(val) = headers.get(key).and_then(|v| v.to_str().ok()) {
+            if let Some(tail) = val.trim().rsplit('-').next() {
+                let code: String = tail
+                    .chars()
+                    .take(3)
+                    .filter(|c| c.is_ascii_alphabetic())
+                    .collect();
+                if code.len() == 3 {
+                    return Some(code.to_uppercase());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 综合多区域节点实测最低 RTT、HTTP 机房 POP 响应头与交易所撮合核心拓扑，计算推荐部署地区与服务器时区。
+fn resolve_detected_region(
+    exchange: ExchangeId,
+    fleet_hint: Option<(&str, &str, u64)>,
+    edge_pop: Option<&str>,
+    rtt_ms: Option<u64>,
+) -> (String, String, String, String, String) {
+    if let Some((worker_region, worker_id, worker_rtt)) = fleet_hint {
+        if let Some((reg, tz, off)) = region_timezone_from_cloud_region(worker_region) {
+            return (
+                reg.to_string(),
+                tz.to_string(),
+                off.to_string(),
+                format!("{} ({}ms)", worker_id, worker_rtt),
+                "fleet_rtt".to_string(),
+            );
+        }
+    }
+    if let Some(pop) = edge_pop {
+        let is_colocated_or_dynamic = rtt_ms.is_some_and(|ms| ms <= 12)
+            || matches!(exchange, ExchangeId::Astralx | ExchangeId::Hotcoin);
+        let (reg, tz, off) = if is_colocated_or_dynamic {
+            region_timezone_from_iata_pop(pop)
+                .unwrap_or_else(|| default_exchange_region_profile(exchange))
+        } else {
+            default_exchange_region_profile(exchange)
+        };
+        return (
+            reg.to_string(),
+            tz.to_string(),
+            off.to_string(),
+            format!("POP:{}", pop),
+            "http_probe".to_string(),
+        );
+    }
+    let (reg, tz, off) = default_exchange_region_profile(exchange);
+    (
+        reg.to_string(),
+        tz.to_string(),
+        off.to_string(),
+        String::new(),
+        "topology_auto".to_string(),
+    )
 }
 
 /// Token-bucket rate limiter protecting an ExchangeAccount from HTTP 429/418 IP bans,
@@ -248,6 +423,11 @@ pub struct AccountDiagnosticsReport {
     pub clock_sync_healthy: bool,
     pub credentials_configured: bool,
     pub margin_mode: AccountMarginMode,
+    pub recommended_region: String,
+    pub server_timezone: String,
+    pub server_utc_offset: String,
+    pub detected_edge_pop: String,
+    pub region_detect_source: String,
     pub diagnostic_notes: String,
 }
 
@@ -306,8 +486,63 @@ impl AccountRegistry {
         if loaded_count == 0 {
             reg.seed_defaults();
             reg.flush_all_to_db();
+        } else {
+            reg.ensure_hotcoin_default_seeded();
         }
         reg
+    }
+
+    /// 当从既有持久化数据库加载账户且尚未包含任何 Hotcoin 账户时，自动补种默认模拟盘账户以便开箱即用。
+    fn ensure_hotcoin_default_seeded(&self) {
+        let has_hotcoin = self
+            .accounts
+            .read()
+            .values()
+            .any(|a| a.exchange == ExchangeId::Hotcoin);
+        if has_hotcoin {
+            return;
+        }
+        let default_hotcoin = Self::default_hotcoin_account();
+        self.limiters.lock().insert(
+            default_hotcoin.account_id.clone(),
+            AccountRateLimiter::new(default_hotcoin.max_orders_per_sec),
+        );
+        self.accounts
+            .write()
+            .insert(default_hotcoin.account_id.clone(), default_hotcoin.clone());
+        self.persist_account(&default_hotcoin);
+    }
+
+    fn default_hotcoin_account() -> ExchangeAccount {
+        ExchangeAccount {
+            account_id: "hotcoin-main".to_string(),
+            label: "Hotcoin Global Master".to_string(),
+            exchange: ExchangeId::Hotcoin,
+            enabled: true,
+            environment: AccountEnvironment::LocalPaper,
+            margin_mode: AccountMarginMode::ClassicSplit,
+            vip_tier: "VIP0 (API V1/Perp)".to_string(),
+            spot_maker_bps: dec!(10.00),
+            spot_taker_bps: dec!(20.00),
+            perp_maker_bps: dec!(2.00),
+            perp_taker_bps: dec!(6.00),
+            platform_token_fee_discount: false,
+            max_orders_per_sec: 15,
+            rest_weight_per_min: 900,
+            api_key_masked: String::new(),
+            encrypted_api_key: String::new(),
+            encrypted_api_secret: String::new(),
+            encrypted_passphrase: String::new(),
+            clock_offset_ms: 0,
+            last_rtt_ms: Some(16),
+            last_health_status: "READY (PAPER)".to_string(),
+            withdraw_permission_warning: false,
+            recommended_region: "ap-southeast-1".to_string(),
+            server_timezone: "Asia/Singapore".to_string(),
+            server_utc_offset: "UTC+8".to_string(),
+            detected_edge_pop: String::new(),
+            region_detect_source: "topology_auto".to_string(),
+        }
     }
 
     fn persist_account(&self, acc: &ExchangeAccount) {
@@ -356,6 +591,11 @@ impl AccountRegistry {
                 last_rtt_ms: Some(12),
                 last_health_status: "READY (PAPER)".to_string(),
                 withdraw_permission_warning: false,
+                recommended_region: "ap-northeast-1".to_string(),
+                server_timezone: "Asia/Tokyo".to_string(),
+                server_utc_offset: "UTC+9".to_string(),
+                detected_edge_pop: String::new(),
+                region_detect_source: "topology_auto".to_string(),
             },
             ExchangeAccount {
                 account_id: "okx-uta-01".to_string(),
@@ -380,6 +620,11 @@ impl AccountRegistry {
                 last_rtt_ms: Some(15),
                 last_health_status: "READY (UTA PAPER)".to_string(),
                 withdraw_permission_warning: false,
+                recommended_region: "ap-east-1".to_string(),
+                server_timezone: "Asia/Hong_Kong".to_string(),
+                server_utc_offset: "UTC+8".to_string(),
+                detected_edge_pop: String::new(),
+                region_detect_source: "topology_auto".to_string(),
             },
             ExchangeAccount {
                 account_id: "bybit-uta-01".to_string(),
@@ -404,6 +649,11 @@ impl AccountRegistry {
                 last_rtt_ms: Some(18),
                 last_health_status: "READY (UTA PAPER)".to_string(),
                 withdraw_permission_warning: false,
+                recommended_region: "ap-southeast-1".to_string(),
+                server_timezone: "Asia/Singapore".to_string(),
+                server_utc_offset: "UTC+8".to_string(),
+                detected_edge_pop: String::new(),
+                region_detect_source: "topology_auto".to_string(),
             },
             ExchangeAccount {
                 account_id: "astralx-main".to_string(),
@@ -428,7 +678,13 @@ impl AccountRegistry {
                 last_rtt_ms: Some(14),
                 last_health_status: "READY (PAPER)".to_string(),
                 withdraw_permission_warning: false,
+                recommended_region: "ap-east-1".to_string(),
+                server_timezone: "Asia/Hong_Kong".to_string(),
+                server_utc_offset: "UTC+8".to_string(),
+                detected_edge_pop: String::new(),
+                region_detect_source: "topology_auto".to_string(),
             },
+            Self::default_hotcoin_account(),
         ];
 
         let mut acc_guard = self.accounts.write();
@@ -520,6 +776,25 @@ impl AccountRegistry {
             );
         }
 
+        let same_exchange = existing.as_ref().is_some_and(|e| e.exchange == payload.exchange);
+        let (def_reg, def_tz, def_off) = default_exchange_region_profile(payload.exchange);
+        let (rec_reg, srv_tz, srv_off, edge_pop, detect_src) = match existing.as_ref() {
+            Some(prev) if same_exchange && !prev.recommended_region.is_empty() => (
+                prev.recommended_region.clone(),
+                prev.server_timezone.clone(),
+                prev.server_utc_offset.clone(),
+                prev.detected_edge_pop.clone(),
+                prev.region_detect_source.clone(),
+            ),
+            _ => (
+                def_reg.to_string(),
+                def_tz.to_string(),
+                def_off.to_string(),
+                String::new(),
+                "topology_auto".to_string(),
+            ),
+        };
+
         let updated = ExchangeAccount {
             account_id: id.clone(),
             label: payload.label,
@@ -543,6 +818,11 @@ impl AccountRegistry {
             last_rtt_ms: existing.as_ref().and_then(|e| e.last_rtt_ms),
             last_health_status: format!("READY ({:?})", payload.environment),
             withdraw_permission_warning: false,
+            recommended_region: rec_reg,
+            server_timezone: srv_tz,
+            server_utc_offset: srv_off,
+            detected_edge_pop: edge_pop,
+            region_detect_source: detect_src,
         };
 
         self.limiters.lock().insert(
@@ -587,8 +867,17 @@ impl AccountRegistry {
         ))
     }
 
-    /// Probes the exchange's public server-time endpoint to calibrate NTP clock offset and measure RTT.
+    /// 探测交易所公开时间端点以校准时钟偏移、测量网络 RTT，并自动检测交易所服务器所在时区与推荐部署地区。
     pub async fn run_diagnostics(&self, account_id: &str) -> Result<AccountDiagnosticsReport> {
+        self.run_diagnostics_with_fleet(account_id, None).await
+    }
+
+    /// 结合可选的集群多节点实测最低延迟线索与 HTTP 响应头 POP 探测，校准账户时钟并更新推荐地区与时区。
+    pub async fn run_diagnostics_with_fleet(
+        &self,
+        account_id: &str,
+        fleet_hint: Option<(String, String, u64)>,
+    ) -> Result<AccountDiagnosticsReport> {
         let acc = self
             .get(account_id)
             .ok_or_else(|| anyhow::anyhow!("Account '{}' not found", account_id))?;
@@ -598,6 +887,7 @@ impl AccountRegistry {
             ExchangeId::Okx => format!("{}/api/v5/public/time", acc.effective_spot_rest_url()),
             ExchangeId::Bybit => format!("{}/v5/market/time", acc.effective_spot_rest_url()),
             ExchangeId::Astralx => format!("{}/openapi/time", acc.effective_spot_rest_url()),
+            ExchangeId::Hotcoin => format!("{}/v1/common/timestamp", acc.effective_spot_rest_url()),
         };
 
         let start = Instant::now();
@@ -606,51 +896,61 @@ impl AccountRegistry {
         let rtt_ms = start.elapsed().as_millis() as u64;
         let local_mid = local_before + (rtt_ms as i64 / 2);
 
-        let (reachable, server_ts_opt, note) = match resp {
+        let (reachable, server_ts_opt, edge_pop, note) = match resp {
             Ok(r) if r.status().is_success() => {
+                let pop = extract_edge_pop_from_headers(r.headers());
                 let val: serde_json::Value = r.json().await.unwrap_or_default();
-                let srv_ms = match acc.exchange {
-                    ExchangeId::Binance => val["serverTime"].as_i64(),
-                    ExchangeId::Okx => val["data"][0]["ts"]
-                        .as_str()
-                        .and_then(|s| s.parse::<i64>().ok()),
-                    ExchangeId::Bybit => val["time"].as_i64(),
-                    ExchangeId::Astralx => val["serverTime"]
-                        .as_i64()
-                        .or_else(|| val["data"]["serverTime"].as_i64()),
-                };
+                let srv_ms = parse_exchange_server_time_ms(acc.exchange, &val);
                 (
                     true,
                     srv_ms,
+                    pop,
                     format!(
-                        "REST endpoint reachable ({}ms RTT); server clock offset auto-calibrated",
+                        "REST endpoint reachable ({}ms RTT); server clock & region auto-detected",
                         rtt_ms
                     ),
                 )
             }
-            Ok(r) => (
-                false,
-                None,
-                format!(
-                    "HTTP {} returned from {} (region restriction or testnet maintenance; WS/Paper operational)",
-                    r.status(),
-                    time_url
-                ),
-            ),
-            Err(e) => (false, None, format!("Connection error: {}", e)),
+            Ok(r) => {
+                let pop = extract_edge_pop_from_headers(r.headers());
+                (
+                    false,
+                    None,
+                    pop,
+                    format!(
+                        "HTTP {} returned from {} (WS/Paper operational)",
+                        r.status(),
+                        time_url
+                    ),
+                )
+            }
+            Err(e) => (false, None, None, format!("Connection error: {}", e)),
         };
 
         let offset_ms = server_ts_opt.map_or(0, |srv| srv - local_mid);
-        let clock_ok = offset_ms.abs() < 1000;
+        let hint_ref = fleet_hint
+            .as_ref()
+            .map(|(reg, nid, rtt)| (reg.as_str(), nid.as_str(), *rtt));
+        let (rec_reg, srv_tz, srv_off, pop_detail, detect_src) = resolve_detected_region(
+            acc.exchange,
+            hint_ref,
+            edge_pop.as_deref(),
+            reachable.then_some(rtt_ms),
+        );
 
         if let Some(slot) = self.accounts.write().get_mut(account_id) {
             slot.clock_offset_ms = offset_ms;
-            slot.last_rtt_ms = Some(rtt_ms);
-            slot.last_health_status = if reachable {
-                format!("ONLINE ({}ms, drift {:+}ms)", rtt_ms, offset_ms)
-            } else {
-                "WS_ONLY / PAPER".to_string()
-            };
+            if reachable {
+                slot.last_rtt_ms = Some(rtt_ms);
+                slot.last_health_status = format!("ONLINE ({}ms, drift {:+}ms)", rtt_ms, offset_ms);
+            } else if slot.environment != AccountEnvironment::LocalPaper {
+                slot.last_health_status = "WS_ONLY / PAPER".to_string();
+            }
+            slot.recommended_region = rec_reg.clone();
+            slot.server_timezone = srv_tz.clone();
+            slot.server_utc_offset = srv_off.clone();
+            slot.detected_edge_pop = pop_detail.clone();
+            slot.region_detect_source = detect_src.clone();
         }
 
         Ok(AccountDiagnosticsReport {
@@ -659,11 +959,41 @@ impl AccountRegistry {
             reachable,
             rtt_ms,
             server_clock_offset_ms: offset_ms,
-            clock_sync_healthy: clock_ok,
+            clock_sync_healthy: offset_ms.abs() < 1000,
             credentials_configured: acc.has_api_credentials(),
             margin_mode: acc.margin_mode,
+            recommended_region: rec_reg,
+            server_timezone: srv_tz,
+            server_utc_offset: srv_off,
+            detected_edge_pop: pop_detail,
+            region_detect_source: detect_src,
             diagnostic_notes: note,
         })
+    }
+}
+
+/// 从各交易所时间接口 JSON 响应中提取毫秒级服务器时间戳。
+fn parse_exchange_server_time_ms(exchange: ExchangeId, val: &serde_json::Value) -> Option<i64> {
+    match exchange {
+        ExchangeId::Binance => val["serverTime"].as_i64(),
+        ExchangeId::Okx => val["data"][0]["ts"]
+            .as_str()
+            .and_then(|s| s.parse::<i64>().ok()),
+        ExchangeId::Bybit => val["time"]
+            .as_i64()
+            .or_else(|| {
+                val["result"]["timeSecond"]
+                    .as_str()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .map(|sec| sec * 1000)
+            }),
+        ExchangeId::Astralx => val["serverTime"]
+            .as_i64()
+            .or_else(|| val["data"]["serverTime"].as_i64()),
+        ExchangeId::Hotcoin => val["data"]
+            .as_i64()
+            .or_else(|| val["data"].as_str().and_then(|s| s.parse::<i64>().ok()))
+            .or_else(|| val["time"].as_i64()),
     }
 }
 

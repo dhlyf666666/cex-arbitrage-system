@@ -28,14 +28,14 @@ pub enum FeedMode {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DatabaseDriver {
-    /// Cloud or self-hosted PostgreSQL (Default: Aiven, Supabase, Neon, AWS/Alibaba RDS)
-    #[default]
+    /// Cloud or self-hosted PostgreSQL (Aiven, Supabase, Neon, AWS/Alibaba RDS)
     #[serde(alias = "pg", alias = "postgresql")]
     Postgres,
     /// Cloud or self-hosted MySQL 8.x / TiDB Cloud Serverless / MariaDB
     #[serde(alias = "mariadb", alias = "tidb")]
     Mysql,
-    /// Embedded local SQLite WAL file (`data/arbitrage.db`)
+    /// Embedded local SQLite WAL file (`data/arbitrage.db`, default when no DB env vars are set)
+    #[default]
     Sqlite,
 }
 
@@ -90,7 +90,7 @@ pub struct DatabaseConfig {
 impl Default for DatabaseConfig {
     fn default() -> Self {
         Self {
-            driver: DatabaseDriver::Postgres,
+            driver: DatabaseDriver::Sqlite,
             url: String::new(),
             max_connections: 10,
             min_connections: 1,
@@ -100,7 +100,146 @@ impl Default for DatabaseConfig {
     }
 }
 
+/// 按候选环境变量名顺序读取第一个非空值。
+fn first_non_empty_var<F>(get_var: &F, keys: &[&str]) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    for key in keys {
+        if let Some(val) = get_var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 根据独立环境变量（驱动类型、主机、端口、账号、密码、库名、SSL 模式）安全拼装数据库 DSN，自动对账号密码做 URL 编码。
+fn assemble_dsn_from_discrete_vars<F>(driver: DatabaseDriver, host: &str, get_var: &F) -> String
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let (scheme, default_port, default_db, ssl_param_key) = match driver {
+        DatabaseDriver::Mysql => ("mysql", 3306u16, "arbitrage", "ssl-mode"),
+        _ => ("postgres", 5432u16, "postgres", "sslmode"),
+    };
+    let port = first_non_empty_var(get_var, &["ARB_DB_PORT", "DB_PORT"])
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(default_port);
+    let db_name = first_non_empty_var(
+        get_var,
+        &["ARB_DB_NAME", "ARB_DB_DATABASE", "DB_NAME", "DB_DATABASE"],
+    )
+    .unwrap_or_else(|| default_db.to_string());
+    let user = first_non_empty_var(
+        get_var,
+        &["ARB_DB_USER", "ARB_DB_USERNAME", "DB_USER", "DB_USERNAME"],
+    );
+    let password = first_non_empty_var(
+        get_var,
+        &["ARB_DB_PASSWORD", "ARB_DB_PASS", "DB_PASSWORD", "DB_PASS"],
+    );
+    let ssl_mode = first_non_empty_var(get_var, &["ARB_DB_SSL_MODE", "DB_SSL_MODE"]);
+
+    let base_raw = format!("{}://{}:{}/{}", scheme, host.trim(), port, db_name.trim_start_matches('/'));
+    let Ok(mut parsed) = url::Url::parse(&base_raw) else {
+        return base_raw;
+    };
+    if let Some(ref u) = user {
+        let _ = parsed.set_username(u);
+    }
+    if let Some(ref p) = password {
+        let _ = parsed.set_password(Some(p));
+    }
+    if let Some(ref mode) = ssl_mode {
+        parsed.query_pairs_mut().append_pair(ssl_param_key, mode);
+    }
+    parsed.to_string()
+}
+
 impl DatabaseConfig {
+    /// 从进程环境变量解析数据库配置：支持分离字段（类型/主机/端口/账号/密码/库名/SSL）或完整 URL；未指定任何数据库环境变量时自动退化为本地 SQLite。
+    pub fn from_env() -> Self {
+        Self::from_env_vars(|k| env::var(k).ok())
+    }
+
+    /// 基于给定变量读取闭包解析数据库配置，便于单测无全局副作用地验证各类环境变量组合。
+    pub fn from_env_vars<F>(get_var: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let mut cfg = Self::default();
+        if let Some(max_s) = first_non_empty_var(&get_var, &["ARB_DB_MAX_CONNECTIONS", "DB_MAX_CONNECTIONS"]) {
+            if let Ok(n) = max_s.parse::<u32>() {
+                cfg.max_connections = n.clamp(1, 64);
+            }
+        }
+        if let Some(min_s) = first_non_empty_var(&get_var, &["ARB_DB_MIN_CONNECTIONS", "DB_MIN_CONNECTIONS"]) {
+            if let Ok(n) = min_s.parse::<u32>() {
+                cfg.min_connections = n.clamp(1, cfg.max_connections);
+            }
+        }
+        if let Some(to_s) = first_non_empty_var(&get_var, &["ARB_DB_CONNECT_TIMEOUT_MS", "DB_CONNECT_TIMEOUT_MS"]) {
+            if let Ok(ms) = to_s.parse::<u64>() {
+                cfg.connect_timeout_ms = ms.clamp(500, 60_000);
+            }
+        }
+        if let Some(fb_s) = first_non_empty_var(&get_var, &["ARB_DATABASE_FALLBACK_SQLITE", "ARB_DB_FALLBACK_SQLITE"]) {
+            match fb_s.to_lowercase().as_str() {
+                "false" | "0" | "no" => cfg.fallback_to_sqlite = false,
+                "true" | "1" | "yes" => cfg.fallback_to_sqlite = true,
+                _ => {}
+            }
+        }
+
+        let explicit_drv = first_non_empty_var(
+            &get_var,
+            &["ARB_DB_DRIVER", "ARB_DATABASE_DRIVER", "DB_DRIVER"],
+        )
+        .and_then(|s| DatabaseDriver::parse_flexible(&s));
+
+        if let Some(full_url) = first_non_empty_var(&get_var, &["ARB_DATABASE_URL", "DATABASE_URL"]) {
+            cfg.url = full_url;
+            cfg.driver = explicit_drv.unwrap_or_default();
+            cfg.driver = cfg.effective_driver();
+            return cfg;
+        }
+
+        if explicit_drv == Some(DatabaseDriver::Sqlite) {
+            cfg.driver = DatabaseDriver::Sqlite;
+            return cfg;
+        }
+
+        if let Some(host) = first_non_empty_var(&get_var, &["ARB_DB_HOST", "DB_HOST"]) {
+            let inferred_drv = explicit_drv.unwrap_or_else(|| {
+                let is_mysql_port = first_non_empty_var(&get_var, &["ARB_DB_PORT", "DB_PORT"])
+                    .as_deref()
+                    == Some("3306");
+                if is_mysql_port {
+                    DatabaseDriver::Mysql
+                } else {
+                    DatabaseDriver::Postgres
+                }
+            });
+            cfg.driver = inferred_drv;
+            cfg.url = assemble_dsn_from_discrete_vars(inferred_drv, &host, &get_var);
+            return cfg;
+        }
+
+        // 未提供 URL 且未提供主机地址：若显式要求非兜底(fallback_to_sqlite=false)且指定了云驱动则保留以便启动报错，否则直接退化为本地 SQLite
+        if let Some(drv) = explicit_drv {
+            if !cfg.fallback_to_sqlite {
+                cfg.driver = drv;
+                return cfg;
+            }
+        }
+        cfg.driver = DatabaseDriver::Sqlite;
+        cfg.url.clear();
+        cfg
+    }
+
     /// Resolves effective SQL driver from explicit `driver` setting and URL scheme.
     pub fn effective_driver(&self) -> DatabaseDriver {
         let trimmed = self.url.trim().to_lowercase();
@@ -279,6 +418,20 @@ fn default_astralx_endpoint() -> ExchangeEndpointConfig {
     }
 }
 
+/// 返回 Hotcoin Global 默认网关端点与费率配置（现货 REST `api.hotcoinfin.com` / WS `wss.hotcoinfin.com`，永续 `api-ct.hotcoin.fit` / `wss-ct.hotcoin.fit`）。
+fn default_hotcoin_endpoint() -> ExchangeEndpointConfig {
+    ExchangeEndpointConfig {
+        enabled: true,
+        spot_ws_url: "wss://wss.hotcoinfin.com/trade/multiple".to_string(),
+        perp_ws_url: "wss://wss-ct.hotcoin.fit".to_string(),
+        spot_rest_url: "https://api.hotcoinfin.com".to_string(),
+        perp_rest_url: "https://api-ct.hotcoin.fit".to_string(),
+        maker_fee_bps: dec!(10.0),
+        taker_fee_bps: dec!(20.0),
+        perp_taker_fee_bps: dec!(6.0),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExchangesConfig {
     pub binance: ExchangeEndpointConfig,
@@ -286,6 +439,8 @@ pub struct ExchangesConfig {
     pub bybit: ExchangeEndpointConfig,
     #[serde(default = "default_astralx_endpoint")]
     pub astralx: ExchangeEndpointConfig,
+    #[serde(default = "default_hotcoin_endpoint")]
+    pub hotcoin: ExchangeEndpointConfig,
 }
 
 impl ExchangesConfig {
@@ -295,11 +450,12 @@ impl ExchangesConfig {
             ExchangeId::Okx => &self.okx,
             ExchangeId::Bybit => &self.bybit,
             ExchangeId::Astralx => &self.astralx,
+            ExchangeId::Hotcoin => &self.hotcoin,
         }
     }
 
     pub fn enabled_exchanges(&self) -> Vec<ExchangeId> {
-        let mut out = Vec::with_capacity(4);
+        let mut out = Vec::with_capacity(5);
         if self.binance.enabled {
             out.push(ExchangeId::Binance);
         }
@@ -311,6 +467,9 @@ impl ExchangesConfig {
         }
         if self.astralx.enabled {
             out.push(ExchangeId::Astralx);
+        }
+        if self.hotcoin.enabled {
+            out.push(ExchangeId::Hotcoin);
         }
         out
     }
@@ -565,27 +724,8 @@ impl SystemConfig {
             }
         }
 
-        if let Ok(drv_str) = env::var("ARB_DATABASE_DRIVER").or_else(|_| env::var("DB_DRIVER")) {
-            if let Some(drv) = DatabaseDriver::parse_flexible(&drv_str) {
-                cfg.database.driver = drv;
-            }
-        }
-
-        if let Ok(db_url) = env::var("ARB_DATABASE_URL").or_else(|_| env::var("DATABASE_URL")) {
-            let trimmed = db_url.trim();
-            if !trimmed.is_empty() {
-                cfg.database.url = trimmed.to_string();
-                cfg.database.driver = cfg.database.effective_driver();
-            }
-        }
-
-        if let Ok(fb_str) = env::var("ARB_DATABASE_FALLBACK_SQLITE") {
-            match fb_str.trim().to_lowercase().as_str() {
-                "false" | "0" | "no" => cfg.database.fallback_to_sqlite = false,
-                "true" | "1" | "yes" => cfg.database.fallback_to_sqlite = true,
-                _ => {}
-            }
-        }
+        // 数据库连接完全由环境变量决定（未配置数据库相关环境变量时自动退化为本地 SQLite），忽略 TOML 快照中的历史残留字段
+        cfg.database = DatabaseConfig::from_env();
 
         Ok(cfg)
     }

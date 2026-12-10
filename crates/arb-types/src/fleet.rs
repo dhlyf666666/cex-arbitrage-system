@@ -85,11 +85,44 @@ pub struct StrategyAssignmentLease {
     #[serde(default)]
     pub account_ids: Vec<String>,
     #[serde(default)]
+    pub primary_exchange: Option<ExchangeId>,
+    #[serde(default)]
+    pub target_exchanges: Vec<ExchangeId>,
+    #[serde(default)]
     pub allowed_exchanges: Vec<ExchangeId>,
     pub depth_tier_key: String,
     pub min_net_spread_bps: Decimal,
     pub order_notional_usd: Decimal,
     pub enabled: bool,
+}
+
+/// 校验跨所策略的双腿执行路径是否严格符合「主交易所（基准/对冲） + 套利交易所（目标从盘）」角色分工。
+pub fn cross_exchange_legs_match_roles(
+    archetype_key: &str,
+    opp: &ArbitrageOpportunity,
+    primary_ex: ExchangeId,
+    target_exs: &[ExchangeId],
+) -> bool {
+    if opp.legs.len() < 2 || target_exs.is_empty() {
+        return false;
+    }
+    match archetype_key {
+        "dislocation_wick_sniper" => {
+            let (anchor_ex, target_ex) = if opp.route_key.contains("->hedge-") {
+                (opp.legs[1].exchange, opp.legs[0].exchange)
+            } else {
+                (opp.legs[0].exchange, opp.legs[1].exchange)
+            };
+            anchor_ex == primary_ex && target_exs.contains(&target_ex)
+        }
+        "spatial_taker_taker" | "spatial_maker_taker" | "vip_volume_rebalance_assist" => {
+            let leg0 = opp.legs[0].exchange;
+            let leg1 = opp.legs[1].exchange;
+            (leg0 == primary_ex && target_exs.contains(&leg1))
+                || (leg1 == primary_ex && target_exs.contains(&leg0))
+        }
+        _ => true,
+    }
 }
 
 impl StrategyAssignmentLease {
@@ -122,6 +155,20 @@ impl StrategyAssignmentLease {
         };
         if !sym_matches {
             return false;
+        }
+
+        if let Some(primary_ex) = self.primary_exchange {
+            if !self.target_exchanges.is_empty()
+                && matches!(opp.strategy, StrategyKind::Spatial | StrategyKind::Dislocation)
+                && !cross_exchange_legs_match_roles(
+                    &self.archetype_key,
+                    opp,
+                    primary_ex,
+                    &self.target_exchanges,
+                )
+            {
+                return false;
+            }
         }
 
         if !self.allowed_exchanges.is_empty()
@@ -228,6 +275,8 @@ pub struct WorkerRuntimeConfigSync {
     #[serde(default)]
     pub astralx_spot_taker_bps: Decimal,
     #[serde(default)]
+    pub hotcoin_spot_taker_bps: Decimal,
+    #[serde(default)]
     pub isolated_venues: Vec<ExchangeId>,
     #[serde(default)]
     pub wallet_overrides: Vec<AssetWalletStatus>,
@@ -249,6 +298,10 @@ pub struct WorkerRuntimeConfigSync {
     pub astralx_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub astralx_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hotcoin_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hotcoin_secret: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

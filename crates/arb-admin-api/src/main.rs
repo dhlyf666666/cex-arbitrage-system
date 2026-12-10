@@ -122,6 +122,29 @@ async fn main() -> Result<()> {
         }
     });
 
+    // 后台非阻塞自动检测各交易所账户的服务器时区、推荐部署地区与时钟偏移（首次启动、执行节点上线后及周期性校准）
+    let probe_engine = engine.clone();
+    let mut probe_shutdown = shutdown_rx.clone();
+    let probe_handle = tokio::spawn(async move {
+        probe_engine.auto_detect_all_accounts().await;
+        tokio::select! {
+            _ = probe_shutdown.changed() => return,
+            _ = tokio::time::sleep(Duration::from_millis(3500)) => {
+                probe_engine.auto_detect_all_accounts().await;
+            }
+        }
+        let mut ticker = tokio::time::interval(Duration::from_secs(120));
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                _ = probe_shutdown.changed() => break,
+                _ = ticker.tick() => {
+                    probe_engine.auto_detect_all_accounts().await;
+                }
+            }
+        }
+    });
+
     let admin_addr: SocketAddr = format!("{}:{}", args.host, args.port).parse()?;
     let admin_listener = TcpListener::bind(admin_addr).await?;
     info!(
@@ -139,6 +162,7 @@ async fn main() -> Result<()> {
 
     let _ = watchdog_handle.await;
     let _ = rcu_handle.await;
+    let _ = probe_handle.await;
     for h in feed_handles {
         let _ = h.await;
     }

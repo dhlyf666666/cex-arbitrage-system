@@ -460,6 +460,12 @@ pub async fn upsert_account(
                 ),
                 engine.config_mgr.version(),
             );
+            let bg_engine = engine.clone();
+            let bg_acc_id = acc.account_id.clone();
+            tokio::spawn(async move {
+                let _ = bg_engine.probe_account_region(&bg_acc_id).await;
+                bg_engine.publish_rcu_snapshot();
+            });
             (
                 StatusCode::OK,
                 Json(json!({
@@ -522,16 +528,19 @@ pub async fn diagnose_account(
     if let Err(err) = require_mutation_session(&headers, &engine) {
         return err.into_response();
     }
-    match engine.account_registry.run_diagnostics(&account_id).await {
-        Ok(report) => (
-            StatusCode::OK,
-            Json(json!({
-                "ok": true,
-                "report": report,
-                "accounts": engine.account_registry.list()
-            })),
-        )
-            .into_response(),
+    match engine.probe_account_region(&account_id).await {
+        Ok(report) => {
+            engine.publish_rcu_snapshot();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "report": report,
+                    "accounts": engine.account_registry.list()
+                })),
+            )
+                .into_response()
+        }
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": err.to_string() })),
@@ -787,7 +796,7 @@ pub async fn list_instances(
 pub async fn upsert_instance(
     headers: HeaderMap,
     State(engine): State<ArbitrageEngine>,
-    Json(inst): Json<StrategyInstance>,
+    Json(mut inst): Json<StrategyInstance>,
 ) -> impl IntoResponse {
     let sess = match require_mutation_session(&headers, &engine) {
         Ok(s) => s,
@@ -806,6 +815,14 @@ pub async fn upsert_instance(
                     inst.order_notional_usd, ceiling.ceiling_max_order_usd
                 )
             })),
+        )
+            .into_response();
+    }
+    inst.normalize_account_roles(Some(&engine.account_registry));
+    if let Err(role_err) = inst.validate_account_roles(&engine.account_registry) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": role_err })),
         )
             .into_response();
     }
@@ -918,6 +935,8 @@ pub async fn instantiate_preset(
             .filter(|a| a.enabled)
             .map(|a| a.account_id)
             .collect(),
+        primary_account_id: None,
+        target_account_ids: Vec::new(),
         depth_tier: tpl.recommended_depth,
         min_net_spread_bps: tpl.min_net_spread_bps,
         order_notional_usd: tpl.default_notional_usd,

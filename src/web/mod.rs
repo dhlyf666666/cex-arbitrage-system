@@ -282,19 +282,11 @@ pub fn build_router(engine: ArbitrageEngine) -> Router {
             "/api/admin/cluster/benchmark",
             post(enterprise::run_cluster_stress_benchmark),
         )
-        // Core System Config, Cloud Database Persistence, Vault, Positions, Alerts & Audit Trail
+        // Core System Config, Read-Only Storage Status, Vault, Positions, Alerts & Audit Trail
         .route("/api/admin/config", get(admin::get_admin_config))
         .route(
             "/api/admin/database/status",
             get(admin::get_database_status),
-        )
-        .route(
-            "/api/admin/database/test",
-            post(admin::test_database_connection),
-        )
-        .route(
-            "/api/admin/database/config",
-            put(admin::update_database_config),
         )
         .route(
             "/api/admin/config/strategies",

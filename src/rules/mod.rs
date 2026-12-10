@@ -135,6 +135,40 @@ pub enum StrategyArchetype {
     DislocationWickSniper,
 }
 
+impl StrategyArchetype {
+    /// 判断该策略模型是否为需要区分「主交易所（基准/对冲） + 套利交易所（目标从盘）」的跨所双边策略。
+    pub fn is_cross_exchange(self) -> bool {
+        matches!(
+            self,
+            Self::SpatialTakerTaker
+                | Self::SpatialMakerTaker
+                | Self::VipVolumeRebalanceAssist
+                | Self::DislocationWickSniper
+        )
+    }
+
+    /// 返回与前端及分布式租约协议一致的策略模型蛇形键名。
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::SpatialTakerTaker => "spatial_taker_taker",
+            Self::SpatialMakerTaker => "spatial_maker_taker",
+            Self::DerivativesFundingLifecycle => "derivatives_funding_lifecycle",
+            Self::AutoGraphTriangular => "auto_graph_triangular",
+            Self::VipVolumeRebalanceAssist => "vip_volume_rebalance_assist",
+            Self::DislocationWickSniper => "dislocation_wick_sniper",
+        }
+    }
+}
+
+fn exchange_anchor_rank(ex: ExchangeId) -> u8 {
+    match ex {
+        ExchangeId::Binance => 0,
+        ExchangeId::Okx => 1,
+        ExchangeId::Bybit => 2,
+        ExchangeId::Astralx | ExchangeId::Hotcoin => 3,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InstanceLifecycleStage {
@@ -157,6 +191,12 @@ pub struct StrategyInstance {
     pub allocated_capital_usd: Decimal,
     pub symbols: Vec<String>,
     pub account_ids: Vec<String>,
+    /// 跨所策略的主交易所账户（定价基准与对冲流动性兜底盘，如 `bn-main`）
+    #[serde(default)]
+    pub primary_account_id: Option<String>,
+    /// 跨所策略的套利目标交易所账户列表（价差捕捉、被动挂单或插针狙击从盘，如 `["astralx-main"]`）
+    #[serde(default)]
+    pub target_account_ids: Vec<String>,
     pub depth_tier: DepthTier,
     pub min_net_spread_bps: Decimal,
     pub order_notional_usd: Decimal,
@@ -184,20 +224,178 @@ impl StrategyInstance {
             Some(ExchangeId::Bybit)
         } else if lower.starts_with("ast") || lower.contains("astralx") {
             Some(ExchangeId::Astralx)
+        } else if lower.starts_with("hot") || lower.contains("hotcoin") {
+            Some(ExchangeId::Hotcoin)
         } else {
             None
         }
+    }
+
+    fn resolve_account_exchange(
+        acc_id: &str,
+        registry: Option<&AccountRegistry>,
+        require_enabled: bool,
+    ) -> Option<ExchangeId> {
+        match registry {
+            Some(reg) => reg
+                .get(acc_id)
+                .filter(|a| !require_enabled || a.enabled)
+                .map(|a| a.exchange),
+            None => Self::infer_exchange_from_account_id(acc_id),
+        }
+    }
+
+    /// 归一化策略实例的账户角色绑定：跨所策略自动补全或同步 `primary_account_id` + `target_account_ids` 与 `account_ids` 合集；单所策略清空主从字段。
+    pub fn normalize_account_roles(&mut self, registry: Option<&AccountRegistry>) {
+        if !self.archetype.is_cross_exchange() {
+            self.primary_account_id = None;
+            self.target_account_ids.clear();
+            let mut dedup = Vec::new();
+            for id in &self.account_ids {
+                let trimmed = id.trim();
+                if !trimmed.is_empty() && !dedup.iter().any(|x: &String| x == trimmed) {
+                    dedup.push(trimmed.to_string());
+                }
+            }
+            self.account_ids = dedup;
+            return;
+        }
+
+        let explicit_primary = self
+            .primary_account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let primary_opt = explicit_primary.or_else(|| {
+            self.account_ids
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .min_by_key(|acc_id| {
+                    Self::resolve_account_exchange(acc_id, registry, false)
+                        .map_or(99, exchange_anchor_rank)
+                })
+                .map(str::to_string)
+        });
+
+        let raw_targets = if !self.target_account_ids.is_empty() {
+            &self.target_account_ids
+        } else {
+            &self.account_ids
+        };
+
+        let mut targets = Vec::new();
+        for id in raw_targets {
+            let trimmed = id.trim();
+            if trimmed.is_empty() || primary_opt.as_deref() == Some(trimmed) {
+                continue;
+            }
+            if !targets.iter().any(|x: &String| x == trimmed) {
+                targets.push(trimmed.to_string());
+            }
+        }
+
+        let mut all_ids = Vec::new();
+        if let Some(ref p_id) = primary_opt {
+            all_ids.push(p_id.clone());
+        }
+        for t_id in &targets {
+            if !all_ids.contains(t_id) {
+                all_ids.push(t_id.clone());
+            }
+        }
+
+        self.primary_account_id = primary_opt;
+        self.target_account_ids = targets;
+        self.account_ids = all_ids;
+    }
+
+    /// 解析跨所策略当前生效的主交易所 `ExchangeId`。
+    pub fn primary_exchange(&self, registry: Option<&AccountRegistry>) -> Option<ExchangeId> {
+        if !self.archetype.is_cross_exchange() {
+            return None;
+        }
+        let p_id = self
+            .primary_account_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.account_ids
+                    .iter()
+                    .map(String::as_str)
+                    .min_by_key(|id| {
+                        Self::resolve_account_exchange(id, registry, false)
+                            .map_or(99, exchange_anchor_rank)
+                    })
+            })?;
+        Self::resolve_account_exchange(p_id, registry, true)
+    }
+
+    /// 解析跨所策略当前生效的套利目标交易所集合。
+    pub fn target_exchanges(&self, registry: Option<&AccountRegistry>) -> Vec<ExchangeId> {
+        if !self.archetype.is_cross_exchange() {
+            return Vec::new();
+        }
+        let primary_ex = self.primary_exchange(registry);
+        let source_ids: Vec<&str> = if !self.target_account_ids.is_empty() {
+            self.target_account_ids.iter().map(String::as_str).collect()
+        } else {
+            let p_id = self.primary_account_id.as_deref();
+            self.account_ids
+                .iter()
+                .map(String::as_str)
+                .filter(|id| Some(*id) != p_id)
+                .collect()
+        };
+
+        let mut out = Vec::new();
+        for acc_id in source_ids {
+            if let Some(ex) = Self::resolve_account_exchange(acc_id, registry, true) {
+                if Some(ex) != primary_ex && !out.contains(&ex) {
+                    out.push(ex);
+                }
+            }
+        }
+        out
+    }
+
+    /// 校验策略保存时的账户角色合法性：跨所策略必须指定 1 个主交易所账户及至少 1 个不同交易所的套利目标账户。
+    pub fn validate_account_roles(&self, registry: &AccountRegistry) -> Result<(), String> {
+        if !self.archetype.is_cross_exchange() {
+            if self.account_ids.is_empty() {
+                return Err("单所策略请至少勾选 1 个运行交易所账户".to_string());
+            }
+            return Ok(());
+        }
+        let Some(ref p_id) = self.primary_account_id else {
+            return Err("跨所策略必须指定 1 个主交易所账户（定价基准与对冲盘）".to_string());
+        };
+        let Some(p_ex) = Self::resolve_account_exchange(p_id, Some(registry), false) else {
+            return Err(format!("主交易所账户 '{}' 不存在", p_id));
+        };
+        if self.target_account_ids.is_empty() {
+            return Err("跨所策略请至少勾选 1 个套利目标交易所账户".to_string());
+        }
+        let has_distinct_target = self.target_account_ids.iter().any(|t_id| {
+            Self::resolve_account_exchange(t_id, Some(registry), false)
+                .is_some_and(|t_ex| t_ex != p_ex)
+        });
+        if !has_distinct_target {
+            return Err(format!(
+                "套利目标账户不能与主交易所 ({}) 同属一家交易所，请选择其他目标交易所账户",
+                p_ex
+            ));
+        }
+        Ok(())
     }
 
     /// Resolves the exact list of `ExchangeId`s permitted for this strategy instance from `self.account_ids`.
     pub fn allowed_exchanges(&self, registry: Option<&AccountRegistry>) -> Vec<ExchangeId> {
         let mut out = Vec::new();
         for acc_id in &self.account_ids {
-            let ex_opt = match registry {
-                Some(reg) => reg.get(acc_id).filter(|a| a.enabled).map(|a| a.exchange),
-                None => Self::infer_exchange_from_account_id(acc_id),
-            };
-            if let Some(ex) = ex_opt {
+            if let Some(ex) = Self::resolve_account_exchange(acc_id, registry, true) {
                 if !out.contains(&ex) {
                     out.push(ex);
                 }
@@ -251,6 +449,22 @@ impl StrategyInstance {
         };
         if !sym_matches {
             return false;
+        }
+
+        if self.archetype.is_cross_exchange() {
+            if let Some(primary_ex) = self.primary_exchange(registry) {
+                let target_exs = self.target_exchanges(registry);
+                if !target_exs.is_empty()
+                    && !arb_types::cross_exchange_legs_match_roles(
+                        self.archetype.as_key(),
+                        opp,
+                        primary_ex,
+                        &target_exs,
+                    )
+                {
+                    return false;
+                }
+            }
         }
 
         if !self.account_ids.is_empty() {
@@ -410,7 +624,8 @@ impl RuleAndInstanceEngine {
             if let Ok(rows) = store.load_instances_json() {
                 let mut i_guard = eng.instances.write();
                 for raw in rows {
-                    if let Ok(inst) = serde_json::from_str::<StrategyInstance>(&raw) {
+                    if let Ok(mut inst) = serde_json::from_str::<StrategyInstance>(&raw) {
+                        inst.normalize_account_roles(None);
                         i_guard.insert(inst.instance_id.clone(), inst);
                         loaded_instances += 1;
                     }
@@ -477,12 +692,14 @@ impl RuleAndInstanceEngine {
                     "okx-uta-01".to_string(),
                     "bybit-uta-01".to_string(),
                     "astralx-main".to_string(),
+                    "hotcoin-main".to_string(),
                 ],
                 perp_account_ids: vec![
                     "bn-main".to_string(),
                     "okx-uta-01".to_string(),
                     "bybit-uta-01".to_string(),
                     "astralx-main".to_string(),
+                    "hotcoin-main".to_string(),
                 ],
                 blocked_directions: vec![],
                 depth_tier_override: Some(DepthTier::Bbo),
@@ -499,12 +716,14 @@ impl RuleAndInstanceEngine {
                     "okx-uta-01".to_string(),
                     "bybit-uta-01".to_string(),
                     "astralx-main".to_string(),
+                    "hotcoin-main".to_string(),
                 ],
                 perp_account_ids: vec![
                     "bn-main".to_string(),
                     "okx-uta-01".to_string(),
                     "bybit-uta-01".to_string(),
                     "astralx-main".to_string(),
+                    "hotcoin-main".to_string(),
                 ],
                 blocked_directions: vec![],
                 depth_tier_override: Some(DepthTier::L2Top5),
@@ -521,12 +740,14 @@ impl RuleAndInstanceEngine {
                     "okx-uta-01".to_string(),
                     "bybit-uta-01".to_string(),
                     "astralx-main".to_string(),
+                    "hotcoin-main".to_string(),
                 ],
                 perp_account_ids: vec![
                     "bn-main".to_string(),
                     "okx-uta-01".to_string(),
                     "bybit-uta-01".to_string(),
                     "astralx-main".to_string(),
+                    "hotcoin-main".to_string(),
                 ],
                 blocked_directions: vec![],
                 depth_tier_override: Some(DepthTier::L2Top5),
@@ -542,11 +763,13 @@ impl RuleAndInstanceEngine {
                     "bn-main".to_string(),
                     "bybit-uta-01".to_string(),
                     "astralx-main".to_string(),
+                    "hotcoin-main".to_string(),
                 ],
                 perp_account_ids: vec![
                     "bn-main".to_string(),
                     "bybit-uta-01".to_string(),
                     "astralx-main".to_string(),
+                    "hotcoin-main".to_string(),
                 ],
                 blocked_directions: vec![],
                 depth_tier_override: Some(DepthTier::L2Top20),
@@ -639,6 +862,14 @@ impl RuleAndInstanceEngine {
                     "okx-uta-01".to_string(),
                     "bybit-uta-01".to_string(),
                     "astralx-main".to_string(),
+                    "hotcoin-main".to_string(),
+                ],
+                primary_account_id: Some("bn-main".to_string()),
+                target_account_ids: vec![
+                    "okx-uta-01".to_string(),
+                    "bybit-uta-01".to_string(),
+                    "astralx-main".to_string(),
+                    "hotcoin-main".to_string(),
                 ],
                 depth_tier: DepthTier::Bbo,
                 min_net_spread_bps: dec!(4.2),
@@ -664,6 +895,13 @@ impl RuleAndInstanceEngine {
                     "bn-main".to_string(),
                     "bybit-uta-01".to_string(),
                     "astralx-main".to_string(),
+                    "hotcoin-main".to_string(),
+                ],
+                primary_account_id: Some("bn-main".to_string()),
+                target_account_ids: vec![
+                    "bybit-uta-01".to_string(),
+                    "astralx-main".to_string(),
+                    "hotcoin-main".to_string(),
                 ],
                 depth_tier: DepthTier::L2Top20,
                 min_net_spread_bps: dec!(2.5),
@@ -689,7 +927,10 @@ impl RuleAndInstanceEngine {
                     "okx-uta-01".to_string(),
                     "bybit-uta-01".to_string(),
                     "astralx-main".to_string(),
+                    "hotcoin-main".to_string(),
                 ],
+                primary_account_id: None,
+                target_account_ids: Vec::new(),
                 depth_tier: DepthTier::L2Top5,
                 min_net_spread_bps: dec!(2.5),
                 order_notional_usd: dec!(2000),
@@ -718,6 +959,8 @@ impl RuleAndInstanceEngine {
                     "SOL/ETH".to_string(),
                 ],
                 account_ids: vec!["bn-main".to_string()],
+                primary_account_id: None,
+                target_account_ids: Vec::new(),
                 depth_tier: DepthTier::L2Top5,
                 min_net_spread_bps: dec!(3.5),
                 order_notional_usd: dec!(1200),
@@ -747,6 +990,14 @@ impl RuleAndInstanceEngine {
                     "okx-uta-01".to_string(),
                     "bybit-uta-01".to_string(),
                     "astralx-main".to_string(),
+                    "hotcoin-main".to_string(),
+                ],
+                primary_account_id: Some("bn-main".to_string()),
+                target_account_ids: vec![
+                    "okx-uta-01".to_string(),
+                    "bybit-uta-01".to_string(),
+                    "astralx-main".to_string(),
+                    "hotcoin-main".to_string(),
                 ],
                 depth_tier: DepthTier::L2Top20,
                 min_net_spread_bps: dec!(160.0),
@@ -867,7 +1118,8 @@ impl RuleAndInstanceEngine {
         out
     }
 
-    pub fn upsert_instance(&self, inst: StrategyInstance) -> StrategyInstance {
+    pub fn upsert_instance(&self, mut inst: StrategyInstance) -> StrategyInstance {
+        inst.normalize_account_roles(None);
         self.instances
             .write()
             .insert(inst.instance_id.clone(), inst.clone());

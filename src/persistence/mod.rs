@@ -18,9 +18,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::alerts::SystemAlert;
-use crate::config::{
-    format_database_error, mask_database_url, DatabaseConfig, DatabaseDriver, SystemConfig,
-};
+use crate::config::{mask_database_url, DatabaseConfig, DatabaseDriver, SystemConfig};
 use crate::persistence::cloud_sql::{CloudSqlPool, DatabaseTableCounts};
 use crate::positions::HedgedPosition;
 use crate::types::ExecutionReport;
@@ -43,17 +41,6 @@ pub struct ConfigVersionRecord {
     pub actor: String,
     pub note: String,
     pub toml_snapshot: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DatabaseProbeReport {
-    pub ok: bool,
-    pub driver: DatabaseDriver,
-    pub masked_url: String,
-    pub rtt_ms: u64,
-    pub server_version: String,
-    pub schema_ready: bool,
-    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -225,12 +212,10 @@ enum StorageBackend {
     },
 }
 
-/// Multi-engine relational persistence layer supporting **Cloud PostgreSQL (default)**,
-/// **Cloud MySQL / TiDB Serverless**, and **Embedded Local SQLite WAL** with zero-downtime hot switching.
+/// 多引擎关系型持久化层，根据启动环境变量选择 PostgreSQL、MySQL 或默认退化为本地嵌入式 SQLite WAL。
 #[derive(Clone)]
 pub struct RelationalStore {
     backend: Arc<RwLock<StorageBackend>>,
-    default_data_dir: Option<PathBuf>,
 }
 
 /// Backward-compatible type alias for existing callers and tests.
@@ -251,7 +236,6 @@ impl RelationalStore {
                 is_fallback: false,
                 fallback_reason: String::new(),
             })),
-            default_data_dir: None,
         })
     }
 
@@ -263,16 +247,14 @@ impl RelationalStore {
                 is_fallback: false,
                 fallback_reason: String::new(),
             })),
-            default_data_dir: data_dir.map(Path::to_path_buf),
         })
     }
 
-    /// Initializes persistence according to `[database]` config (`driver = "postgres"` by default, `"mysql"`, or `"sqlite"`).
+    /// 根据启动数据库配置初始化持久化存储引擎（未指定环境变量时默认使用本地 SQLite WAL）。
     pub fn open_from_config(db_cfg: &DatabaseConfig, data_dir: Option<&Path>) -> Result<Self> {
         let backend = Self::build_backend(db_cfg, data_dir)?;
         Ok(Self {
             backend: Arc::new(RwLock::new(backend)),
-            default_data_dir: data_dir.map(Path::to_path_buf),
         })
     }
 
@@ -333,12 +315,11 @@ impl RelationalStore {
                         Ok(StorageBackend::Cloud(Arc::new(pool)))
                     }
                     Err(err) => {
-                        let full_err = format_database_error(&err, trimmed_url);
                         if db_cfg.fallback_to_sqlite {
                             warn!(
-                                "Cloud {} database unreachable ({}); falling back to local SQLite WAL!",
+                                "Cloud {} database unreachable ({:#}); falling back to local SQLite WAL!",
                                 effective.as_str(),
-                                full_err
+                                err
                             );
                             let sq = LocalSqliteBackend::open_path(data_dir)?;
                             Ok(StorageBackend::Sqlite {
@@ -346,7 +327,7 @@ impl RelationalStore {
                                 is_fallback: true,
                                 fallback_reason: format!(
                                     "Cloud connect failed ({}); fallback active",
-                                    full_err
+                                    err
                                 ),
                             })
                         } else {
@@ -356,78 +337,6 @@ impl RelationalStore {
                 }
             }
         }
-    }
-
-    /// Tests connectivity, TLS handshake, schema readiness, and `SELECT 1` RTT against a candidate database config
-    /// without mutating the currently active persistence pool.
-    pub fn probe_connection(
-        candidate: &DatabaseConfig,
-        data_dir: Option<&Path>,
-    ) -> Result<DatabaseProbeReport> {
-        let effective = candidate.effective_driver();
-        if effective == DatabaseDriver::Sqlite {
-            let sq = LocalSqliteBackend::open_path(data_dir)?;
-            let (rtt_ms, ver) = sq.ping_and_version()?;
-            return Ok(DatabaseProbeReport {
-                ok: true,
-                driver: DatabaseDriver::Sqlite,
-                masked_url: sq.db_path_label.clone(),
-                rtt_ms,
-                server_version: ver,
-                schema_ready: true,
-                message: format!("Local SQLite WAL ready at {}", sq.db_path_label),
-            });
-        }
-
-        if candidate.url.trim().is_empty() {
-            anyhow::bail!(
-                "Please provide a valid {} connection URL (e.g. {}://user:pass@host:port/dbname)",
-                effective.as_str().to_uppercase(),
-                effective.as_str()
-            );
-        }
-
-        let mut strict_cfg = candidate.clone();
-        strict_cfg.fallback_to_sqlite = false;
-        strict_cfg.max_connections = 1;
-        strict_cfg.min_connections = 0;
-        let pool = CloudSqlPool::connect(&strict_cfg)?;
-        let (rtt_ms, ver) = pool.ping_and_version()?;
-        Ok(DatabaseProbeReport {
-            ok: true,
-            driver: pool.driver(),
-            masked_url: pool.masked_endpoint().to_string(),
-            rtt_ms,
-            server_version: ver,
-            schema_ready: true,
-            message: format!(
-                "Connected to {} ({} ms RTT) & verified 9 persistence tables",
-                pool.driver().as_str().to_uppercase(),
-                rtt_ms
-            ),
-        })
-    }
-
-    pub fn probe_candidate(&self, candidate: &DatabaseConfig) -> Result<DatabaseProbeReport> {
-        Self::probe_connection(candidate, self.default_data_dir.as_deref())
-    }
-
-    /// Hot-switches the active database backend at runtime without restarting `arb-admin-api`.
-    /// When a non-empty PostgreSQL/MySQL URL is supplied interactively, enforces a real connection
-    /// check so mistyped credentials fail cleanly without overwriting the active pool.
-    pub fn hot_switch(&self, next_cfg: &DatabaseConfig) -> Result<DatabaseStatusSnapshot> {
-        let mut connect_cfg = next_cfg.clone();
-        if !connect_cfg.url.trim().is_empty()
-            && matches!(
-                connect_cfg.effective_driver(),
-                DatabaseDriver::Postgres | DatabaseDriver::Mysql
-            )
-        {
-            connect_cfg.fallback_to_sqlite = false;
-        }
-        let next_backend = Self::build_backend(&connect_cfg, self.default_data_dir.as_deref())?;
-        *self.backend.write() = next_backend;
-        Ok(self.status_snapshot(next_cfg))
     }
 
     pub fn active_driver(&self) -> DatabaseDriver {
@@ -441,6 +350,53 @@ impl RelationalStore {
         match &*self.backend.read() {
             StorageBackend::Cloud(pool) => pool.masked_endpoint().to_string(),
             StorageBackend::Sqlite { inner, .. } => inner.db_path_label.clone(),
+        }
+    }
+
+    /// 返回零远程 SQL 阻塞的内存态存储引擎摘要，用于 `/api/admin/config` 快速响应。
+    pub fn lightweight_status_snapshot(
+        &self,
+        configured: &DatabaseConfig,
+    ) -> DatabaseStatusSnapshot {
+        let guard = self.backend.read();
+        match &*guard {
+            StorageBackend::Cloud(pool) => DatabaseStatusSnapshot {
+                configured_driver: configured.driver,
+                active_driver: pool.driver(),
+                connected: true,
+                using_sqlite_fallback: false,
+                endpoint_masked: pool.masked_endpoint().to_string(),
+                max_connections: pool.max_connections(),
+                fallback_to_sqlite: configured.fallback_to_sqlite,
+                ping_ms: 0,
+                server_version: pool.driver().as_str().to_uppercase(),
+                status_note: format!(
+                    "Managed via environment ({})",
+                    pool.driver().as_str().to_uppercase()
+                ),
+                counts: DatabaseTableCounts::default(),
+            },
+            StorageBackend::Sqlite {
+                inner,
+                is_fallback,
+                fallback_reason,
+            } => DatabaseStatusSnapshot {
+                configured_driver: configured.driver,
+                active_driver: DatabaseDriver::Sqlite,
+                connected: true,
+                using_sqlite_fallback: *is_fallback,
+                endpoint_masked: inner.db_path_label.clone(),
+                max_connections: configured.max_connections,
+                fallback_to_sqlite: configured.fallback_to_sqlite,
+                ping_ms: 0,
+                server_version: "SQLite 3.x (WAL)".to_string(),
+                status_note: if *is_fallback {
+                    fallback_reason.clone()
+                } else {
+                    format!("Embedded SQLite WAL ({})", inner.db_path_label)
+                },
+                counts: DatabaseTableCounts::default(),
+            },
         }
     }
 
@@ -1084,15 +1040,6 @@ impl ConfigManager {
         self.db = Some(db);
     }
 
-    pub fn flush_history_to_db(&self) {
-        if let Some(ref db) = self.db {
-            let records: Vec<ConfigVersionRecord> = self.history.read().iter().cloned().collect();
-            for rec in records.iter().rev() {
-                let _ = db.insert_config_version(rec);
-            }
-        }
-    }
-
     pub fn from_default_in_memory() -> Self {
         Self::new(SystemConfig::default(), None)
     }
@@ -1262,9 +1209,8 @@ impl ConfigManager {
 
         let mut parsed: SystemConfig =
             toml::from_str(&target_toml).context("failed to parse historical TOML snapshot")?;
-        if parsed.database.url.contains(":****@") || parsed.database.url.is_empty() {
-            parsed.database.url = self.config.read().database.url.clone();
-        }
+        // 数据库配置始终锁定为启动时由环境变量决定的配置，禁止随业务参数回滚变动
+        parsed.database = self.config.read().database.clone();
         Self::validate(&parsed)?;
 
         let next_ver = {
@@ -1288,9 +1234,8 @@ impl ConfigManager {
     pub fn import_toml(&self, raw_toml: &str, persist: bool) -> Result<(u64, SystemConfig)> {
         let mut parsed: SystemConfig =
             toml::from_str(raw_toml).context("invalid TOML configuration syntax")?;
-        if parsed.database.url.contains(":****@") {
-            parsed.database.url = self.config.read().database.url.clone();
-        }
+        // 数据库配置始终由进程环境变量控制，忽略导入 TOML 中的 database 字段
+        parsed.database = self.config.read().database.clone();
         Self::validate(&parsed)?;
         let next_ver = {
             let mut guard = self.config.write();
@@ -1311,7 +1256,10 @@ impl ConfigManager {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let encoded = toml::to_string_pretty(cfg)?;
+        // 严禁将环境变量中的数据库地址或凭据写入磁盘 runtime_config.toml
+        let mut disk_copy = cfg.clone();
+        disk_copy.database = DatabaseConfig::default();
+        let encoded = toml::to_string_pretty(&disk_copy)?;
         fs::write(path, encoded)
             .with_context(|| format!("failed to persist runtime config to {}", path.display()))
     }

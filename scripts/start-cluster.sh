@@ -63,14 +63,27 @@ echo "[Build 3/3] Building Autonomous Execution Worker repo (cex-arbitrage-worke
 cargo build --release --target-dir "$SHARED_TARGET" --manifest-path "$WORKER_DIR/Cargo.toml" --bin arb-worker
 
 echo "[1/7] Starting arb-admin-api (:8080) from cex-arbitrage-system..."
-"$SHARED_TARGET/release/arb-admin-api" \
-    --host 127.0.0.1 \
-    --port 8080 \
-    --desk-api-url "http://127.0.0.1:8081" \
-    > "$LOG_DIR/arb-admin-api.log" 2>&1 &
-echo $! >> "$PID_FILE"
+(
+    cd "$CORE_DIR"
+    exec "$SHARED_TARGET/release/arb-admin-api" \
+        --host 127.0.0.1 \
+        --port 8080 \
+        --desk-api-url "http://127.0.0.1:8081"
+) > "$LOG_DIR/arb-admin-api.log" 2>&1 &
+ADMIN_API_PID=$!
+echo "$ADMIN_API_PID" >> "$PID_FILE"
 
-sleep 1
+echo "      Waiting for arb-admin-api (:8080) database bootstrap & port bind..."
+for _ in $(seq 1 60); do
+    if curl -fsS "http://127.0.0.1:8080/api/health" >/dev/null 2>&1; then
+        break
+    fi
+    if ! kill -0 "$ADMIN_API_PID" 2>/dev/null; then
+        echo "[ERROR] arb-admin-api exited prematurely. Check $LOG_DIR/arb-admin-api.log" >&2
+        exit 1
+    fi
+    sleep 0.5
+done
 
 echo "[2/7] Starting arb-desk-api (:8081) from cex-arbitrage-desk-api..."
 "$SHARED_TARGET/release/arb-desk-api" \
@@ -92,7 +105,6 @@ ARB_DATA_DIR="$CORE_DIR/data/workers/worker-tokyo-01" \
     --binance-rtt-ms 2 \
     --okx-rtt-ms 19 \
     --bybit-rtt-ms 24 \
-    --astralx-rtt-ms 16 \
     > "$LOG_DIR/worker-tokyo-01.log" 2>&1 &
 echo $! >> "$PID_FILE"
 
@@ -108,7 +120,6 @@ ARB_DATA_DIR="$CORE_DIR/data/workers/worker-hk-02" \
     --binance-rtt-ms 18 \
     --okx-rtt-ms 2 \
     --bybit-rtt-ms 14 \
-    --astralx-rtt-ms 4 \
     > "$LOG_DIR/worker-hk-02.log" 2>&1 &
 echo $! >> "$PID_FILE"
 
@@ -124,7 +135,6 @@ ARB_DATA_DIR="$CORE_DIR/data/workers/worker-sg-03" \
     --binance-rtt-ms 22 \
     --okx-rtt-ms 15 \
     --bybit-rtt-ms 2 \
-    --astralx-rtt-ms 6 \
     > "$LOG_DIR/worker-sg-03.log" 2>&1 &
 echo $! >> "$PID_FILE"
 
