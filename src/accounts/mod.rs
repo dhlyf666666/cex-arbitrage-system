@@ -50,6 +50,12 @@ pub struct ExchangeAccount {
     pub max_orders_per_sec: u32,
     pub rest_weight_per_min: u32,
     pub api_key_masked: String,
+    #[serde(default)]
+    pub has_api_key: bool,
+    #[serde(default)]
+    pub has_api_secret: bool,
+    #[serde(default)]
+    pub has_passphrase: bool,
     #[serde(default, skip_serializing)]
     pub encrypted_api_key: String,
     #[serde(default, skip_serializing)]
@@ -169,6 +175,9 @@ impl From<PersistedExchangeAccount> for ExchangeAccount {
             max_orders_per_sec: a.max_orders_per_sec,
             rest_weight_per_min: a.rest_weight_per_min,
             api_key_masked: a.api_key_masked,
+            has_api_key: !a.encrypted_api_key.is_empty(),
+            has_api_secret: !a.encrypted_api_secret.is_empty(),
+            has_passphrase: !a.encrypted_passphrase.is_empty(),
             encrypted_api_key: a.encrypted_api_key,
             encrypted_api_secret: a.encrypted_api_secret,
             encrypted_passphrase: a.encrypted_passphrase,
@@ -188,8 +197,19 @@ impl From<PersistedExchangeAccount> for ExchangeAccount {
 }
 
 impl ExchangeAccount {
+    /// 判断该账户是否已具备对应交易所所需的 API 凭证（AstralX 支持单 API Key 模式，OKX 需同时具备口令）。
     pub fn has_api_credentials(&self) -> bool {
-        !self.encrypted_api_key.is_empty() && !self.encrypted_api_secret.is_empty()
+        match self.exchange {
+            ExchangeId::Astralx => !self.encrypted_api_key.is_empty(),
+            ExchangeId::Okx => {
+                !self.encrypted_api_key.is_empty()
+                    && !self.encrypted_api_secret.is_empty()
+                    && !self.encrypted_passphrase.is_empty()
+            }
+            ExchangeId::Binance | ExchangeId::Bybit | ExchangeId::Hotcoin => {
+                !self.encrypted_api_key.is_empty() && !self.encrypted_api_secret.is_empty()
+            }
+        }
     }
 
     /// Returns effective Spot REST base URL respecting Mainnet vs Official Exchange Testnet.
@@ -411,6 +431,8 @@ pub struct UpsertAccountPayload {
     pub raw_api_key: Option<String>,
     pub raw_api_secret: Option<String>,
     pub raw_passphrase: Option<String>,
+    #[serde(default)]
+    pub clear_credentials: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -541,6 +563,9 @@ impl AccountRegistry {
             max_orders_per_sec: 15,
             rest_weight_per_min: 900,
             api_key_masked: String::new(),
+            has_api_key: false,
+            has_api_secret: false,
+            has_passphrase: false,
             encrypted_api_key: String::new(),
             encrypted_api_secret: String::new(),
             encrypted_passphrase: String::new(),
@@ -595,6 +620,9 @@ impl AccountRegistry {
                 max_orders_per_sec: 20,
                 rest_weight_per_min: 1200,
                 api_key_masked: String::new(),
+                has_api_key: false,
+                has_api_secret: false,
+                has_passphrase: false,
                 encrypted_api_key: String::new(),
                 encrypted_api_secret: String::new(),
                 encrypted_passphrase: String::new(),
@@ -624,6 +652,9 @@ impl AccountRegistry {
                 max_orders_per_sec: 20,
                 rest_weight_per_min: 1000,
                 api_key_masked: String::new(),
+                has_api_key: false,
+                has_api_secret: false,
+                has_passphrase: false,
                 encrypted_api_key: String::new(),
                 encrypted_api_secret: String::new(),
                 encrypted_passphrase: String::new(),
@@ -653,6 +684,9 @@ impl AccountRegistry {
                 max_orders_per_sec: 20,
                 rest_weight_per_min: 1000,
                 api_key_masked: String::new(),
+                has_api_key: false,
+                has_api_secret: false,
+                has_passphrase: false,
                 encrypted_api_key: String::new(),
                 encrypted_api_secret: String::new(),
                 encrypted_passphrase: String::new(),
@@ -682,6 +716,9 @@ impl AccountRegistry {
                 max_orders_per_sec: 20,
                 rest_weight_per_min: 1000,
                 api_key_masked: String::new(),
+                has_api_key: false,
+                has_api_secret: false,
+                has_passphrase: false,
                 encrypted_api_key: String::new(),
                 encrypted_api_secret: String::new(),
                 encrypted_passphrase: String::new(),
@@ -719,14 +756,94 @@ impl AccountRegistry {
         self.accounts.read().get(account_id).cloned()
     }
 
+    /// 返回指定交易所的主可用账户（优先选取已配置完整 API 凭证且启用的账户，其次为任意已启用账户）。
     pub fn primary_for_exchange(&self, ex: ExchangeId) -> Option<ExchangeAccount> {
-        self.accounts
-            .read()
+        let guard = self.accounts.read();
+        guard
             .values()
-            .find(|a| a.exchange == ex && a.enabled)
+            .find(|a| a.exchange == ex && a.enabled && a.has_api_credentials())
+            .or_else(|| guard.values().find(|a| a.exchange == ex && a.enabled))
             .cloned()
     }
 
+    /// 根据入参中的新密钥或 `clear_credentials` 清空指令，结合既有加密记录解析更新后的加密凭证三元组。
+    fn resolve_encrypted_credentials(
+        &self,
+        payload: &UpsertAccountPayload,
+        existing: Option<&ExchangeAccount>,
+    ) -> Result<((String, String), String, String)> {
+        let base = if payload.clear_credentials {
+            None
+        } else {
+            existing
+        };
+        let k = match payload
+            .raw_api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw_k) => (self.cipher.encrypt(raw_k)?, mask_api_key(raw_k)),
+            None => base
+                .map(|e| (e.encrypted_api_key.clone(), e.api_key_masked.clone()))
+                .unwrap_or_default(),
+        };
+        let s = match payload
+            .raw_api_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            Some(raw_s) => self.cipher.encrypt(raw_s)?,
+            None => base.map(|e| e.encrypted_api_secret.clone()).unwrap_or_default(),
+        };
+        let p = match payload
+            .raw_passphrase
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            Some(raw_p) => self.cipher.encrypt(raw_p)?,
+            None => base.map(|e| e.encrypted_passphrase.clone()).unwrap_or_default(),
+        };
+        Ok((k, s, p))
+    }
+
+    /// 校验实盘或官方测试网环境下的最低必需凭证是否齐全（AstralX 仅需单个 API Key，OKX 需含口令）。
+    fn validate_environment_credentials(
+        id: &str,
+        payload: &UpsertAccountPayload,
+        enc_key: &str,
+        enc_sec: &str,
+        enc_pass: &str,
+    ) -> Result<()> {
+        if !matches!(
+            payload.environment,
+            AccountEnvironment::Mainnet | AccountEnvironment::ExchangeTestnet
+        ) {
+            return Ok(());
+        }
+        let creds_ok = match payload.exchange {
+            ExchangeId::Astralx => !enc_key.is_empty(),
+            ExchangeId::Okx => !enc_key.is_empty() && !enc_sec.is_empty() && !enc_pass.is_empty(),
+            _ => !enc_key.is_empty() && !enc_sec.is_empty(),
+        };
+        if !creds_ok {
+            let req_fields = match payload.exchange {
+                ExchangeId::Astralx => "API Key",
+                ExchangeId::Okx => "API Key、API Secret 与 Passphrase 口令",
+                _ => "API Key 与 API Secret",
+            };
+            anyhow::bail!(
+                "安全保护：将账户 '{}' 设为实盘或测试网前，请先填写 {}（若要清空密钥，请先将运行环境切回「本地模拟盘」）",
+                id,
+                req_fields
+            );
+        }
+        Ok(())
+    }
+
+    /// 新增或更新交易所账户配置（支持留空保留原加密密钥、输入新值替换、显式清空已保存密钥及 AstralX 单 Key 模式）。
     pub fn upsert(&self, payload: UpsertAccountPayload) -> Result<ExchangeAccount> {
         let id = payload.account_id.trim().to_lowercase();
         if id.is_empty() {
@@ -735,57 +852,9 @@ impl AccountRegistry {
 
         let mut guard = self.accounts.write();
         let existing = guard.get(&id).cloned();
-
-        let (enc_key, masked) = match payload
-            .raw_api_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(k) => (self.cipher.encrypt(k)?, mask_api_key(k)),
-            None => existing
-                .as_ref()
-                .map(|e| (e.encrypted_api_key.clone(), e.api_key_masked.clone()))
-                .unwrap_or_default(),
-        };
-
-        let enc_sec = match payload
-            .raw_api_secret
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(s) => self.cipher.encrypt(s)?,
-            None => existing
-                .as_ref()
-                .map(|e| e.encrypted_api_secret.clone())
-                .unwrap_or_default(),
-        };
-
-        let enc_pass = match payload
-            .raw_passphrase
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(p) => self.cipher.encrypt(p)?,
-            None => existing
-                .as_ref()
-                .map(|e| e.encrypted_passphrase.clone())
-                .unwrap_or_default(),
-        };
-
-        if matches!(
-            payload.environment,
-            AccountEnvironment::Mainnet | AccountEnvironment::ExchangeTestnet
-        ) && (enc_key.is_empty() || enc_sec.is_empty())
-        {
-            anyhow::bail!(
-                "Safety guard: API Key & Secret are required before setting account '{}' to {:?}",
-                id,
-                payload.environment
-            );
-        }
+        let ((enc_key, masked), enc_sec, enc_pass) =
+            self.resolve_encrypted_credentials(&payload, existing.as_ref())?;
+        Self::validate_environment_credentials(&id, &payload, &enc_key, &enc_sec, &enc_pass)?;
 
         let same_exchange = existing
             .as_ref()
@@ -824,6 +893,9 @@ impl AccountRegistry {
             max_orders_per_sec: payload.max_orders_per_sec.max(1),
             rest_weight_per_min: payload.rest_weight_per_min.max(60),
             api_key_masked: masked,
+            has_api_key: !enc_key.is_empty(),
+            has_api_secret: !enc_sec.is_empty(),
+            has_passphrase: !enc_pass.is_empty(),
             encrypted_api_key: enc_key,
             encrypted_api_secret: enc_sec,
             encrypted_passphrase: enc_pass,

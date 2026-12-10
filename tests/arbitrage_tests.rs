@@ -2405,6 +2405,7 @@ fn test_full_9_table_governance_and_encrypted_vault_restart_recovery() {
                 raw_api_key: Some("AST_LIVE_KEY_987654321".to_string()),
                 raw_api_secret: Some("AST_LIVE_SECRET_ABCDEF123456".to_string()),
                 raw_passphrase: None,
+                clear_credentials: false,
             })
             .unwrap();
 
@@ -2644,6 +2645,7 @@ fn test_live_cloud_postgres_and_mysql_hot_switch_when_env_present() {
                 raw_api_key: Some("CLOUD_KEY_PG_MY_001".to_string()),
                 raw_api_secret: Some("CLOUD_SEC_PG_MY_002".to_string()),
                 raw_passphrase: None,
+                clear_credentials: false,
             })
             .unwrap();
 
@@ -4144,4 +4146,137 @@ async fn test_runtime_diagnostics_stale_book_rejection_dedup_and_hotcoin_tuple_f
     assert!(prom.contains("arbitrage_host_cpu_load_1m"));
     assert!(prom.contains("arbitrage_system_errors_total{category=\"http_5xx\"} 1"));
     assert!(prom.contains("arbitrage_system_errors_total{category=\"database\"} 1"));
+}
+
+#[test]
+fn test_astralx_single_api_key_masked_status_preserve_and_clear_credentials() {
+    use cex_arbitrage_system::accounts::{
+        AccountEnvironment, AccountMarginMode, UpsertAccountPayload,
+    };
+
+    let engine = ArbitrageEngine::new(SystemConfig::paper_sandbox_default());
+
+    // 1. AstralX Mainnet only requires a single API Key (no API Secret / Passphrase needed)
+    let created = engine
+        .account_registry
+        .upsert(UpsertAccountPayload {
+            account_id: "astralx-single-key-01".to_string(),
+            label: "AstralX 单密钥实盘账户".to_string(),
+            exchange: ExchangeId::Astralx,
+            enabled: true,
+            environment: AccountEnvironment::Mainnet,
+            margin_mode: AccountMarginMode::UnifiedTradingAccount,
+            vip_tier: "VIP1".to_string(),
+            spot_maker_bps: dec!(2.0),
+            spot_taker_bps: dec!(5.0),
+            perp_maker_bps: dec!(1.5),
+            perp_taker_bps: dec!(5.0),
+            platform_token_fee_discount: false,
+            max_orders_per_sec: 20,
+            rest_weight_per_min: 1200,
+            raw_api_key: Some("ASTX_SINGLE_KEY_987654321".to_string()),
+            raw_api_secret: None,
+            raw_passphrase: None,
+            clear_credentials: false,
+        })
+        .expect("AstralX single-key Mainnet upsert should succeed");
+    assert!(created.has_api_key);
+    assert!(!created.has_api_secret);
+    assert!(!created.has_passphrase);
+    assert!(created.has_api_credentials());
+    assert!(!created.api_key_masked.is_empty());
+
+    engine.sync_registry_credentials_to_vault();
+    assert_eq!(
+        engine.credential_vault.get().astralx_key.as_deref(),
+        Some("ASTX_SINGLE_KEY_987654321")
+    );
+    assert!(engine.credential_vault.masked_status().astralx_configured);
+
+    // 2. Editing non-key fields with blank key inputs preserves the existing encrypted key
+    let preserved = engine
+        .account_registry
+        .upsert(UpsertAccountPayload {
+            account_id: "astralx-single-key-01".to_string(),
+            label: "AstralX 改名后保留原密钥".to_string(),
+            exchange: ExchangeId::Astralx,
+            enabled: true,
+            environment: AccountEnvironment::Mainnet,
+            margin_mode: AccountMarginMode::UnifiedTradingAccount,
+            vip_tier: "VIP2".to_string(),
+            spot_maker_bps: dec!(1.5),
+            spot_taker_bps: dec!(4.0),
+            perp_maker_bps: dec!(1.0),
+            perp_taker_bps: dec!(4.0),
+            platform_token_fee_discount: false,
+            max_orders_per_sec: 20,
+            rest_weight_per_min: 1200,
+            raw_api_key: None,
+            raw_api_secret: None,
+            raw_passphrase: None,
+            clear_credentials: false,
+        })
+        .expect("Blank credential fields should preserve existing AstralX key");
+    assert!(preserved.has_api_key);
+    assert_eq!(preserved.api_key_masked, created.api_key_masked);
+    let (dec_k, dec_s, _) = engine
+        .account_registry
+        .decrypt_credentials("astralx-single-key-01")
+        .unwrap();
+    assert_eq!(dec_k, "ASTX_SINGLE_KEY_987654321");
+    assert_eq!(dec_s, "");
+
+    // 3. Clearing credentials while staying on Mainnet triggers safety guard
+    let rejected = engine.account_registry.upsert(UpsertAccountPayload {
+        account_id: "astralx-single-key-01".to_string(),
+        label: "AstralX 实盘禁空密钥".to_string(),
+        exchange: ExchangeId::Astralx,
+        enabled: true,
+        environment: AccountEnvironment::Mainnet,
+        margin_mode: AccountMarginMode::UnifiedTradingAccount,
+        vip_tier: "VIP2".to_string(),
+        spot_maker_bps: dec!(1.5),
+        spot_taker_bps: dec!(4.0),
+        perp_maker_bps: dec!(1.0),
+        perp_taker_bps: dec!(4.0),
+        platform_token_fee_discount: false,
+        max_orders_per_sec: 20,
+        rest_weight_per_min: 1200,
+        raw_api_key: None,
+        raw_api_secret: None,
+        raw_passphrase: None,
+        clear_credentials: true,
+    });
+    assert!(rejected.is_err());
+
+    // 4. Switching to LocalPaper with clear_credentials=true wipes the saved key & runtime vault
+    let cleared = engine
+        .account_registry
+        .upsert(UpsertAccountPayload {
+            account_id: "astralx-single-key-01".to_string(),
+            label: "AstralX 已清空密钥切回模拟".to_string(),
+            exchange: ExchangeId::Astralx,
+            enabled: true,
+            environment: AccountEnvironment::LocalPaper,
+            margin_mode: AccountMarginMode::UnifiedTradingAccount,
+            vip_tier: "VIP2".to_string(),
+            spot_maker_bps: dec!(1.5),
+            spot_taker_bps: dec!(4.0),
+            perp_maker_bps: dec!(1.0),
+            perp_taker_bps: dec!(4.0),
+            platform_token_fee_discount: false,
+            max_orders_per_sec: 20,
+            rest_weight_per_min: 1200,
+            raw_api_key: None,
+            raw_api_secret: None,
+            raw_passphrase: None,
+            clear_credentials: true,
+        })
+        .expect("Clearing credentials on LocalPaper should succeed");
+    assert!(!cleared.has_api_key);
+    assert_eq!(cleared.api_key_masked, "");
+    engine.sync_registry_credentials_to_vault();
+    if std::env::var("ASTRALX_API_KEY").map_or(true, |v| v.trim().is_empty()) {
+        assert!(engine.credential_vault.get().astralx_key.is_none());
+    }
 }

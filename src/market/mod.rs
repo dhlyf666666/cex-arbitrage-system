@@ -11,6 +11,7 @@ use tokio::task::JoinHandle;
 use tracing::info;
 
 use crate::config::FeedMode;
+use crate::execution::live::CredentialVault;
 use crate::market::simulator::{run_market_simulator, SimulationController};
 use crate::market::store::MarketStore;
 use crate::persistence::ConfigManager;
@@ -20,6 +21,7 @@ pub fn spawn_market_feeds(
     config_mgr: &ConfigManager,
     store: &MarketStore,
     sim_controller: &SimulationController,
+    vault: Option<CredentialVault>,
     shutdown: &watch::Receiver<bool>,
 ) -> Vec<JoinHandle<()>> {
     let config = config_mgr.get();
@@ -85,6 +87,7 @@ pub fn spawn_market_feeds(
                 config.symbols.clone(),
                 InstrumentType::Spot,
                 store.clone(),
+                vault.clone(),
                 shutdown.clone(),
             )));
             handles.push(tokio::spawn(astralx::run_astralx_feed(
@@ -92,6 +95,7 @@ pub fn spawn_market_feeds(
                 perp_symbols.clone(),
                 InstrumentType::Perp,
                 store.clone(),
+                vault,
                 shutdown.clone(),
             )));
         }

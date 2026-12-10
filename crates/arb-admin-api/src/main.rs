@@ -104,6 +104,7 @@ async fn main() -> Result<()> {
             &config_mgr,
             &engine.store,
             &engine.sim_controller,
+            Some(engine.credential_vault.clone()),
             &shutdown_rx,
         )
     } else {

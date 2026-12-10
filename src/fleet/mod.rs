@@ -559,9 +559,11 @@ impl ClusterFleetCoordinator {
         ex: ExchangeId,
         engine: &ArbitrageEngine,
     ) -> (Option<String>, Option<String>, Option<String>) {
-        // 1. Prefer AES-256-GCM AccountRegistry primary enabled subaccount if keys are stored
+        // 1. Prefer AES-256-GCM AccountRegistry primary enabled subaccount if keys are stored (AstralX supports single API Key)
         if let Some(acc) = engine.account_registry.primary_for_exchange(ex) {
-            if !acc.encrypted_api_key.is_empty() && !acc.encrypted_api_secret.is_empty() {
+            if !acc.encrypted_api_key.is_empty()
+                && (ex == ExchangeId::Astralx || !acc.encrypted_api_secret.is_empty())
+            {
                 if let Ok((k, s, p)) = engine.account_registry.decrypt_credentials(&acc.account_id)
                 {
                     let clean = |v: String| {

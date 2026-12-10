@@ -365,8 +365,70 @@ impl ArbitrageEngine {
             exec_gate: Arc::new(tokio::sync::Mutex::new(())),
         };
 
+        engine.sync_registry_credentials_to_vault();
         let _ = engine.reconcile_subscriptions();
         engine
+    }
+
+    /// 将账户注册表（`AccountRegistry`）中已启用的加密密钥同步至运行时内存 `CredentialVault`，支持后台保存或清空密钥后实时生效。
+    pub fn sync_registry_credentials_to_vault(&self) {
+        for ex in ExchangeId::ALL {
+            let found = self
+                .account_registry
+                .primary_for_exchange(ex)
+                .filter(|a| !a.encrypted_api_key.is_empty())
+                .and_then(|a| {
+                    self.account_registry
+                        .decrypt_credentials(&a.account_id)
+                        .ok()
+                });
+            let payload = Self::build_vault_sync_payload(ex, found);
+            self.credential_vault.update(payload);
+        }
+    }
+
+    /// 组装单个交易所写入内存 `CredentialVault` 的更新或清空载荷（未配置环境变量兜底时清空内存旧密钥）。
+    fn build_vault_sync_payload(
+        ex: ExchangeId,
+        found: Option<(String, String, String)>,
+    ) -> crate::execution::live::UpdateCredentialsPayload {
+        let mut payload = crate::execution::live::UpdateCredentialsPayload::default();
+        match (ex, found) {
+            (ExchangeId::Binance, Some((k, s, _))) => {
+                payload.binance_key = Some(k);
+                payload.binance_secret = Some(s);
+            }
+            (ExchangeId::Okx, Some((k, s, p))) => {
+                payload.okx_key = Some(k);
+                payload.okx_secret = Some(s);
+                payload.okx_passphrase = Some(p);
+            }
+            (ExchangeId::Bybit, Some((k, s, _))) => {
+                payload.bybit_key = Some(k);
+                payload.bybit_secret = Some(s);
+            }
+            (ExchangeId::Astralx, Some((k, s, _))) => {
+                payload.astralx_key = Some(k);
+                payload.astralx_secret = Some(s).filter(|v| !v.trim().is_empty());
+            }
+            (ExchangeId::Hotcoin, Some((k, s, _))) => {
+                payload.hotcoin_key = Some(k);
+                payload.hotcoin_secret = Some(s);
+            }
+            (_, None) => {
+                let env_var = match ex {
+                    ExchangeId::Binance => "BINANCE_API_KEY",
+                    ExchangeId::Okx => "OKX_API_KEY",
+                    ExchangeId::Bybit => "BYBIT_API_KEY",
+                    ExchangeId::Astralx => "ASTRALX_API_KEY",
+                    ExchangeId::Hotcoin => "HOTCOIN_API_KEY",
+                };
+                if std::env::var(env_var).map_or(true, |v| v.trim().is_empty()) {
+                    payload.clear_exchange = Some(ex);
+                }
+            }
+        }
+        payload
     }
 
     /// Rebuilds the O(1) FNV-1a Inverted Symbol Dispatch Index & registers isolated strategy sandboxes

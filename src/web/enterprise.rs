@@ -444,6 +444,7 @@ pub async fn upsert_account(
     }
     match engine.account_registry.upsert(payload) {
         Ok(acc) => {
+            engine.sync_registry_credentials_to_vault();
             let (added, removed) = engine.reconcile_subscriptions();
             engine.audit_store.record(
                 sess.username,
@@ -505,6 +506,7 @@ pub async fn delete_account(
             .into_response();
     }
     let deleted = engine.account_registry.delete(&account_id);
+    engine.sync_registry_credentials_to_vault();
     let _ = engine.reconcile_subscriptions();
     let bg_engine = engine.clone();
     tokio::spawn(async move {
