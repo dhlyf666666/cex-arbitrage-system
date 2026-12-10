@@ -627,6 +627,7 @@ impl ClusterFleetCoordinator {
             bybit_spot_taker_bps: cfg.exchanges.bybit.taker_fee_bps,
             astralx_spot_taker_bps: cfg.exchanges.astralx.taker_fee_bps,
             isolated_venues: rk_snap.isolated_venues,
+            wallet_overrides: engine.catalog.list_non_default_wallets(),
             binance_key,
             binance_secret,
             okx_key,

@@ -2929,3 +2929,177 @@ async fn test_same_symbol_btc_exchange_a_runs_strategy_a_exchange_b_runs_strateg
         );
     }
 }
+
+#[tokio::test]
+async fn test_per_asset_wallet_deposit_withdraw_propagates_to_base_quote_risk_and_treasury() {
+    let engine = ArbitrageEngine::new(SystemConfig::default());
+    let now = Utc::now().timestamp_millis();
+
+    // 1. Suspend ONLY BTC withdrawal on Binance (BTC deposit remains open; USDT deposit & withdrawal remain open)
+    engine
+        .catalog
+        .set_wallet_transfer_status(ExchangeId::Binance, "BTC", true, false);
+
+    assert!(engine
+        .catalog
+        .is_asset_deposit_enabled(ExchangeId::Binance, "BTC"));
+    assert!(!engine
+        .catalog
+        .is_asset_withdraw_enabled(ExchangeId::Binance, "BTC"));
+    assert!(
+        !engine
+            .catalog
+            .is_wallet_healthy(ExchangeId::Binance, "BTC/USDT"),
+        "BTC/USDT Spot must be unhealthy when Base coin BTC withdrawal is suspended"
+    );
+    assert!(
+        !engine
+            .catalog
+            .is_wallet_healthy(ExchangeId::Binance, "ETH/BTC"),
+        "ETH/BTC Spot must ALSO be unhealthy when Quote coin BTC withdrawal is suspended"
+    );
+    assert!(
+        engine
+            .catalog
+            .is_wallet_healthy(ExchangeId::Binance, "ETH/USDT"),
+        "ETH/USDT must remain healthy when only BTC is suspended"
+    );
+
+    let eth_btc_spec = engine
+        .catalog
+        .get(ExchangeId::Binance, "ETH/BTC", InstrumentType::Spot)
+        .unwrap();
+    assert!(eth_btc_spec.deposit_enabled && eth_btc_spec.withdraw_enabled);
+    assert!(eth_btc_spec.quote_deposit_enabled && !eth_btc_spec.quote_withdraw_enabled);
+
+    // Perp leg on Binance BTC/USDT settles in USDT margin (not on-chain BTC), so Perp leg diagnosis must pass while USDT is healthy!
+    assert_eq!(
+        engine
+            .catalog
+            .leg_wallet_diagnosis(ExchangeId::Binance, "BTC/USDT", InstrumentType::Perp),
+        None
+    );
+    assert_eq!(
+        engine
+            .catalog
+            .leg_wallet_diagnosis(ExchangeId::Binance, "BTC/USDT", InstrumentType::Spot)
+            .as_deref(),
+        Some("BTC withdrawal suspended")
+    );
+
+    // Treasury must block BTC withdrawal FROM Binance, while allowing BTC deposit INTO Binance from OKX
+    engine
+        .portfolio
+        .set_spot_balance(ExchangeId::Binance, "BTC", dec!(1.0));
+    engine
+        .portfolio
+        .set_spot_balance(ExchangeId::Okx, "BTC", dec!(1.0));
+    let wd_err = engine
+        .treasury
+        .initiate_cross_chain_transfer(
+            &engine.portfolio,
+            &engine.catalog,
+            &engine.store,
+            ExchangeId::Binance,
+            ExchangeId::Okx,
+            "BTC",
+            dec!(0.1),
+        )
+        .unwrap_err();
+    assert!(wd_err
+        .to_string()
+        .to_lowercase()
+        .contains("btc withdrawal is currently suspended on binance"));
+
+    let dep_ok = engine
+        .treasury
+        .initiate_cross_chain_transfer(
+            &engine.portfolio,
+            &engine.catalog,
+            &engine.store,
+            ExchangeId::Okx,
+            ExchangeId::Binance,
+            "BTC",
+            dec!(0.1),
+        )
+        .expect("Depositing BTC from OKX into Binance must succeed while Binance BTC deposit=true");
+    assert_eq!(dep_ok.asset, "BTC");
+
+    // 2. Now suspend ONLY USDT deposit on OKX -> affects ALL */USDT pairs (both Spot AND Perp margin!) on OKX, while ETH/BTC on OKX stays healthy!
+    engine
+        .catalog
+        .set_wallet_transfer_status(ExchangeId::Okx, "USDT", false, true);
+    assert!(!engine
+        .catalog
+        .is_wallet_healthy(ExchangeId::Okx, "BTC/USDT"));
+    assert!(!engine
+        .catalog
+        .is_wallet_healthy(ExchangeId::Okx, "ETH/USDT"));
+    assert!(
+        engine.catalog.is_wallet_healthy(ExchangeId::Okx, "ETH/BTC"),
+        "OKX ETH/BTC does not use USDT and must stay healthy"
+    );
+    assert_eq!(
+        engine
+            .catalog
+            .leg_wallet_diagnosis(ExchangeId::Okx, "BTC/USDT", InstrumentType::Perp)
+            .as_deref(),
+        Some("USDT deposit suspended")
+    );
+
+    // RiskEngine must block Spatial Spot opportunity on OKX ETH/USDT even though ETH itself is open, because Quote coin USDT deposit is suspended!
+    let spatial_opp = cex_arbitrage_system::types::ArbitrageOpportunity {
+        id: uuid::Uuid::new_v4(),
+        strategy: StrategyKind::Spatial,
+        route_key: "spatial:binance->okx:ETH/USDT".to_string(),
+        summary: "Spatial ETH/USDT".to_string(),
+        gross_edge_bps: dec!(35.0),
+        estimated_fees_bps: dec!(16.0),
+        net_edge_bps: dec!(19.0),
+        notional_usd: dec!(1000),
+        expected_profit_usd: dec!(1.90),
+        annualized_yield_pct: None,
+        legs: vec![
+            cex_arbitrage_system::types::PlannedLeg {
+                leg_index: 0,
+                exchange: ExchangeId::Binance,
+                symbol: "ETH/USDT".to_string(),
+                instrument: InstrumentType::Spot,
+                side: cex_arbitrage_system::types::Side::Buy,
+                expected_price: dec!(3000),
+                quantity: dec!(0.33),
+            },
+            cex_arbitrage_system::types::PlannedLeg {
+                leg_index: 1,
+                exchange: ExchangeId::Okx,
+                symbol: "ETH/USDT".to_string(),
+                instrument: InstrumentType::Spot,
+                side: cex_arbitrage_system::types::Side::Sell,
+                expected_price: dec!(3010.5),
+                quantity: dec!(0.33),
+            },
+        ],
+        detected_at_ms: now,
+    };
+    let risk_err = engine
+        .risk_engine
+        .validate_opportunity(&spatial_opp, &engine.store, &engine.portfolio, now)
+        .unwrap_err();
+    match risk_err {
+        RiskRejectionReason::SuspiciousSpreadTrap { reason, .. } => {
+            assert!(reason.contains("USDT deposit suspended"));
+        }
+        other => panic!("Expected SuspiciousSpreadTrap for USDT deposit pause, got {other:?}"),
+    }
+
+    // 3. Verify distributed worker override snapshot & reset round-trip
+    let overrides = engine.catalog.list_non_default_wallets();
+    assert_eq!(overrides.len(), 2);
+    let worker_catalog = cex_arbitrage_system::catalog::InstrumentCatalog::new();
+    worker_catalog.apply_wallet_overrides(&overrides);
+    assert!(!worker_catalog.is_wallet_healthy(ExchangeId::Binance, "ETH/BTC"));
+    assert!(!worker_catalog.is_wallet_healthy(ExchangeId::Okx, "ETH/USDT"));
+    worker_catalog.apply_wallet_overrides(&[]);
+    assert!(worker_catalog.is_wallet_healthy(ExchangeId::Binance, "ETH/BTC"));
+    assert!(worker_catalog.is_wallet_healthy(ExchangeId::Okx, "ETH/USDT"));
+}

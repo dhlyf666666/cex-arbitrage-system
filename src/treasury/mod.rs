@@ -130,6 +130,20 @@ impl TreasuryEngine {
             anyhow::bail!("Invalid transfer parameters");
         }
         let asset_up = asset.trim().to_uppercase();
+        if !catalog.is_asset_withdraw_enabled(from_exchange, &asset_up) {
+            anyhow::bail!(
+                "{} withdrawal is currently suspended on {}",
+                asset_up,
+                from_exchange
+            );
+        }
+        if !catalog.is_asset_deposit_enabled(to_exchange, &asset_up) {
+            anyhow::bail!(
+                "{} deposit is currently suspended on {}",
+                asset_up,
+                to_exchange
+            );
+        }
         let avail = portfolio.spot_balance(from_exchange, &asset_up);
         if avail < amount {
             anyhow::bail!(

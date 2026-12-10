@@ -193,6 +193,17 @@ pub struct WorkerRegisterRequest {
     pub binary_version: String,
 }
 
+/// Per-coin wallet deposit & withdrawal health on a single exchange (independent of trading pair).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetWalletStatus {
+    pub exchange: ExchangeId,
+    pub asset: String,
+    pub deposit_enabled: bool,
+    pub withdraw_enabled: bool,
+    #[serde(default)]
+    pub open_chains: Vec<String>,
+}
+
 /// Hot-synced runtime parameters & internal execution credentials pushed from `arb-admin-api`
 /// to leased `arb-worker` nodes over the authenticated `X-Cluster-Node-Token` control channel.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -218,6 +229,8 @@ pub struct WorkerRuntimeConfigSync {
     pub astralx_spot_taker_bps: Decimal,
     #[serde(default)]
     pub isolated_venues: Vec<ExchangeId>,
+    #[serde(default)]
+    pub wallet_overrides: Vec<AssetWalletStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binance_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

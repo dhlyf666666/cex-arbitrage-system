@@ -531,6 +531,7 @@ pub async fn get_catalog(
     Json(json!({
         "ok": true,
         "specs": engine.catalog.list_specs(),
+        "asset_wallets": engine.catalog.list_asset_wallets(),
         "chains": engine.catalog.list_chains(),
     }))
     .into_response()
@@ -562,7 +563,12 @@ pub async fn upsert_catalog_spec(
         ),
         engine.config_mgr.version(),
     );
-    Json(json!({ "ok": true, "specs": engine.catalog.list_specs() })).into_response()
+    Json(json!({
+        "ok": true,
+        "specs": engine.catalog.list_specs(),
+        "asset_wallets": engine.catalog.list_asset_wallets(),
+    }))
+    .into_response()
 }
 
 pub async fn sync_catalog_live(
@@ -589,6 +595,7 @@ pub async fn sync_catalog_live(
                 "ok": true,
                 "synced_count": count,
                 "specs": engine.catalog.list_specs(),
+                "asset_wallets": engine.catalog.list_asset_wallets(),
                 "message": format!("Synced {} live tick/lot specs from OKX V5 & Binance Vision REST", count)
             }))
             .into_response()
@@ -637,6 +644,7 @@ pub async fn set_wallet_transfer_status(
     Json(json!({
         "ok": true,
         "specs": engine.catalog.list_specs(),
+        "asset_wallets": engine.catalog.list_asset_wallets(),
         "message": format!("Updated {} {} wallet transfer health", req.exchange, req.symbol_or_asset)
     }))
     .into_response()
