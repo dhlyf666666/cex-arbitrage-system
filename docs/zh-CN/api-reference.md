@@ -1,44 +1,75 @@
-# ArbitrageOS v1.0 — REST、RBAC 管理后台、WebSocket 与 Prometheus 接口参考
+# ArbitrageOS v4.0 — 五服务 REST、分布式节点 RPC、WebSocket 与 Prometheus 接口参考
 
 **[English](../en/api-reference.md)** | **简体中文**
 
-## 1. 双门户入口、实时流与可观测性端点
+## 1. 五服务端口与网络隔离边界总览
 
-| 方法与路径 | 说明 |
-|-----------|------|
-| `GET /` 或 `GET /desk` | Portal A：交易员实时作战工作台前端界面（6 大监控视图）。 |
-| `GET /admin` | Portal B：独立系统配置与风控管理后台前端界面（9 大配置模块）。 |
-| `GET /ws` | 实时 WebSocket 推送流（完整推送 `DashboardStatePayload` 全域状态）。 |
-| `GET /metrics` | Prometheus OpenMetrics 标准指标导出端点（含净收益、受保护总净值、在途资金、活跃/裁剪 WS Topic 数、熔断状态等）。 |
-| `GET /api/health` | 服务健康探针、当前配置版本号、撮合/行情模式与熔断开关状态。 |
-| `GET /api/state` | 获取包含账户、规则矩阵、策略实例、WS 分片、收益瀑布、碎股账本、资金对冲与 50ms 衰减在内的全量快照。 |
+| 独立服务（仓库） | 默认端口 | 鉴权方式 | 暴露端点范围 |
+|------------------|----------|----------|--------------|
+| **`arb-admin-api`** (`cex-arbitrage-system`) | `:8080` | `Authorization: Bearer <admin_token>`（拒绝 `Viewer` 登录，返回 `403`） | 管理控制 REST、集群租约调度、RBAC 账号管理、WebSocket `/ws?token=...`、内部节点 RPC |
+| **`arb-desk-api`** (`cex-arbitrage-desk-api`) | `:8081` | `Authorization: Bearer <desk_token>` | 纯只读脱敏快照 `/api/desk/*`、无锁 RCU `/ws?token=...`、`/metrics`（所有 `/api/admin/*` 与 `/api/control/*` 物理返回 `404`） |
+| **`arb-worker`** (`cex-arbitrage-worker`) | `:9091+` | 内网探针只读 | 仅暴露 `/worker/health` 与 Prometheus `/metrics` |
+| **管理后台前端** (`cex-arbitrage-admin-web`) | `:3000` | 前端登录门禁 | 静态资源、`/runtime-config.js`、`/healthz`（容器模式下 Nginx 同源反代 `:8080`） |
+| **只读观测台前端** (`cex-arbitrage-desk-web`) | `:3001` | 前端登录门禁 | 静态资源、`/runtime-config.js`、`/healthz`（容器模式下 Nginx 同源反代 `:8081`） |
 
-## 2. RBAC 认证与权限头说明
+---
 
-所有 `/api/admin/*` 与 `/api/control/*` 接口支持以下鉴权请求头：
-- `Authorization: Bearer <session_token>`（通过 `POST /api/auth/login` 登录获取）
-- `X-Simulated-Role: super_admin | risk_officer | quant_operator | viewer`（当 `ARB_REQUIRE_LOGIN=false` 本地工作站模式时支持一键模拟体验四级权限拦截）
+## 2. 企业级 RBAC 身份认证与在线会话管理 API（`arb-admin-api :8080`）
 
-## 3. 企业级 v1.0 核心管理后台 API 清单
+所有受保护接口强制校验加盐 10,000 轮 `PBKDF2-HMAC-SHA256` 签发的 `Authorization: Bearer <session_token>`：
 
-| 方法与路径 | 最低所需角色 | 功能说明 |
-|-----------|-------------|---------|
-| `POST /api/auth/login` | 公开 | 校验用户名密码并返回 RBAC 会话 Token。 |
-| `GET / PUT /api/admin/accounts` | `Viewer` / `SuperAdmin` | 查询或新增/更新多子账户（私钥经 `AES-256-GCM` 加密，支持 UTA 模式与负数返佣费率）。 |
-| `POST /api/admin/accounts/:id/diagnostics` | `QuantOperator` | 实测交易所 `/time` 接口 RTT 延迟并自动校准服务器 NTP 时钟偏移。 |
-| `GET /api/admin/catalog` | `Viewer` | 查询全量现货/永续标的精度规范与跨链公链费率状态表。 |
-| `POST /api/admin/catalog/sync` | `QuantOperator` | 一键从 OKX V5 与 Binance Vision REST 同步最新真实 `TickSize / LotSize`。 |
-| `POST /api/admin/catalog/wallet-status` | `QuantOperator` | 更新某所币种充提开放状态（暂停充提时自动激活黑天鹅假价差护盾）。 |
-| `GET / PUT / DELETE /api/admin/rules` | `Viewer` / `QuantOperator` | 增删改单币对 × 允许账户 × 方向禁行 × 专属深度规则，保存即刻触发 WS 订阅对账。 |
-| `GET / PUT /api/admin/instances` | `Viewer` / `QuantOperator` | 管理多策略实例与四阶灰度晋升（受 `RiskOfficer` 单笔最高硬顶约束）。 |
-| `POST /api/admin/presets/:id/instantiate` | `QuantOperator` | 一键将预设策略模板实例化至 `ShadowPaper` 影子跟盘。 |
-| `GET / PUT /api/admin/subscriptions/config` | `Viewer` / `QuantOperator` | 查看或热更新全局行情深度档位、推送频率、单连接流上限与分批订阅参数。 |
-| `POST /api/admin/treasury/transfer` | `QuantOperator` | 自动优选最低费率开放公链发起跨链划转，开启在途净值保护 (`Protected NAV`)。 |
-| `POST /api/admin/treasury/transfer/:id/settle` | `QuantOperator` | 确认链上在途划转到账目标交易所。 |
-| `POST / DELETE /api/admin/treasury/macro-hedge/sync` | `QuantOperator` | 一键同步或解除 100% 宏观现货底仓 Beta 永续空头对冲。 |
-| `POST /api/admin/oms/dust/sweep` | `QuantOperator` | 一键将达标（`>= $5`）的残余碎股尾差归集兑换为 USDT。 |
-| `POST /api/admin/backtest/run` | `QuantOperator` | 运行事件驱动网络 RTT 延迟衰减历史回放回测。 |
-| `GET / PUT /api/admin/risk/ceiling` | `Viewer` / `RiskOfficer` | 查询或修改风控总监最高硬顶 (`MasterRiskCeiling`) 与 5 重黑天鹅阈值。 |
-| `POST /api/admin/risk/isolate-venue` | `QuantOperator` | 一键隔离或恢复单个故障交易所（其余健康交易所继续无缝套利）。 |
-| `GET /api/admin/config/versions` | `Viewer` | 查询 SQLite `config_versions` 历史配置版本快照列表。 |
-| `POST /api/admin/config/rollback/:version` | `QuantOperator` | 一键将系统配置热回滚至指定历史版本 `version`。 |
+| 方法与路径 | 最低角色 | 功能说明 |
+|-----------|---------|---------|
+| `POST /api/auth/login` | 公开 | 校验用户名密码并返回会话 Token（`Viewer` 只读角色禁止登录后台，直接返回 `403 Forbidden`；连续失败触发防爆破锁定）。 |
+| `GET /api/auth/me` | 已登录操作员 | 查询当前会话身份、角色与细粒度操作权限位。 |
+| `POST /api/auth/logout` | 已登录操作员 | 主动注销并销毁当前 Bearer 会话。 |
+| `POST /api/auth/change-password` | 已登录操作员 | 校验旧密码后自助修改当前账号密码。 |
+| `GET / POST /api/admin/users` | `SuperAdmin` | 查询、新增或编辑员工账号及角色（禁用账号瞬间自动吊销其在 Admin 与 Desk 双端的活跃会话）。 |
+| `POST /api/admin/users/:username/reset-password` | `SuperAdmin` | 管理员重置指定员工密码并强制失效其旧会话。 |
+| `DELETE /api/admin/users/:username` | `SuperAdmin` | 删除员工账号（内置最后一名启用态 `SuperAdmin` 防误删保护）。 |
+| `GET / DELETE /api/admin/sessions/:id` | `SuperAdmin` | 查看全网在线会话并支持一键强制踢下线。 |
+
+---
+
+## 3. 分布式集群调度与节点内部通信 API（`arb-admin-api :8080`）
+
+| 方法与路径 | 鉴权要求 | 功能说明 |
+|-----------|---------|---------|
+| `GET /api/admin/fleet` | `Trader`+ | 查询在线 `arb-worker` 节点拓扑、实测交易所 RTT、策略租约分配与故障转移历史。 |
+| `POST /api/admin/fleet/assign` | `Trader`+ | 修改策略放置策略（`latency_affinity` / `least_loaded` / `manual_pin`）或在线迁移目标节点（自动递增 `lease_epoch`）。 |
+| `POST /api/admin/fleet/nodes/:id/drain` | `Trader`+ | 对指定 Worker 节点发起优雅维护排空（Drain）或恢复上线。 |
+| `POST /api/admin/fleet/nodes/:id/failover-drill` | `Trader`+ | 触发单节点断联演练，验证单调租约围栏与秒级自动漂移。 |
+| `PUT /api/admin/fleet/policy` | `RiskOfficer`+ | 更新自动故障转移开关、`lease_ttl_ms`（默认 `10s`）与心跳超时阈值。 |
+| `POST /api/v1/cluster/internal/register` | `X-Cluster-Node-Token` | `arb-worker` 启动注册，获取初始 `lease_epoch`、切片风控配额与 `WorkerRuntimeConfigSync`。 |
+| `POST /api/v1/cluster/internal/heartbeat` | `X-Cluster-Node-Token` | `1.5s` 心跳续租，上报进程 RSS/CPU、实测 RTT 与节点内多核分片快照 `ClusterRuntimeSnapshot`。 |
+| `POST /api/v1/cluster/internal/telemetry` | `X-Cluster-Node-Token` | `ResilientOutbox` 批量回传信号与成交（若上报过期 `lease_epoch`，返回防脑裂围栏拦截并令旧节点驻车）。 |
+| `GET /api/v1/cluster/internal/desk-snapshot` | `X-Cluster-Node-Token` | 供独立 `arb-desk-api (:8081)` 拉取已物理剥离 `accounts` 金库与 `rules` 内部规则的脱敏只读快照。 |
+
+---
+
+## 4. 核心业务配置与风控治理 API（`arb-admin-api :8080`）
+
+| 方法与路径 | 最低角色 | 功能说明 |
+|-----------|---------|---------|
+| `GET / PUT / DELETE /api/admin/accounts` | `SuperAdmin` | 管理多交易所主子账户（API Secret 经 `AES-256-GCM` 加密落库，支持 UTA 统一账户与负费率返佣）。 |
+| `POST /api/admin/accounts/:id/diagnostics` | `Trader`+ | 实测交易所 `/time` 接口 RTT 延迟并校准 NTP 时钟偏移。 |
+| `GET / PUT / DELETE /api/admin/rules` | `Trader`+ | 增删改单币对 × 允许账户 × 方向禁行 × 专属深度路由规则。 |
+| `GET / PUT / DELETE /api/admin/instances` | `Trader`+ | 管理 6 大模型策略实例与 `ShadowPaper -> CanaryLive (\$250) -> ProductionLive` 三阶灰度晋升。 |
+| `GET / PUT /api/admin/subscriptions/config` | `Trader`+ | 热更新全局盘口深度档位（`BBO` / `L2-5` / `L2-20` / `L2-50`）与连接池分片容量。 |
+| `POST /api/admin/treasury/transfer` | `Trader`+ | 优选最低费率开放公链发起跨所划转并开启在途净值保护（`Protected NAV`）。 |
+| `POST / DELETE /api/admin/treasury/macro-hedge/sync` | `Trader`+ | 一键同步或解除 100% 现货底仓 1x 永续空单保值对冲。 |
+| `GET / PUT /api/admin/risk/ceiling` | `RiskOfficer`+ | 查看或修改风控总监最高安全红线（`MasterRiskCeiling`）与黑天鹅熔断阈值。 |
+| `POST /api/admin/risk/isolate-venue` | `Trader`+ | 一键临时隔离或恢复单个异常交易所（`1.5s` 内热同步至全网 Worker）。 |
+| `GET / POST /api/admin/config/rollback/:version` | `Trader`+ | 查询 SQLite 历史配置快照并一键热回滚至任意历史版本。 |
+
+---
+
+## 5. 独立只读观测端 API（`arb-desk-api :8081`）
+
+| 方法与路径 | 鉴权要求 | 功能说明 |
+|-----------|---------|---------|
+| `POST /api/desk/auth/login` | 公开 | 观测员/审计员登录（允许 `Viewer` 及以上角色登录，签发独立只读 Desk 会话）。 |
+| `GET /api/desk/state` | `Bearer <desk_token>` | 获取脱敏全量监控快照（无 `accounts`、无 `rules`）。 |
+| `GET /api/desk/fleet` | `Bearer <desk_token>` | 获取只读分布式 Worker 节点状态与租约分布。 |
+| `GET /api/desk/export/executions.csv` | `Bearer <desk_token>` | 导出成交审计 CSV 对账单。 |
+| `GET /ws?token=<desk_token>` | `desk_token` | 零锁 `Arc<String>` RCU 实时监控 WebSocket 推送流。 |
