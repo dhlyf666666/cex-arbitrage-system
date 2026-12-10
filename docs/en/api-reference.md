@@ -55,12 +55,16 @@ All protected endpoints strictly enforce salted 10,000-round `PBKDF2-HMAC-SHA256
 | `POST /api/admin/accounts/:id/diagnostics` | `Trader`+ | Probe exchange `/time` REST endpoint for RTT latency and NTP clock offset. |
 | `GET / PUT / DELETE /api/admin/rules` | `Trader`+ | Manage per-symbol × account × blocked-direction × depth routing rules. |
 | `GET / PUT / DELETE /api/admin/instances` | `Trader`+ | Manage 6-archetype strategy instances across `ShadowPaper -> CanaryLive (\$250) -> ProductionLive`. |
+| `GET / PUT /api/admin/catalog` | `Trader`+ | Query or update the per-coin exchange wallet matrix (`asset_wallets`) and pair precision/multiplier specs (`specs`). |
+| `POST /api/admin/catalog/sync` | `Trader`+ | Synchronize live `price_tick` & `qty_step` specs from exchange public REST endpoints. |
+| `POST /api/admin/catalog/wallet-status` | `Trader`+ | Independently toggle `deposit_enabled` and `withdraw_enabled` per **Single Coin** (e.g., `BTC` or `USDT`) on an exchange — propagates to all Base/Quote Spot pairs, Treasury transfers, and distributed `arb-worker` nodes. |
 | `GET / PUT /api/admin/subscriptions/config` | `Trader`+ | Hot-update market depth tiers (`BBO` / `L2-5` / `L2-20` / `L2-50`) and WS connection shard limits. |
-| `POST /api/admin/treasury/transfer` | `Trader`+ | Route cross-exchange transfers via lowest-fee open chain with Protected In-Flight NAV. |
+| `POST /api/admin/treasury/transfer` | `Trader`+ | Validate source coin withdrawal & destination coin deposit health, then route cross-exchange transfers via lowest-fee open chain with Protected In-Flight NAV. |
 | `POST / DELETE /api/admin/treasury/macro-hedge/sync` | `Trader`+ | Sync or unwind 100% Spot base-inventory 1x Perp short protection. |
 | `GET / PUT /api/admin/risk/ceiling` | `RiskOfficer`+ | View or update `MasterRiskCeiling` hard limits and Black-Swan shield thresholds. |
 | `POST /api/admin/risk/isolate-venue` | `Trader`+ | Isolate or restore an individual exchange (hot-synced to all workers within `1.5s`). |
-| `GET / POST /api/admin/config/rollback/:version` | `Trader`+ | Inspect versioned SQLite TOML snapshots and 1-click hot-rollback to any historical version. |
+| `POST / PUT /api/admin/database/{test,config}` | `SuperAdmin` | Probe TLS RTT latency and zero-downtime hot-switch across Cloud `PostgreSQL` (default), Cloud `MySQL`, and local `SQLite`. |
+| `GET / POST /api/admin/config/rollback/:version` | `Trader`+ | Inspect versioned relational DB TOML snapshots and 1-click hot-rollback to any historical version. |
 
 ---
 

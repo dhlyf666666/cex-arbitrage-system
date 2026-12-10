@@ -55,12 +55,16 @@
 | `POST /api/admin/accounts/:id/diagnostics` | `Trader`+ | 实测交易所 `/time` 接口 RTT 延迟并校准 NTP 时钟偏移。 |
 | `GET / PUT / DELETE /api/admin/rules` | `Trader`+ | 增删改单币对 × 允许账户 × 方向禁行 × 专属深度路由规则。 |
 | `GET / PUT / DELETE /api/admin/instances` | `Trader`+ | 管理 6 大模型策略实例与 `ShadowPaper -> CanaryLive (\$250) -> ProductionLive` 三阶灰度晋升。 |
+| `GET / PUT /api/admin/catalog` | `Trader`+ | 查询或更新各交易所单币种钱包充提矩阵（`asset_wallets`）与交易对精度/合约面值规则（`specs`）。 |
+| `POST /api/admin/catalog/sync` | `Trader`+ | 一键从交易所公开 REST 接口同步最新 `price_tick` 与 `qty_step` 下单精度。 |
+| `POST /api/admin/catalog/wallet-status` | `Trader`+ | 按**单一币种**（如 `BTC` 或 `USDT`）独立设置某交易所的充币（`deposit_enabled`）与提币（`withdraw_enabled`）状态，自动联动所有 Base/Quote 现货对、资金划转及全网 Worker 节点。 |
 | `GET / PUT /api/admin/subscriptions/config` | `Trader`+ | 热更新全局盘口深度档位（`BBO` / `L2-5` / `L2-20` / `L2-50`）与连接池分片容量。 |
-| `POST /api/admin/treasury/transfer` | `Trader`+ | 优选最低费率开放公链发起跨所划转并开启在途净值保护（`Protected NAV`）。 |
+| `POST /api/admin/treasury/transfer` | `Trader`+ | 校验源所提币与目标所充币状态后，优选最低费率开放公链发起跨所划转并开启在途净值保护（`Protected NAV`）。 |
 | `POST / DELETE /api/admin/treasury/macro-hedge/sync` | `Trader`+ | 一键同步或解除 100% 现货底仓 1x 永续空单保值对冲。 |
 | `GET / PUT /api/admin/risk/ceiling` | `RiskOfficer`+ | 查看或修改风控总监最高安全红线（`MasterRiskCeiling`）与黑天鹅熔断阈值。 |
 | `POST /api/admin/risk/isolate-venue` | `Trader`+ | 一键临时隔离或恢复单个异常交易所（`1.5s` 内热同步至全网 Worker）。 |
-| `GET / POST /api/admin/config/rollback/:version` | `Trader`+ | 查询 SQLite 历史配置快照并一键热回滚至任意历史版本。 |
+| `POST / PUT /api/admin/database/{test,config}` | `SuperAdmin` | 云端 `PostgreSQL`（默认）/ `MySQL` / `SQLite` 连通性 TLS RTT 探测与零停机热切换。 |
+| `GET / POST /api/admin/config/rollback/:version` | `Trader`+ | 查询关系库历史配置快照并一键热回滚至任意历史版本。 |
 
 ---
 
