@@ -402,8 +402,14 @@ pub async fn list_accounts(
     .into_response()
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct UpsertModeQuery {
+    pub mode: Option<String>,
+}
+
 pub async fn upsert_account(
     headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<UpsertModeQuery>,
     State(engine): State<ArbitrageEngine>,
     Json(payload): Json<UpsertAccountPayload>,
 ) -> impl IntoResponse {
@@ -417,6 +423,21 @@ pub async fn upsert_account(
             Json(json!({
                 "ok": false,
                 "error": "RBAC Denied: only SuperAdmin may manage exchange API accounts & encrypted secrets"
+            })),
+        )
+            .into_response();
+    }
+    if q.mode.as_deref() == Some("create")
+        && engine
+            .account_registry
+            .get(payload.account_id.trim())
+            .is_some()
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "error": format!("账户标识 '{}' 已存在，请更换新的账户 ID 或直接点击现有行的【编辑】", payload.account_id.trim())
             })),
         )
             .into_response();
@@ -668,6 +689,7 @@ pub async fn list_rules(
 
 pub async fn upsert_rule(
     headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<UpsertModeQuery>,
     State(engine): State<ArbitrageEngine>,
     Json(rule): Json<SymbolRoutingRule>,
 ) -> impl IntoResponse {
@@ -675,6 +697,20 @@ pub async fn upsert_rule(
         Ok(s) => s,
         Err(err) => return err.into_response(),
     };
+    let norm_sym = rule.symbol.trim().to_uppercase();
+    if q.mode.as_deref() == Some("create") && engine.rule_engine.get_rule(&norm_sym).is_some() {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "error": format!(
+                    "交易币对 '{}' 已存在！【套利币对管理】每个币对只需配置 1 条全局规则；若需同一币对跑多套不同策略，请前往【套利策略管理】点击『+ 新建自定义策略』",
+                    norm_sym
+                )
+            })),
+        )
+            .into_response();
+    }
     let saved = engine.rule_engine.upsert_rule(rule);
     let (added, removed) = engine.reconcile_subscriptions();
     engine.audit_store.record(
