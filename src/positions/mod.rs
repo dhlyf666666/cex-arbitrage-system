@@ -95,6 +95,13 @@ impl PositionManager {
         }
     }
 
+    pub fn flush_all_to_db(&self) {
+        let snapshot: Vec<HedgedPosition> = self.positions.read().clone();
+        for pos in &snapshot {
+            let _ = self.db.upsert_position(pos);
+        }
+    }
+
     pub fn open_count(&self) -> usize {
         self.positions
             .read()

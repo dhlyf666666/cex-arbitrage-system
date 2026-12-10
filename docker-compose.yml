@@ -21,6 +21,10 @@ services:
       ARB_EXECUTION_MODE: ${ARB_EXECUTION_MODE:-paper}
       ARB_FEED_MODE: ${ARB_FEED_MODE:-hybrid_auto}
       ARB_CLUSTER_SECRET: ${ARB_CLUSTER_SECRET:-arb-cluster-v4-prod-hmac-token}
+      ARB_MASTER_KEY: ${ARB_MASTER_KEY:-change-this-to-a-strong-production-master-passphrase}
+      ARB_DATABASE_DRIVER: ${ARB_DATABASE_DRIVER:-postgres}
+      ARB_DATABASE_URL: ${ARB_DATABASE_URL:-}
+      ARB_DATABASE_FALLBACK_SQLITE: ${ARB_DATABASE_FALLBACK_SQLITE:-true}
       ARB_DATA_DIR: /app/data
     volumes:
       - ./config:/app/config:ro

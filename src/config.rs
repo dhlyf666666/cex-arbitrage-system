@@ -25,12 +25,136 @@ pub enum FeedMode {
     Live,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DatabaseDriver {
+    /// Cloud or self-hosted PostgreSQL (Default: Aiven, Supabase, Neon, AWS/Alibaba RDS)
+    #[default]
+    #[serde(alias = "pg", alias = "postgresql")]
+    Postgres,
+    /// Cloud or self-hosted MySQL 8.x / TiDB Cloud Serverless / MariaDB
+    #[serde(alias = "mariadb", alias = "tidb")]
+    Mysql,
+    /// Embedded local SQLite WAL file (`data/arbitrage.db`)
+    Sqlite,
+}
+
+impl DatabaseDriver {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DatabaseDriver::Postgres => "postgres",
+            DatabaseDriver::Mysql => "mysql",
+            DatabaseDriver::Sqlite => "sqlite",
+        }
+    }
+
+    pub fn parse_flexible(raw: &str) -> Option<Self> {
+        match raw.trim().to_lowercase().as_str() {
+            "postgres" | "postgresql" | "pg" => Some(DatabaseDriver::Postgres),
+            "mysql" | "tidb" | "mariadb" => Some(DatabaseDriver::Mysql),
+            "sqlite" | "sqlite3" => Some(DatabaseDriver::Sqlite),
+            _ => None,
+        }
+    }
+}
+
+fn default_db_max_conns() -> u32 {
+    10
+}
+fn default_db_min_conns() -> u32 {
+    1
+}
+fn default_db_connect_timeout_ms() -> u64 {
+    5000
+}
+fn default_db_fallback_sqlite() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatabaseConfig {
+    #[serde(default)]
+    pub driver: DatabaseDriver,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default = "default_db_max_conns")]
+    pub max_connections: u32,
+    #[serde(default = "default_db_min_conns")]
+    pub min_connections: u32,
+    #[serde(default = "default_db_connect_timeout_ms")]
+    pub connect_timeout_ms: u64,
+    #[serde(default = "default_db_fallback_sqlite")]
+    pub fallback_to_sqlite: bool,
+}
+
+impl Default for DatabaseConfig {
+    fn default() -> Self {
+        Self {
+            driver: DatabaseDriver::Postgres,
+            url: String::new(),
+            max_connections: 10,
+            min_connections: 1,
+            connect_timeout_ms: 5000,
+            fallback_to_sqlite: true,
+        }
+    }
+}
+
+impl DatabaseConfig {
+    /// Resolves effective SQL driver from explicit `driver` setting and URL scheme.
+    pub fn effective_driver(&self) -> DatabaseDriver {
+        let trimmed = self.url.trim().to_lowercase();
+        if trimmed.starts_with("mysql://") || trimmed.starts_with("mariadb://") {
+            DatabaseDriver::Mysql
+        } else if trimmed.starts_with("postgres://") || trimmed.starts_with("postgresql://") {
+            DatabaseDriver::Postgres
+        } else if trimmed.starts_with("sqlite:") {
+            DatabaseDriver::Sqlite
+        } else {
+            self.driver
+        }
+    }
+
+    pub fn masked_url(&self) -> String {
+        mask_database_url(&self.url)
+    }
+}
+
+/// Masks any password inside a database connection URL (`postgres://user:****@host:5432/db`).
+pub fn mask_database_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(mut parsed) = url::Url::parse(trimmed) {
+        if parsed.password().is_some() {
+            let _ = parsed.set_password(Some("****"));
+        }
+        return parsed.to_string();
+    }
+    if let (Some(scheme_sep), Some(at_pos)) = (trimmed.find("://"), trimmed.rfind('@')) {
+        let auth_part = &trimmed[scheme_sep + 3..at_pos];
+        if let Some(colon_pos) = auth_part.find(':') {
+            let user = &auth_part[..colon_pos];
+            return format!(
+                "{}://{}:****@{}",
+                &trimmed[..scheme_sep],
+                user,
+                &trimmed[at_pos + 1..]
+            );
+        }
+    }
+    trimmed.to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemConfig {
     pub execution_mode: ExecutionMode,
     pub feed_mode: FeedMode,
     pub symbols: Vec<String>,
     pub server: ServerConfig,
+    #[serde(default)]
+    pub database: DatabaseConfig,
     #[serde(default)]
     pub cluster: ClusterRuntimeConfig,
     pub exchanges: ExchangesConfig,
@@ -62,7 +186,7 @@ impl Default for ClusterRuntimeConfig {
             wal_batch_size: 64,
             wal_flush_interval_ms: 40,
             strategy_sla_budget_us: 8000,
-            rcu_books_cap: 48,
+            rcu_books_cap: 64,
         }
     }
 }
@@ -370,6 +494,28 @@ impl SystemConfig {
         if let Ok(port_str) = env::var("ARB_SERVER_PORT") {
             if let Ok(port) = port_str.parse::<u16>() {
                 cfg.server.port = port;
+            }
+        }
+
+        if let Ok(drv_str) = env::var("ARB_DATABASE_DRIVER").or_else(|_| env::var("DB_DRIVER")) {
+            if let Some(drv) = DatabaseDriver::parse_flexible(&drv_str) {
+                cfg.database.driver = drv;
+            }
+        }
+
+        if let Ok(db_url) = env::var("ARB_DATABASE_URL").or_else(|_| env::var("DATABASE_URL")) {
+            let trimmed = db_url.trim();
+            if !trimmed.is_empty() {
+                cfg.database.url = trimmed.to_string();
+                cfg.database.driver = cfg.database.effective_driver();
+            }
+        }
+
+        if let Ok(fb_str) = env::var("ARB_DATABASE_FALLBACK_SQLITE") {
+            match fb_str.trim().to_lowercase().as_str() {
+                "false" | "0" | "no" => cfg.database.fallback_to_sqlite = false,
+                "true" | "1" | "yes" => cfg.database.fallback_to_sqlite = true,
+                _ => {}
             }
         }
 

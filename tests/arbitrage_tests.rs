@@ -2268,3 +2268,448 @@ async fn test_astralx_v10_hmac_signature_ws_parsing_and_arbitrage_routing() {
         opps
     );
 }
+
+#[test]
+fn test_cloud_database_default_postgres_url_masking_and_dsn_sanitizers() {
+    use cex_arbitrage_system::config::{mask_database_url, DatabaseConfig, DatabaseDriver};
+    use cex_arbitrage_system::persistence::cloud_sql::{sanitize_mysql_url, sanitize_postgres_url};
+
+    // 1. Default driver MUST be PostgreSQL with safe SQLite cold-boot fallback
+    let def_cfg = SystemConfig::default();
+    assert_eq!(def_cfg.database.driver, DatabaseDriver::Postgres);
+    assert!(def_cfg.database.fallback_to_sqlite);
+    assert_eq!(def_cfg.database.max_connections, 10);
+
+    // 2. Scheme inference overrides mismatched driver string cleanly
+    let auto_mysql = DatabaseConfig {
+        driver: DatabaseDriver::Postgres,
+        url: "mysql://root:SuperSecret99!@gateway01.tidbcloud.com:4000/arbitrage?sslaccept=strict"
+            .to_string(),
+        ..DatabaseConfig::default()
+    };
+    assert_eq!(auto_mysql.effective_driver(), DatabaseDriver::Mysql);
+
+    // 3. Password masking redacts credentials without losing host/port/db/query
+    let masked = mask_database_url(
+        "postgres://avnadmin:TopSecretPass123@pg-demo.aivencloud.com:25060/defaultdb?sslmode=require",
+    );
+    assert!(!masked.contains("TopSecretPass123"));
+    assert!(masked.contains("avnadmin:****@pg-demo.aivencloud.com:25060/defaultdb?sslmode=require"));
+
+    // 4. Supabase PgBouncer port-6543 query flags are stripped for sqlx compatibility
+    let supa = sanitize_postgres_url(
+        "postgresql://postgres.ref:pwd@aws-0-ap-northeast-1.pooler.supabase.com:6543/postgres?pgbouncer=true&connection_limit=5&sslmode=require",
+    );
+    assert!(!supa.contains("pgbouncer="));
+    assert!(!supa.contains("connection_limit="));
+    assert!(supa.contains("sslmode=require"));
+
+    // 5. TiDB Cloud Serverless sslaccept=strict normalizes to sqlx ssl-mode=VERIFY_IDENTITY
+    let tidb = sanitize_mysql_url(
+        "mysql://user.root:pwd@gateway01.ap-northeast-1.prod.aws.tidbcloud.com:4000/test?sslaccept=strict",
+    );
+    assert!(tidb.contains("ssl-mode=VERIFY_IDENTITY"));
+}
+
+#[test]
+fn test_full_9_table_governance_and_encrypted_vault_restart_recovery() {
+    use cex_arbitrage_system::accounts::{
+        AccountEnvironment, AccountMarginMode, UpsertAccountPayload,
+    };
+    use cex_arbitrage_system::persistence::ConfigManager;
+    use cex_arbitrage_system::rules::{
+        InstanceLifecycleStage, StrategyArchetype, StrategyInstance, SymbolRoutingRule,
+    };
+    use cex_arbitrage_system::security::UserRole;
+    use cex_arbitrage_system::subscription::DepthTier;
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("arb_9table_recovery_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // Boot #1: mutate RBAC user, AES-256-GCM ExchangeAccount, SymbolRoutingRule, and StrategyInstance
+    {
+        let cfg_mgr = ConfigManager::new(SystemConfig::default(), Some(&tmp_dir));
+        let engine = ArbitrageEngine::try_new_with_persistence(cfg_mgr, Some(&tmp_dir))
+            .expect("boot #1 persistence init");
+
+        engine
+            .rbac
+            .upsert_user(
+                "cloud_ops".to_string(),
+                "Cloud DB Operator".to_string(),
+                UserRole::QuantOperator,
+                Some("CloudPass123!".to_string()),
+                true,
+            )
+            .unwrap();
+
+        engine
+            .account_registry
+            .upsert(UpsertAccountPayload {
+                account_id: "astralx-main".to_string(),
+                label: "AstralX Live Prop Vault".to_string(),
+                exchange: ExchangeId::Astralx,
+                enabled: true,
+                environment: AccountEnvironment::Mainnet,
+                margin_mode: AccountMarginMode::ClassicSplit,
+                vip_tier: "VIP3".to_string(),
+                spot_maker_bps: dec!(5.0),
+                spot_taker_bps: dec!(7.0),
+                perp_maker_bps: dec!(1.5),
+                perp_taker_bps: dec!(3.8),
+                platform_token_fee_discount: false,
+                max_orders_per_sec: 30,
+                rest_weight_per_min: 1800,
+                raw_api_key: Some("AST_LIVE_KEY_987654321".to_string()),
+                raw_api_secret: Some("AST_LIVE_SECRET_ABCDEF123456".to_string()),
+                raw_passphrase: None,
+            })
+            .unwrap();
+
+        engine.rule_engine.upsert_rule(SymbolRoutingRule {
+            symbol: "AVAX/USDT".to_string(),
+            enabled: true,
+            category_tag: "ALTCOIN".to_string(),
+            spot_account_ids: vec!["bn-main".to_string(), "astralx-main".to_string()],
+            perp_account_ids: vec!["bn-main".to_string()],
+            blocked_directions: vec![],
+            depth_tier_override: Some(DepthTier::L2Top20),
+            min_net_spread_bps_override: Some(dec!(8.5)),
+            max_order_usd_override: Some(dec!(1200)),
+            slippage_bps_override: Some(dec!(2.0)),
+        });
+
+        engine.rule_engine.upsert_instance(StrategyInstance {
+            instance_id: "inst-avax-cloud-test".to_string(),
+            name: "AVAX Cloud Persisted Sniper".to_string(),
+            archetype: StrategyArchetype::DislocationWickSniper,
+            stage: InstanceLifecycleStage::CanaryLive,
+            enabled: true,
+            allocated_capital_usd: dec!(5000),
+            symbols: vec!["AVAX/USDT".to_string()],
+            account_ids: vec!["bn-main".to_string(), "astralx-main".to_string()],
+            depth_tier: DepthTier::L2Top20,
+            min_net_spread_bps: dec!(175.0),
+            order_notional_usd: dec!(500),
+            maker_timeout_ms: 0,
+            twap_slice_usd: dec!(500),
+            max_breakeven_days: dec!(0.5),
+            daily_fee_budget_usd: Decimal::ZERO,
+            realized_pnl_usd: Decimal::ZERO,
+            trades_count: 0,
+            shadow_signals_count: 0,
+            alpha_decay_50ms_survival_pct: dec!(92.0),
+        });
+    }
+
+    // Boot #2: fresh in-memory engine reading from persisted relational tables
+    {
+        let cfg_mgr2 = ConfigManager::new(SystemConfig::default(), Some(&tmp_dir));
+        let engine2 = ArbitrageEngine::try_new_with_persistence(cfg_mgr2, Some(&tmp_dir))
+            .expect("boot #2 persistence reload");
+
+        // 1. RBAC user & PBKDF2 login survived
+        let sess = engine2.rbac.login("cloud_ops", "CloudPass123!").unwrap();
+        assert_eq!(sess.role, UserRole::QuantOperator);
+
+        // 2. ExchangeAccount & AES-256-GCM ciphertexts survived AND public JSON hides ciphertexts
+        let ast = engine2.account_registry.get("astralx-main").unwrap();
+        assert_eq!(ast.environment, AccountEnvironment::Mainnet);
+        assert_eq!(ast.vip_tier, "VIP3");
+        let pub_json = serde_json::to_string(&ast).unwrap();
+        assert!(!pub_json.contains("enc:v1:"));
+        assert!(!pub_json.contains("AST_LIVE_SECRET_ABCDEF123456"));
+        let (dec_k, dec_s, _) = engine2
+            .account_registry
+            .decrypt_credentials("astralx-main")
+            .unwrap();
+        assert_eq!(dec_k, "AST_LIVE_KEY_987654321");
+        assert_eq!(dec_s, "AST_LIVE_SECRET_ABCDEF123456");
+
+        // 3. Routing rule & StrategyInstance survived
+        assert!(engine2.rule_engine.get_rule("AVAX/USDT").is_some());
+        assert!(engine2
+            .rule_engine
+            .list_instances()
+            .iter()
+            .any(|i| i.instance_id == "inst-avax-cloud-test"));
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn test_database_admin_api_rbac_and_zero_password_leakage() {
+    use cex_arbitrage_system::config::DatabaseDriver;
+
+    let mut cfg = SystemConfig::default();
+    cfg.database.driver = DatabaseDriver::Postgres;
+    cfg.database.url =
+        "postgres://dbadmin:UltraConfidentialPwd88!@127.0.0.1:59999/arbitrage".to_string();
+    cfg.database.connect_timeout_ms = 600;
+    cfg.database.fallback_to_sqlite = true;
+
+    let engine = ArbitrageEngine::new(cfg);
+    let app = build_router(engine.clone());
+
+    let admin_tok = engine.rbac.login("admin", "admin123").unwrap().token;
+    let trader_tok = engine.rbac.login("trader", "trader123").unwrap().token;
+
+    // 1. GET /api/admin/config MUST mask the database password in BOTH JSON config and toml_raw
+    let resp_cfg = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/admin/config")
+                .header("authorization", format!("Bearer {}", admin_tok))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_cfg.status(), StatusCode::OK);
+    let body_str = String::from_utf8(
+        to_bytes(resp_cfg.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        !body_str.contains("UltraConfidentialPwd88!"),
+        "Raw DB password leaked in /api/admin/config!"
+    );
+    assert!(body_str.contains("dbadmin:****@127.0.0.1:59999/arbitrage"));
+
+    // 2. QuantOperator (`trader`) MUST receive 403 Forbidden on POST /api/admin/database/test & PUT /api/admin/database/config
+    let resp_forbidden = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/database/test")
+                .header("authorization", format!("Bearer {}", trader_tok))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "driver": "sqlite",
+                        "url": "",
+                        "max_connections": 5,
+                        "min_connections": 1,
+                        "connect_timeout_ms": 2000,
+                        "fallback_to_sqlite": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_forbidden.status(), StatusCode::FORBIDDEN);
+
+    // 3. SuperAdmin (`admin`) succeeds probing & hot-switching to explicit SQLite mode
+    let resp_probe = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/database/test")
+                .header("authorization", format!("Bearer {}", admin_tok))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "driver": "sqlite",
+                        "url": "",
+                        "max_connections": 5,
+                        "min_connections": 1,
+                        "connect_timeout_ms": 2000,
+                        "fallback_to_sqlite": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_probe.status(), StatusCode::OK);
+    let probe_val: Value =
+        serde_json::from_slice(&to_bytes(resp_probe.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(probe_val["ok"], true);
+    assert_eq!(probe_val["probe"]["driver"], "sqlite");
+
+    // 4. When live PostgreSQL / MySQL URLs are present, verify HTTP PUT /api/admin/database/config
+    // and async Axum domain mutations inside an active Tokio runtime!
+    for (drv, env_key) in [
+        ("postgres", "TEST_POSTGRES_URL"),
+        ("mysql", "TEST_MYSQL_URL"),
+    ] {
+        if let Ok(live_url) = std::env::var(env_key) {
+            if live_url.trim().is_empty() {
+                continue;
+            }
+            let resp_sw = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri("/api/admin/database/config")
+                        .header("authorization", format!("Bearer {}", admin_tok))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "driver": drv,
+                                "url": live_url,
+                                "max_connections": 6,
+                                "min_connections": 1,
+                                "connect_timeout_ms": 5000,
+                                "fallback_to_sqlite": true
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp_sw.status(), StatusCode::OK);
+            let sw_val: Value =
+                serde_json::from_slice(&to_bytes(resp_sw.into_body(), 65536).await.unwrap())
+                    .unwrap();
+            assert_eq!(sw_val["ok"], true);
+            assert_eq!(sw_val["status"]["active_driver"], drv);
+            assert!(
+                sw_val["config"]["database"]["url"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(":****@"),
+                "PUT /api/admin/database/config response must mask password"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_live_cloud_postgres_and_mysql_hot_switch_when_env_present() {
+    use cex_arbitrage_system::accounts::{
+        AccountEnvironment, AccountMarginMode, UpsertAccountPayload,
+    };
+    use cex_arbitrage_system::config::{DatabaseConfig, DatabaseDriver};
+    use cex_arbitrage_system::persistence::{ConfigManager, WalPersistenceOp};
+    use cex_arbitrage_system::types::ExecutionReport;
+
+    let pg_url = std::env::var("TEST_POSTGRES_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let my_url = std::env::var("TEST_MYSQL_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    if pg_url.is_none() && my_url.is_none() {
+        return;
+    }
+
+    let engine = ArbitrageEngine::new(SystemConfig::default());
+    engine
+        .account_registry
+        .upsert(UpsertAccountPayload {
+            account_id: "astralx-cloud-vault".to_string(),
+            label: "AstralX Cloud Synced Vault".to_string(),
+            exchange: ExchangeId::Astralx,
+            enabled: true,
+            environment: AccountEnvironment::Mainnet,
+            margin_mode: AccountMarginMode::ClassicSplit,
+            vip_tier: "VIP2".to_string(),
+            spot_maker_bps: dec!(6.0),
+            spot_taker_bps: dec!(8.0),
+            perp_maker_bps: dec!(2.0),
+            perp_taker_bps: dec!(4.0),
+            platform_token_fee_discount: false,
+            max_orders_per_sec: 25,
+            rest_weight_per_min: 1200,
+            raw_api_key: Some("CLOUD_KEY_PG_MY_001".to_string()),
+            raw_api_secret: Some("CLOUD_SEC_PG_MY_002".to_string()),
+            raw_passphrase: None,
+        })
+        .unwrap();
+
+    for (driver, url_opt) in [
+        (DatabaseDriver::Postgres, pg_url),
+        (DatabaseDriver::Mysql, my_url),
+    ] {
+        let Some(dsn) = url_opt else { continue };
+        let target_cfg = DatabaseConfig {
+            driver,
+            url: dsn.clone(),
+            max_connections: 6,
+            min_connections: 1,
+            connect_timeout_ms: 8000,
+            fallback_to_sqlite: false,
+        };
+
+        // 1. Probe connection
+        let probe = engine.db.probe_candidate(&target_cfg).unwrap();
+        assert!(probe.ok);
+        assert_eq!(probe.driver, driver);
+
+        // 2. Live zero-downtime hot-switch -> replicates all 9 governance domains into real Postgres / MySQL!
+        let snap = engine
+            .hot_switch_database("admin", target_cfg.clone())
+            .unwrap();
+        assert_eq!(snap.active_driver, driver);
+        assert!(!snap.using_sqlite_fallback);
+        assert!(snap.counts.rbac_users >= 4);
+        assert!(snap.counts.exchange_accounts >= 5);
+        assert!(snap.counts.routing_rules >= 7);
+        assert!(snap.counts.strategy_instances >= 5);
+
+        // 3. Test transactional WAL batch write + filtered query_executions
+        let sample_exec = ExecutionReport {
+            execution_id: uuid::Uuid::new_v4(),
+            opportunity_id: uuid::Uuid::new_v4(),
+            strategy: StrategyKind::Spatial,
+            summary: format!("Live {:?} BTC/USDT Spatial Fill", driver),
+            status: ExecutionStatus::Filled,
+            expected_profit_usd: dec!(3.50),
+            realized_pnl_usd: dec!(3.25),
+            total_fees_usd: dec!(0.65),
+            notional_usd: dec!(1500),
+            leg_results: vec![],
+            rollback_results: vec![],
+            total_latency_us: 420,
+            timestamp_ms: Utc::now().timestamp_millis(),
+            notes: format!("Live {:?} WAL batch test", driver),
+        };
+        engine
+            .db
+            .insert_wal_batch(&[WalPersistenceOp::Execution(Box::new(sample_exec.clone()))])
+            .unwrap();
+
+        let queried_all = engine.db.query_executions(None, None, 10).unwrap();
+        assert!(queried_all
+            .iter()
+            .any(|e| e.execution_id == sample_exec.execution_id));
+        let queried_spatial = engine
+            .db
+            .query_executions(Some("Spatial"), Some("Filled"), 10)
+            .unwrap();
+        assert!(queried_spatial
+            .iter()
+            .any(|e| e.execution_id == sample_exec.execution_id));
+
+        // 4. Cold-boot a second ArbitrageEngine directly against this real Postgres / MySQL database
+        // and verify AES-256-GCM credentials decrypt identically!
+        let cold_sys = SystemConfig {
+            database: target_cfg,
+            ..SystemConfig::default()
+        };
+        let cold_engine =
+            ArbitrageEngine::try_new_with_persistence(ConfigManager::new(cold_sys, None), None)
+                .expect("cold boot directly from live cloud SQL engine");
+        let (k, s, _) = cold_engine
+            .account_registry
+            .decrypt_credentials("astralx-cloud-vault")
+            .unwrap();
+        assert_eq!(k, "CLOUD_KEY_PG_MY_001");
+        assert_eq!(s, "CLOUD_SEC_PG_MY_002");
+    }
+}

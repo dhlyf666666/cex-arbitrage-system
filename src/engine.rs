@@ -168,10 +168,30 @@ impl ArbitrageEngine {
         Self::new_with_persistence(ConfigManager::new(config, None), None)
     }
 
-    pub fn new_with_persistence(mut config_mgr: ConfigManager, data_dir: Option<&Path>) -> Self {
+    pub fn new_with_persistence(config_mgr: ConfigManager, data_dir: Option<&Path>) -> Self {
+        let fallback_mgr = config_mgr.clone();
+        Self::try_new_with_persistence(config_mgr, data_dir).unwrap_or_else(|err| {
+            tracing::error!(
+                "Database initialization error ({}); falling back to embedded SQLite",
+                err
+            );
+            let db = SqliteStore::open(data_dir).unwrap_or_default();
+            Self::build_with_store(fallback_mgr, db)
+        })
+    }
+
+    pub fn try_new_with_persistence(
+        config_mgr: ConfigManager,
+        data_dir: Option<&Path>,
+    ) -> anyhow::Result<Self> {
         let initial_cfg = config_mgr.get();
-        let db = SqliteStore::open(data_dir).unwrap_or_default();
-        config_mgr.attach_sqlite(db.clone());
+        let db = SqliteStore::open_from_config(&initial_cfg.database, data_dir)?;
+        Ok(Self::build_with_store(config_mgr, db))
+    }
+
+    fn build_with_store(mut config_mgr: ConfigManager, db: SqliteStore) -> Self {
+        let initial_cfg = config_mgr.get();
+        config_mgr.attach_store(db.clone());
 
         let audit_store = AuditStore::new_with_db(db.clone());
         let alert_mgr = AlertManager::new(config_mgr.clone(), db.clone());
@@ -179,10 +199,10 @@ impl ArbitrageEngine {
         let credential_vault = CredentialVault::from_env();
         let cipher = SecretCipher::from_env();
         let rbac = RbacManager::new_with_db(db.clone());
-        let account_registry = AccountRegistry::new(cipher);
+        let account_registry = AccountRegistry::new_with_db(cipher, Some(db.clone()));
         let catalog = InstrumentCatalog::new();
         let sub_governor = SubscriptionGovernor::default();
-        let rule_engine = RuleAndInstanceEngine::new();
+        let rule_engine = RuleAndInstanceEngine::new_with_db(Some(db.clone()));
         let oms = OmsAccountingEngine::new();
         let treasury = TreasuryEngine::new();
         let backtest_lab = BacktestAndDecayLab::new();
@@ -294,6 +314,63 @@ impl ArbitrageEngine {
 
         let _ = engine.reconcile_subscriptions();
         engine
+    }
+
+    /// Resolves a candidate `DatabaseConfig` whose `url` may contain masked `:****@` placeholder
+    /// from the Admin Console UI by substituting the active in-memory password when applicable.
+    pub fn resolve_candidate_database_config(
+        &self,
+        mut candidate: crate::config::DatabaseConfig,
+    ) -> crate::config::DatabaseConfig {
+        let current = self.config_mgr.get().database;
+        if candidate.url.contains(":****@") {
+            if candidate.url.trim() == current.masked_url().trim() {
+                candidate.url = current.url;
+            } else if let (Ok(mut cand_u), Ok(curr_u)) = (
+                url::Url::parse(candidate.url.trim()),
+                url::Url::parse(current.url.trim()),
+            ) {
+                if let Some(pwd) = curr_u.password() {
+                    let _ = cand_u.set_password(Some(pwd));
+                    candidate.url = cand_u.to_string();
+                }
+            }
+        }
+        candidate
+    }
+
+    /// Connects to a new database backend (Cloud PostgreSQL, Cloud MySQL / TiDB, or Local SQLite)
+    /// without restarting the process and replicates active control-plane governance state into it.
+    pub fn hot_switch_database(
+        &self,
+        actor: &str,
+        next_raw: crate::config::DatabaseConfig,
+    ) -> anyhow::Result<crate::persistence::DatabaseStatusSnapshot> {
+        let next_cfg = self.resolve_candidate_database_config(next_raw);
+        let status_after_connect = self.db.hot_switch(&next_cfg)?;
+
+        // Replicate active control-plane governance state into the newly switched relational store
+        self.rbac.flush_all_to_db();
+        self.account_registry.flush_all_to_db();
+        self.rule_engine.flush_all_to_db();
+        self.position_mgr.flush_all_to_db();
+        self.config_mgr.flush_history_to_db();
+
+        let summary = format!(
+            "Hot-switched persistence database to {:?} ({})",
+            status_after_connect.active_driver, status_after_connect.endpoint_masked
+        );
+        let (ver, _) = self
+            .config_mgr
+            .update_with_note(true, actor, &summary, |cfg| {
+                cfg.database = next_cfg.clone();
+                Ok(())
+            })?;
+
+        self.audit_store
+            .record(actor, "database", "hot_switch_database", summary, ver);
+
+        Ok(self.db.status_snapshot(&next_cfg))
     }
 
     /// Rebuilds the O(1) FNV-1a Inverted Symbol Dispatch Index & registers isolated strategy sandboxes

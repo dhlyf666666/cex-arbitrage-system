@@ -1,0 +1,1396 @@
+use std::str::FromStr;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use sqlx::mysql::{MySqlConnectOptions, MySqlPool, MySqlPoolOptions};
+use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
+use sqlx::Row;
+
+use crate::alerts::SystemAlert;
+use crate::config::{mask_database_url, DatabaseConfig, DatabaseDriver};
+use crate::persistence::{AuditEntry, ConfigVersionRecord, WalPersistenceOp};
+use crate::positions::HedgedPosition;
+use crate::types::ExecutionReport;
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct DatabaseTableCounts {
+    pub rbac_users: u64,
+    pub exchange_accounts: u64,
+    pub routing_rules: u64,
+    pub strategy_instances: u64,
+    pub config_versions: u64,
+    pub executions: u64,
+    pub audit_logs: u64,
+}
+
+enum CloudDriverPool {
+    Postgres(PgPool),
+    Mysql(MySqlPool),
+}
+
+struct BackgroundRuntime(Option<tokio::runtime::Runtime>);
+
+impl BackgroundRuntime {
+    fn get(&self) -> &tokio::runtime::Runtime {
+        self.0.as_ref().expect("BackgroundRuntime active")
+    }
+}
+
+impl Drop for BackgroundRuntime {
+    fn drop(&mut self) {
+        if let Some(rt) = self.0.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
+pub struct CloudSqlPool {
+    backend: CloudDriverPool,
+    rt: BackgroundRuntime,
+    driver: DatabaseDriver,
+    masked_endpoint: String,
+    max_connections: u32,
+}
+
+/// Strips ORM-only query flags (`pgbouncer`, `connection_limit`, `pool_timeout`, `schema`)
+/// so Supabase, Neon, Aiven, and Prisma-formatted PostgreSQL URLs parse cleanly in `sqlx`.
+pub fn sanitize_postgres_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Ok(mut parsed) = url::Url::parse(trimmed) else {
+        return trimmed.to_string();
+    };
+    let kept: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(k, _)| {
+            !matches!(
+                k.to_lowercase().as_str(),
+                "pgbouncer" | "connection_limit" | "pool_timeout" | "schema" | "connect_timeout"
+            )
+        })
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    parsed.set_query(None);
+    if !kept.is_empty() {
+        let mut qp = parsed.query_pairs_mut();
+        for (k, v) in kept {
+            qp.append_pair(&k, &v);
+        }
+    }
+    parsed.to_string()
+}
+
+/// Normalizes TiDB Cloud Serverless, PlanetScale, Prisma, and Aiven MySQL SSL query parameters
+/// into `sqlx-mysql` standard `ssl-mode` flags.
+pub fn sanitize_mysql_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Ok(mut parsed) = url::Url::parse(trimmed) else {
+        return trimmed.to_string();
+    };
+    let mut kept: Vec<(String, String)> = Vec::new();
+    let mut has_ssl_mode = false;
+    for (k, v) in parsed.query_pairs() {
+        let kl = k.to_lowercase();
+        match kl.as_str() {
+            "ssl-mode" | "ssl_mode" | "sslmode" => {
+                has_ssl_mode = true;
+                kept.push(("ssl-mode".to_string(), v.into_owned()));
+            }
+            "sslaccept" => {
+                if !has_ssl_mode {
+                    let mapped = if v.eq_ignore_ascii_case("strict") {
+                        "VERIFY_IDENTITY"
+                    } else {
+                        "REQUIRED"
+                    };
+                    has_ssl_mode = true;
+                    kept.push(("ssl-mode".to_string(), mapped.to_string()));
+                }
+            }
+            "ssl" => {
+                if !has_ssl_mode && !v.eq_ignore_ascii_case("false") && v != "0" {
+                    has_ssl_mode = true;
+                    kept.push(("ssl-mode".to_string(), "REQUIRED".to_string()));
+                }
+            }
+            "connection_limit" | "pool_timeout" | "connect_timeout" => {}
+            _ => kept.push((k.into_owned(), v.into_owned())),
+        }
+    }
+    parsed.set_query(None);
+    if !kept.is_empty() {
+        let mut qp = parsed.query_pairs_mut();
+        for (k, v) in kept {
+            qp.append_pair(&k, &v);
+        }
+    }
+    parsed.to_string()
+}
+
+fn run_on_db_runtime<F, T>(rt: &tokio::runtime::Runtime, fut: F) -> T
+where
+    F: std::future::Future<Output = T> + Send,
+    T: Send,
+{
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::scope(|s| {
+            s.spawn(|| rt.block_on(fut))
+                .join()
+                .expect("cloud database runtime thread panicked")
+        })
+    } else {
+        rt.block_on(fut)
+    }
+}
+
+impl CloudSqlPool {
+    pub fn connect(cfg: &DatabaseConfig) -> Result<Self> {
+        let driver = cfg.effective_driver();
+        let raw_url = cfg.url.trim();
+        if raw_url.is_empty() {
+            anyhow::bail!("Cloud database URL cannot be empty for driver {:?}", driver);
+        }
+
+        let rt = BackgroundRuntime(Some(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("arb-cloud-db")
+                .enable_all()
+                .build()
+                .context("failed to initialize cloud database async I/O runtime")?,
+        ));
+
+        let max_conns = cfg.max_connections.clamp(1, 64);
+        let min_conns = cfg.min_connections.min(max_conns);
+        let timeout = Duration::from_millis(cfg.connect_timeout_ms.clamp(1000, 30_000));
+        let masked = mask_database_url(raw_url);
+
+        let backend = match driver {
+            DatabaseDriver::Postgres => {
+                let cleaned = sanitize_postgres_url(raw_url);
+                let opts = PgConnectOptions::from_str(&cleaned)
+                    .with_context(|| format!("invalid PostgreSQL connection URL ({})", masked))?
+                    // Zero statement cache ensures 100% compatibility with Supabase Transaction Pooler (:6543 / PgBouncer) & Neon Pooler
+                    .statement_cache_capacity(0);
+
+                let pool = run_on_db_runtime(rt.get(), async {
+                    PgPoolOptions::new()
+                        .max_connections(max_conns)
+                        .min_connections(min_conns)
+                        .acquire_timeout(timeout)
+                        .idle_timeout(Duration::from_secs(180))
+                        .max_lifetime(Duration::from_secs(900))
+                        .test_before_acquire(true)
+                        .connect_with(opts)
+                        .await
+                })
+                .with_context(|| format!("failed to connect to PostgreSQL ({})", masked))?;
+                CloudDriverPool::Postgres(pool)
+            }
+            DatabaseDriver::Mysql => {
+                let cleaned = sanitize_mysql_url(raw_url);
+                let opts = MySqlConnectOptions::from_str(&cleaned)
+                    .with_context(|| format!("invalid MySQL/TiDB connection URL ({})", masked))?
+                    .statement_cache_capacity(0);
+
+                let pool = run_on_db_runtime(rt.get(), async {
+                    MySqlPoolOptions::new()
+                        .max_connections(max_conns)
+                        .min_connections(min_conns)
+                        .acquire_timeout(timeout)
+                        .idle_timeout(Duration::from_secs(180))
+                        .max_lifetime(Duration::from_secs(900))
+                        .test_before_acquire(true)
+                        .connect_with(opts)
+                        .await
+                })
+                .with_context(|| format!("failed to connect to MySQL/TiDB ({})", masked))?;
+                CloudDriverPool::Mysql(pool)
+            }
+            DatabaseDriver::Sqlite => {
+                anyhow::bail!("CloudSqlPool::connect does not handle embedded SQLite");
+            }
+        };
+
+        let instance = Self {
+            rt,
+            backend,
+            driver,
+            masked_endpoint: masked,
+            max_connections: max_conns,
+        };
+        instance.init_schema()?;
+        Ok(instance)
+    }
+
+    pub fn driver(&self) -> DatabaseDriver {
+        self.driver
+    }
+
+    pub fn masked_endpoint(&self) -> &str {
+        &self.masked_endpoint
+    }
+
+    pub fn max_connections(&self) -> u32 {
+        self.max_connections
+    }
+
+    fn block_on<F, T>(&self, fut: F) -> T
+    where
+        F: std::future::Future<Output = T> + Send,
+        T: Send,
+    {
+        run_on_db_runtime(self.rt.get(), fut)
+    }
+
+    fn init_schema(&self) -> Result<()> {
+        match &self.backend {
+            CloudDriverPool::Postgres(pool) => self.block_on(async {
+                let ddl_statements = [
+                    "CREATE TABLE IF NOT EXISTS executions (
+                        execution_id VARCHAR(128) PRIMARY KEY,
+                        timestamp_ms BIGINT NOT NULL,
+                        strategy VARCHAR(64) NOT NULL,
+                        status VARCHAR(64) NOT NULL,
+                        notional_usd VARCHAR(64) NOT NULL,
+                        realized_pnl_usd VARCHAR(64) NOT NULL,
+                        payload_json TEXT NOT NULL
+                    )",
+                    "CREATE INDEX IF NOT EXISTS idx_exec_ts ON executions(timestamp_ms DESC)",
+                    "CREATE TABLE IF NOT EXISTS hedged_positions (
+                        position_id VARCHAR(128) PRIMARY KEY,
+                        status VARCHAR(32) NOT NULL,
+                        opened_at_ms BIGINT NOT NULL,
+                        payload_json TEXT NOT NULL
+                    )",
+                    "CREATE INDEX IF NOT EXISTS idx_pos_status ON hedged_positions(status, opened_at_ms DESC)",
+                    "CREATE TABLE IF NOT EXISTS system_alerts (
+                        alert_id VARCHAR(128) PRIMARY KEY,
+                        timestamp_ms BIGINT NOT NULL,
+                        severity VARCHAR(32) NOT NULL,
+                        acknowledged INTEGER NOT NULL DEFAULT 0,
+                        payload_json TEXT NOT NULL
+                    )",
+                    "CREATE INDEX IF NOT EXISTS idx_alerts_ts ON system_alerts(timestamp_ms DESC)",
+                    "CREATE TABLE IF NOT EXISTS audit_logs (
+                        id VARCHAR(128) PRIMARY KEY,
+                        timestamp_ms BIGINT NOT NULL,
+                        category VARCHAR(64) NOT NULL,
+                        config_version BIGINT NOT NULL,
+                        payload_json TEXT NOT NULL
+                    )",
+                    "CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_logs(timestamp_ms DESC)",
+                    "CREATE TABLE IF NOT EXISTS config_versions (
+                        version BIGINT PRIMARY KEY,
+                        timestamp_ms BIGINT NOT NULL,
+                        actor VARCHAR(128) NOT NULL,
+                        note TEXT NOT NULL,
+                        toml_snapshot TEXT NOT NULL
+                    )",
+                    "CREATE TABLE IF NOT EXISTS rbac_users (
+                        username VARCHAR(128) PRIMARY KEY,
+                        payload_json TEXT NOT NULL
+                    )",
+                    "CREATE TABLE IF NOT EXISTS exchange_accounts (
+                        account_id VARCHAR(128) PRIMARY KEY,
+                        exchange VARCHAR(32) NOT NULL,
+                        updated_at_ms BIGINT NOT NULL,
+                        payload_json TEXT NOT NULL
+                    )",
+                    "CREATE TABLE IF NOT EXISTS routing_rules (
+                        symbol VARCHAR(64) PRIMARY KEY,
+                        enabled INTEGER NOT NULL DEFAULT 1,
+                        updated_at_ms BIGINT NOT NULL,
+                        payload_json TEXT NOT NULL
+                    )",
+                    "CREATE TABLE IF NOT EXISTS strategy_instances (
+                        instance_id VARCHAR(128) PRIMARY KEY,
+                        archetype VARCHAR(64) NOT NULL,
+                        updated_at_ms BIGINT NOT NULL,
+                        payload_json TEXT NOT NULL
+                    )",
+                ];
+                for stmt in ddl_statements {
+                    sqlx::query(stmt).execute(pool).await?;
+                }
+                Ok::<(), anyhow::Error>(())
+            }),
+            CloudDriverPool::Mysql(pool) => self.block_on(async {
+                let ddl_statements = [
+                    "CREATE TABLE IF NOT EXISTS executions (
+                        execution_id VARCHAR(128) PRIMARY KEY,
+                        timestamp_ms BIGINT NOT NULL,
+                        strategy VARCHAR(64) NOT NULL,
+                        status VARCHAR(64) NOT NULL,
+                        notional_usd VARCHAR(64) NOT NULL,
+                        realized_pnl_usd VARCHAR(64) NOT NULL,
+                        payload_json LONGTEXT NOT NULL,
+                        INDEX idx_exec_ts (timestamp_ms)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+                    "CREATE TABLE IF NOT EXISTS hedged_positions (
+                        position_id VARCHAR(128) PRIMARY KEY,
+                        status VARCHAR(32) NOT NULL,
+                        opened_at_ms BIGINT NOT NULL,
+                        payload_json LONGTEXT NOT NULL,
+                        INDEX idx_pos_status (status, opened_at_ms)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+                    "CREATE TABLE IF NOT EXISTS system_alerts (
+                        alert_id VARCHAR(128) PRIMARY KEY,
+                        timestamp_ms BIGINT NOT NULL,
+                        severity VARCHAR(32) NOT NULL,
+                        acknowledged INT NOT NULL DEFAULT 0,
+                        payload_json LONGTEXT NOT NULL,
+                        INDEX idx_alerts_ts (timestamp_ms)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+                    "CREATE TABLE IF NOT EXISTS audit_logs (
+                        id VARCHAR(128) PRIMARY KEY,
+                        timestamp_ms BIGINT NOT NULL,
+                        category VARCHAR(64) NOT NULL,
+                        config_version BIGINT NOT NULL,
+                        payload_json LONGTEXT NOT NULL,
+                        INDEX idx_audit_ts (timestamp_ms)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+                    "CREATE TABLE IF NOT EXISTS config_versions (
+                        version BIGINT PRIMARY KEY,
+                        timestamp_ms BIGINT NOT NULL,
+                        actor VARCHAR(128) NOT NULL,
+                        note TEXT NOT NULL,
+                        toml_snapshot LONGTEXT NOT NULL
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+                    "CREATE TABLE IF NOT EXISTS rbac_users (
+                        username VARCHAR(128) PRIMARY KEY,
+                        payload_json LONGTEXT NOT NULL
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+                    "CREATE TABLE IF NOT EXISTS exchange_accounts (
+                        account_id VARCHAR(128) PRIMARY KEY,
+                        exchange VARCHAR(32) NOT NULL,
+                        updated_at_ms BIGINT NOT NULL,
+                        payload_json LONGTEXT NOT NULL
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+                    "CREATE TABLE IF NOT EXISTS routing_rules (
+                        symbol VARCHAR(64) PRIMARY KEY,
+                        enabled INT NOT NULL DEFAULT 1,
+                        updated_at_ms BIGINT NOT NULL,
+                        payload_json LONGTEXT NOT NULL
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+                    "CREATE TABLE IF NOT EXISTS strategy_instances (
+                        instance_id VARCHAR(128) PRIMARY KEY,
+                        archetype VARCHAR(64) NOT NULL,
+                        updated_at_ms BIGINT NOT NULL,
+                        payload_json LONGTEXT NOT NULL
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+                ];
+                for stmt in ddl_statements {
+                    sqlx::query(stmt).execute(pool).await?;
+                }
+                Ok::<(), anyhow::Error>(())
+            }),
+        }
+    }
+
+    pub fn ping_and_version(&self) -> Result<(u64, String)> {
+        let started = Instant::now();
+        let ver: String = match &self.backend {
+            CloudDriverPool::Postgres(pool) => self.block_on(async {
+                let row = sqlx::query("SELECT version()").fetch_one(pool).await?;
+                Ok::<String, anyhow::Error>(row.try_get::<String, _>(0).unwrap_or_default())
+            })?,
+            CloudDriverPool::Mysql(pool) => self.block_on(async {
+                let row = sqlx::query("SELECT VERSION()").fetch_one(pool).await?;
+                Ok::<String, anyhow::Error>(row.try_get::<String, _>(0).unwrap_or_default())
+            })?,
+        };
+        let rtt_ms = (started.elapsed().as_millis() as u64).max(1);
+        Ok((rtt_ms, ver))
+    }
+
+    pub fn table_counts(&self) -> Result<DatabaseTableCounts> {
+        let sql = "SELECT
+            (SELECT COUNT(*) FROM rbac_users),
+            (SELECT COUNT(*) FROM exchange_accounts),
+            (SELECT COUNT(*) FROM routing_rules),
+            (SELECT COUNT(*) FROM strategy_instances),
+            (SELECT COUNT(*) FROM config_versions),
+            (SELECT COUNT(*) FROM executions),
+            (SELECT COUNT(*) FROM audit_logs)";
+        match &self.backend {
+            CloudDriverPool::Postgres(pool) => self.block_on(async {
+                let row = sqlx::query(sql).fetch_one(pool).await?;
+                Ok(DatabaseTableCounts {
+                    rbac_users: row.try_get::<i64, _>(0).unwrap_or(0).max(0) as u64,
+                    exchange_accounts: row.try_get::<i64, _>(1).unwrap_or(0).max(0) as u64,
+                    routing_rules: row.try_get::<i64, _>(2).unwrap_or(0).max(0) as u64,
+                    strategy_instances: row.try_get::<i64, _>(3).unwrap_or(0).max(0) as u64,
+                    config_versions: row.try_get::<i64, _>(4).unwrap_or(0).max(0) as u64,
+                    executions: row.try_get::<i64, _>(5).unwrap_or(0).max(0) as u64,
+                    audit_logs: row.try_get::<i64, _>(6).unwrap_or(0).max(0) as u64,
+                })
+            }),
+            CloudDriverPool::Mysql(pool) => self.block_on(async {
+                let row = sqlx::query(sql).fetch_one(pool).await?;
+                Ok(DatabaseTableCounts {
+                    rbac_users: row.try_get::<i64, _>(0).unwrap_or(0).max(0) as u64,
+                    exchange_accounts: row.try_get::<i64, _>(1).unwrap_or(0).max(0) as u64,
+                    routing_rules: row.try_get::<i64, _>(2).unwrap_or(0).max(0) as u64,
+                    strategy_instances: row.try_get::<i64, _>(3).unwrap_or(0).max(0) as u64,
+                    config_versions: row.try_get::<i64, _>(4).unwrap_or(0).max(0) as u64,
+                    executions: row.try_get::<i64, _>(5).unwrap_or(0).max(0) as u64,
+                    audit_logs: row.try_get::<i64, _>(6).unwrap_or(0).max(0) as u64,
+                })
+            }),
+        }
+    }
+
+    pub fn insert_execution(&self, report: &ExecutionReport) -> Result<()> {
+        let json_str = serde_json::to_string(report)?;
+        let id = report.execution_id.to_string();
+        let strat = format!("{:?}", report.strategy).to_lowercase();
+        let status = format!("{:?}", report.status).to_lowercase();
+        let notional = report.notional_usd.to_string();
+        let pnl = report.realized_pnl_usd.to_string();
+
+        match &self.backend {
+            CloudDriverPool::Postgres(pool) => self.block_on(async {
+                sqlx::query(
+                    "INSERT INTO executions (execution_id, timestamp_ms, strategy, status, notional_usd, realized_pnl_usd, payload_json)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7)
+                     ON CONFLICT (execution_id) DO UPDATE SET
+                        timestamp_ms = EXCLUDED.timestamp_ms,
+                        strategy = EXCLUDED.strategy,
+                        status = EXCLUDED.status,
+                        notional_usd = EXCLUDED.notional_usd,
+                        realized_pnl_usd = EXCLUDED.realized_pnl_usd,
+                        payload_json = EXCLUDED.payload_json",
+                )
+                .bind(&id)
+                .bind(report.timestamp_ms)
+                .bind(&strat)
+                .bind(&status)
+                .bind(&notional)
+                .bind(&pnl)
+                .bind(&json_str)
+                .execute(pool)
+                .await?;
+                Ok(())
+            }),
+            CloudDriverPool::Mysql(pool) => self.block_on(async {
+                sqlx::query(
+                    "INSERT INTO executions (execution_id, timestamp_ms, strategy, status, notional_usd, realized_pnl_usd, payload_json)
+                     VALUES (?, ?, ?, ?, ?, ?, ?)
+                     ON DUPLICATE KEY UPDATE
+                        timestamp_ms = VALUES(timestamp_ms),
+                        strategy = VALUES(strategy),
+                        status = VALUES(status),
+                        notional_usd = VALUES(notional_usd),
+                        realized_pnl_usd = VALUES(realized_pnl_usd),
+                        payload_json = VALUES(payload_json)",
+                )
+                .bind(&id)
+                .bind(report.timestamp_ms)
+                .bind(&strat)
+                .bind(&status)
+                .bind(&notional)
+                .bind(&pnl)
+                .bind(&json_str)
+                .execute(pool)
+                .await?;
+                Ok(())
+            }),
+        }
+    }
+
+    pub fn insert_wal_batch(&self, batch: &[WalPersistenceOp]) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        match &self.backend {
+            CloudDriverPool::Postgres(pool) => self.block_on(async {
+                let mut tx = pool.begin().await?;
+                for op in batch {
+                    match op {
+                        WalPersistenceOp::Execution(report) => {
+                            if let Ok(json_str) = serde_json::to_string(report) {
+                                sqlx::query(
+                                    "INSERT INTO executions (execution_id, timestamp_ms, strategy, status, notional_usd, realized_pnl_usd, payload_json)
+                                     VALUES ($1, $2, $3, $4, $5, $6, $7)
+                                     ON CONFLICT (execution_id) DO UPDATE SET
+                                        timestamp_ms = EXCLUDED.timestamp_ms,
+                                        strategy = EXCLUDED.strategy,
+                                        status = EXCLUDED.status,
+                                        notional_usd = EXCLUDED.notional_usd,
+                                        realized_pnl_usd = EXCLUDED.realized_pnl_usd,
+                                        payload_json = EXCLUDED.payload_json",
+                                )
+                                .bind(report.execution_id.to_string())
+                                .bind(report.timestamp_ms)
+                                .bind(format!("{:?}", report.strategy).to_lowercase())
+                                .bind(format!("{:?}", report.status).to_lowercase())
+                                .bind(report.notional_usd.to_string())
+                                .bind(report.realized_pnl_usd.to_string())
+                                .bind(json_str)
+                                .execute(&mut *tx)
+                                .await?;
+                            }
+                        }
+                        WalPersistenceOp::Audit(entry) => {
+                            if let Ok(json_str) = serde_json::to_string(entry) {
+                                sqlx::query(
+                                    "INSERT INTO audit_logs (id, timestamp_ms, category, config_version, payload_json)
+                                     VALUES ($1, $2, $3, $4, $5)
+                                     ON CONFLICT (id) DO UPDATE SET
+                                        timestamp_ms = EXCLUDED.timestamp_ms,
+                                        category = EXCLUDED.category,
+                                        config_version = EXCLUDED.config_version,
+                                        payload_json = EXCLUDED.payload_json",
+                                )
+                                .bind(entry.id.to_string())
+                                .bind(entry.timestamp_ms)
+                                .bind(&entry.category)
+                                .bind(entry.config_version as i64)
+                                .bind(json_str)
+                                .execute(&mut *tx)
+                                .await?;
+                            }
+                        }
+                    }
+                }
+                tx.commit().await?;
+                Ok(())
+            }),
+            CloudDriverPool::Mysql(pool) => self.block_on(async {
+                let mut tx = pool.begin().await?;
+                for op in batch {
+                    match op {
+                        WalPersistenceOp::Execution(report) => {
+                            if let Ok(json_str) = serde_json::to_string(report) {
+                                sqlx::query(
+                                    "INSERT INTO executions (execution_id, timestamp_ms, strategy, status, notional_usd, realized_pnl_usd, payload_json)
+                                     VALUES (?, ?, ?, ?, ?, ?, ?)
+                                     ON DUPLICATE KEY UPDATE
+                                        timestamp_ms = VALUES(timestamp_ms),
+                                        strategy = VALUES(strategy),
+                                        status = VALUES(status),
+                                        notional_usd = VALUES(notional_usd),
+                                        realized_pnl_usd = VALUES(realized_pnl_usd),
+                                        payload_json = VALUES(payload_json)",
+                                )
+                                .bind(report.execution_id.to_string())
+                                .bind(report.timestamp_ms)
+                                .bind(format!("{:?}", report.strategy).to_lowercase())
+                                .bind(format!("{:?}", report.status).to_lowercase())
+                                .bind(report.notional_usd.to_string())
+                                .bind(report.realized_pnl_usd.to_string())
+                                .bind(json_str)
+                                .execute(&mut *tx)
+                                .await?;
+                            }
+                        }
+                        WalPersistenceOp::Audit(entry) => {
+                            if let Ok(json_str) = serde_json::to_string(entry) {
+                                sqlx::query(
+                                    "INSERT INTO audit_logs (id, timestamp_ms, category, config_version, payload_json)
+                                     VALUES (?, ?, ?, ?, ?)
+                                     ON DUPLICATE KEY UPDATE
+                                        timestamp_ms = VALUES(timestamp_ms),
+                                        category = VALUES(category),
+                                        config_version = VALUES(config_version),
+                                        payload_json = VALUES(payload_json)",
+                                )
+                                .bind(entry.id.to_string())
+                                .bind(entry.timestamp_ms)
+                                .bind(&entry.category)
+                                .bind(entry.config_version as i64)
+                                .bind(json_str)
+                                .execute(&mut *tx)
+                                .await?;
+                            }
+                        }
+                    }
+                }
+                tx.commit().await?;
+                Ok(())
+            }),
+        }
+    }
+
+    pub fn query_executions(
+        &self,
+        strategy_filter: Option<&str>,
+        status_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ExecutionReport>> {
+        let raw_rows: Vec<String> = match &self.backend {
+            CloudDriverPool::Postgres(pool) => self.block_on(async {
+                let rows = sqlx::query(
+                    "SELECT payload_json FROM executions
+                     WHERE ($1::TEXT IS NULL OR strategy = $1)
+                       AND ($2::TEXT IS NULL OR status = $2)
+                     ORDER BY timestamp_ms DESC
+                     LIMIT $3",
+                )
+                .bind(strategy_filter)
+                .bind(status_filter)
+                .bind(limit as i64)
+                .fetch_all(pool)
+                .await?;
+                Ok::<Vec<String>, anyhow::Error>(
+                    rows.into_iter()
+                        .filter_map(|r| r.try_get::<String, _>(0).ok())
+                        .collect(),
+                )
+            })?,
+            CloudDriverPool::Mysql(pool) => self.block_on(async {
+                let rows = sqlx::query(
+                    "SELECT payload_json FROM executions
+                     WHERE (? IS NULL OR strategy = ?)
+                       AND (? IS NULL OR status = ?)
+                     ORDER BY timestamp_ms DESC
+                     LIMIT ?",
+                )
+                .bind(strategy_filter)
+                .bind(strategy_filter)
+                .bind(status_filter)
+                .bind(status_filter)
+                .bind(limit as i64)
+                .fetch_all(pool)
+                .await?;
+                Ok::<Vec<String>, anyhow::Error>(
+                    rows.into_iter()
+                        .filter_map(|r| r.try_get::<String, _>(0).ok())
+                        .collect(),
+                )
+            })?,
+        };
+        Ok(raw_rows
+            .into_iter()
+            .filter_map(|s| serde_json::from_str::<ExecutionReport>(&s).ok())
+            .collect())
+    }
+
+    pub fn upsert_position(&self, pos: &HedgedPosition) -> Result<()> {
+        let json_str = serde_json::to_string(pos)?;
+        let status_str = match pos.status {
+            crate::positions::PositionStatus::Open => "open",
+            crate::positions::PositionStatus::Closed => "closed",
+        };
+        let pid = pos.id.to_string();
+        match &self.backend {
+            CloudDriverPool::Postgres(pool) => self.block_on(async {
+                sqlx::query(
+                    "INSERT INTO hedged_positions (position_id, status, opened_at_ms, payload_json)
+                     VALUES ($1, $2, $3, $4)
+                     ON CONFLICT (position_id) DO UPDATE SET
+                        status = EXCLUDED.status,
+                        opened_at_ms = EXCLUDED.opened_at_ms,
+                        payload_json = EXCLUDED.payload_json",
+                )
+                .bind(&pid)
+                .bind(status_str)
+                .bind(pos.opened_at_ms)
+                .bind(&json_str)
+                .execute(pool)
+                .await?;
+                Ok(())
+            }),
+            CloudDriverPool::Mysql(pool) => self.block_on(async {
+                sqlx::query(
+                    "INSERT INTO hedged_positions (position_id, status, opened_at_ms, payload_json)
+                     VALUES (?, ?, ?, ?)
+                     ON DUPLICATE KEY UPDATE
+                        status = VALUES(status),
+                        opened_at_ms = VALUES(opened_at_ms),
+                        payload_json = VALUES(payload_json)",
+                )
+                .bind(&pid)
+                .bind(status_str)
+                .bind(pos.opened_at_ms)
+                .bind(&json_str)
+                .execute(pool)
+                .await?;
+                Ok(())
+            }),
+        }
+    }
+
+    pub fn load_positions(&self, limit: usize) -> Result<Vec<HedgedPosition>> {
+        let raw_rows: Vec<String> = match &self.backend {
+            CloudDriverPool::Postgres(pool) => self.block_on(async {
+                let rows = sqlx::query(
+                    "SELECT payload_json FROM hedged_positions ORDER BY opened_at_ms DESC LIMIT $1",
+                )
+                .bind(limit as i64)
+                .fetch_all(pool)
+                .await?;
+                Ok::<Vec<String>, anyhow::Error>(
+                    rows.into_iter()
+                        .filter_map(|r| r.try_get::<String, _>(0).ok())
+                        .collect(),
+                )
+            })?,
+            CloudDriverPool::Mysql(pool) => self.block_on(async {
+                let rows = sqlx::query(
+                    "SELECT payload_json FROM hedged_positions ORDER BY opened_at_ms DESC LIMIT ?",
+                )
+                .bind(limit as i64)
+                .fetch_all(pool)
+                .await?;
+                Ok::<Vec<String>, anyhow::Error>(
+                    rows.into_iter()
+                        .filter_map(|r| r.try_get::<String, _>(0).ok())
+                        .collect(),
+                )
+            })?,
+        };
+        Ok(raw_rows
+            .into_iter()
+            .filter_map(|s| serde_json::from_str::<HedgedPosition>(&s).ok())
+            .collect())
+    }
+
+    pub fn insert_alert(&self, alert: &SystemAlert) -> Result<()> {
+        let json_str = serde_json::to_string(alert)?;
+        let aid = alert.id.to_string();
+        let ack: i32 = if alert.acknowledged { 1 } else { 0 };
+        match &self.backend {
+            CloudDriverPool::Postgres(pool) => self.block_on(async {
+                sqlx::query(
+                    "INSERT INTO system_alerts (alert_id, timestamp_ms, severity, acknowledged, payload_json)
+                     VALUES ($1, $2, $3, $4, $5)
+                     ON CONFLICT (alert_id) DO UPDATE SET
+                        timestamp_ms = EXCLUDED.timestamp_ms,
+                        severity = EXCLUDED.severity,
+                        acknowledged = EXCLUDED.acknowledged,
+                        payload_json = EXCLUDED.payload_json",
+                )
+                .bind(&aid)
+                .bind(alert.timestamp_ms)
+                .bind(alert.severity.as_str())
+                .bind(ack)
+                .bind(&json_str)
+                .execute(pool)
+                .await?;
+                Ok(())
+            }),
+            CloudDriverPool::Mysql(pool) => self.block_on(async {
+                sqlx::query(
+                    "INSERT INTO system_alerts (alert_id, timestamp_ms, severity, acknowledged, payload_json)
+                     VALUES (?, ?, ?, ?, ?)
+                     ON DUPLICATE KEY UPDATE
+                        timestamp_ms = VALUES(timestamp_ms),
+                        severity = VALUES(severity),
+                        acknowledged = VALUES(acknowledged),
+                        payload_json = VALUES(payload_json)",
+                )
+                .bind(&aid)
+                .bind(alert.timestamp_ms)
+                .bind(alert.severity.as_str())
+                .bind(ack)
+                .bind(&json_str)
+                .execute(pool)
+                .await?;
+                Ok(())
+            }),
+        }
+    }
+
+    pub fn acknowledge_all_alerts(&self) -> Result<()> {
+        match &self.backend {
+            CloudDriverPool::Postgres(pool) => self.block_on(async {
+                let rows = sqlx::query(
+                    "SELECT alert_id, payload_json FROM system_alerts WHERE acknowledged = 0",
+                )
+                .fetch_all(pool)
+                .await?;
+                for r in rows {
+                    if let (Ok(id), Ok(raw)) =
+                        (r.try_get::<String, _>(0), r.try_get::<String, _>(1))
+                    {
+                        if let Ok(mut parsed) = serde_json::from_str::<SystemAlert>(&raw) {
+                            parsed.acknowledged = true;
+                            if let Ok(updated) = serde_json::to_string(&parsed) {
+                                sqlx::query(
+                                    "UPDATE system_alerts SET acknowledged = 1, payload_json = $1 WHERE alert_id = $2",
+                                )
+                                .bind(updated)
+                                .bind(id)
+                                .execute(pool)
+                                .await?;
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }),
+            CloudDriverPool::Mysql(pool) => self.block_on(async {
+                let rows = sqlx::query(
+                    "SELECT alert_id, payload_json FROM system_alerts WHERE acknowledged = 0",
+                )
+                .fetch_all(pool)
+                .await?;
+                for r in rows {
+                    if let (Ok(id), Ok(raw)) =
+                        (r.try_get::<String, _>(0), r.try_get::<String, _>(1))
+                    {
+                        if let Ok(mut parsed) = serde_json::from_str::<SystemAlert>(&raw) {
+                            parsed.acknowledged = true;
+                            if let Ok(updated) = serde_json::to_string(&parsed) {
+                                sqlx::query(
+                                    "UPDATE system_alerts SET acknowledged = 1, payload_json = ? WHERE alert_id = ?",
+                                )
+                                .bind(updated)
+                                .bind(id)
+                                .execute(pool)
+                                .await?;
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }),
+        }
+    }
+
+    pub fn load_recent_alerts(&self, limit: usize) -> Result<Vec<SystemAlert>> {
+        let raw_rows: Vec<String> = match &self.backend {
+            CloudDriverPool::Postgres(pool) => self.block_on(async {
+                let rows = sqlx::query(
+                    "SELECT payload_json FROM system_alerts ORDER BY timestamp_ms DESC LIMIT $1",
+                )
+                .bind(limit as i64)
+                .fetch_all(pool)
+                .await?;
+                Ok::<Vec<String>, anyhow::Error>(
+                    rows.into_iter()
+                        .filter_map(|r| r.try_get::<String, _>(0).ok())
+                        .collect(),
+                )
+            })?,
+            CloudDriverPool::Mysql(pool) => self.block_on(async {
+                let rows = sqlx::query(
+                    "SELECT payload_json FROM system_alerts ORDER BY timestamp_ms DESC LIMIT ?",
+                )
+                .bind(limit as i64)
+                .fetch_all(pool)
+                .await?;
+                Ok::<Vec<String>, anyhow::Error>(
+                    rows.into_iter()
+                        .filter_map(|r| r.try_get::<String, _>(0).ok())
+                        .collect(),
+                )
+            })?,
+        };
+        Ok(raw_rows
+            .into_iter()
+            .filter_map(|s| serde_json::from_str::<SystemAlert>(&s).ok())
+            .collect())
+    }
+
+    pub fn insert_audit(&self, entry: &AuditEntry) -> Result<()> {
+        let json_str = serde_json::to_string(entry)?;
+        let eid = entry.id.to_string();
+        match &self.backend {
+            CloudDriverPool::Postgres(pool) => self.block_on(async {
+                sqlx::query(
+                    "INSERT INTO audit_logs (id, timestamp_ms, category, config_version, payload_json)
+                     VALUES ($1, $2, $3, $4, $5)
+                     ON CONFLICT (id) DO UPDATE SET
+                        timestamp_ms = EXCLUDED.timestamp_ms,
+                        category = EXCLUDED.category,
+                        config_version = EXCLUDED.config_version,
+                        payload_json = EXCLUDED.payload_json",
+                )
+                .bind(&eid)
+                .bind(entry.timestamp_ms)
+                .bind(&entry.category)
+                .bind(entry.config_version as i64)
+                .bind(&json_str)
+                .execute(pool)
+                .await?;
+                Ok(())
+            }),
+            CloudDriverPool::Mysql(pool) => self.block_on(async {
+                sqlx::query(
+                    "INSERT INTO audit_logs (id, timestamp_ms, category, config_version, payload_json)
+                     VALUES (?, ?, ?, ?, ?)
+                     ON DUPLICATE KEY UPDATE
+                        timestamp_ms = VALUES(timestamp_ms),
+                        category = VALUES(category),
+                        config_version = VALUES(config_version),
+                        payload_json = VALUES(payload_json)",
+                )
+                .bind(&eid)
+                .bind(entry.timestamp_ms)
+                .bind(&entry.category)
+                .bind(entry.config_version as i64)
+                .bind(&json_str)
+                .execute(pool)
+                .await?;
+                Ok(())
+            }),
+        }
+    }
+
+    pub fn load_recent_audits(&self, limit: usize) -> Result<Vec<AuditEntry>> {
+        let raw_rows: Vec<String> = match &self.backend {
+            CloudDriverPool::Postgres(pool) => self.block_on(async {
+                let rows = sqlx::query(
+                    "SELECT payload_json FROM audit_logs ORDER BY timestamp_ms DESC LIMIT $1",
+                )
+                .bind(limit as i64)
+                .fetch_all(pool)
+                .await?;
+                Ok::<Vec<String>, anyhow::Error>(
+                    rows.into_iter()
+                        .filter_map(|r| r.try_get::<String, _>(0).ok())
+                        .collect(),
+                )
+            })?,
+            CloudDriverPool::Mysql(pool) => self.block_on(async {
+                let rows = sqlx::query(
+                    "SELECT payload_json FROM audit_logs ORDER BY timestamp_ms DESC LIMIT ?",
+                )
+                .bind(limit as i64)
+                .fetch_all(pool)
+                .await?;
+                Ok::<Vec<String>, anyhow::Error>(
+                    rows.into_iter()
+                        .filter_map(|r| r.try_get::<String, _>(0).ok())
+                        .collect(),
+                )
+            })?,
+        };
+        Ok(raw_rows
+            .into_iter()
+            .filter_map(|s| serde_json::from_str::<AuditEntry>(&s).ok())
+            .collect())
+    }
+
+    pub fn insert_config_version(&self, rec: &ConfigVersionRecord) -> Result<()> {
+        match &self.backend {
+            CloudDriverPool::Postgres(pool) => self.block_on(async {
+                sqlx::query(
+                    "INSERT INTO config_versions (version, timestamp_ms, actor, note, toml_snapshot)
+                     VALUES ($1, $2, $3, $4, $5)
+                     ON CONFLICT (version) DO UPDATE SET
+                        timestamp_ms = EXCLUDED.timestamp_ms,
+                        actor = EXCLUDED.actor,
+                        note = EXCLUDED.note,
+                        toml_snapshot = EXCLUDED.toml_snapshot",
+                )
+                .bind(rec.version as i64)
+                .bind(rec.timestamp_ms)
+                .bind(&rec.actor)
+                .bind(&rec.note)
+                .bind(&rec.toml_snapshot)
+                .execute(pool)
+                .await?;
+                Ok(())
+            }),
+            CloudDriverPool::Mysql(pool) => self.block_on(async {
+                sqlx::query(
+                    "INSERT INTO config_versions (version, timestamp_ms, actor, note, toml_snapshot)
+                     VALUES (?, ?, ?, ?, ?)
+                     ON DUPLICATE KEY UPDATE
+                        timestamp_ms = VALUES(timestamp_ms),
+                        actor = VALUES(actor),
+                        note = VALUES(note),
+                        toml_snapshot = VALUES(toml_snapshot)",
+                )
+                .bind(rec.version as i64)
+                .bind(rec.timestamp_ms)
+                .bind(&rec.actor)
+                .bind(&rec.note)
+                .bind(&rec.toml_snapshot)
+                .execute(pool)
+                .await?;
+                Ok(())
+            }),
+        }
+    }
+
+    pub fn load_config_versions(&self, limit: usize) -> Result<Vec<ConfigVersionRecord>> {
+        match &self.backend {
+            CloudDriverPool::Postgres(pool) => self.block_on(async {
+                let rows = sqlx::query(
+                    "SELECT version, timestamp_ms, actor, note, toml_snapshot
+                     FROM config_versions ORDER BY version DESC LIMIT $1",
+                )
+                .bind(limit as i64)
+                .fetch_all(pool)
+                .await?;
+                let mut out = Vec::with_capacity(rows.len());
+                for r in rows {
+                    out.push(ConfigVersionRecord {
+                        version: r.try_get::<i64, _>(0)? as u64,
+                        timestamp_ms: r.try_get::<i64, _>(1)?,
+                        actor: r.try_get::<String, _>(2)?,
+                        note: r.try_get::<String, _>(3)?,
+                        toml_snapshot: r.try_get::<String, _>(4)?,
+                    });
+                }
+                Ok(out)
+            }),
+            CloudDriverPool::Mysql(pool) => self.block_on(async {
+                let rows = sqlx::query(
+                    "SELECT version, timestamp_ms, actor, note, toml_snapshot
+                     FROM config_versions ORDER BY version DESC LIMIT ?",
+                )
+                .bind(limit as i64)
+                .fetch_all(pool)
+                .await?;
+                let mut out = Vec::with_capacity(rows.len());
+                for r in rows {
+                    out.push(ConfigVersionRecord {
+                        version: r.try_get::<i64, _>(0)? as u64,
+                        timestamp_ms: r.try_get::<i64, _>(1)?,
+                        actor: r.try_get::<String, _>(2)?,
+                        note: r.try_get::<String, _>(3)?,
+                        toml_snapshot: r.try_get::<String, _>(4)?,
+                    });
+                }
+                Ok(out)
+            }),
+        }
+    }
+
+    pub fn upsert_rbac_user_json(&self, username: &str, payload_json: &str) -> Result<()> {
+        match &self.backend {
+            CloudDriverPool::Postgres(pool) => self.block_on(async {
+                sqlx::query(
+                    "INSERT INTO rbac_users (username, payload_json) VALUES ($1, $2)
+                     ON CONFLICT (username) DO UPDATE SET payload_json = EXCLUDED.payload_json",
+                )
+                .bind(username)
+                .bind(payload_json)
+                .execute(pool)
+                .await?;
+                Ok(())
+            }),
+            CloudDriverPool::Mysql(pool) => self.block_on(async {
+                sqlx::query(
+                    "INSERT INTO rbac_users (username, payload_json) VALUES (?, ?)
+                     ON DUPLICATE KEY UPDATE payload_json = VALUES(payload_json)",
+                )
+                .bind(username)
+                .bind(payload_json)
+                .execute(pool)
+                .await?;
+                Ok(())
+            }),
+        }
+    }
+
+    pub fn delete_rbac_user(&self, username: &str) -> Result<bool> {
+        match &self.backend {
+            CloudDriverPool::Postgres(pool) => self.block_on(async {
+                let res = sqlx::query("DELETE FROM rbac_users WHERE username = $1")
+                    .bind(username)
+                    .execute(pool)
+                    .await?;
+                Ok(res.rows_affected() > 0)
+            }),
+            CloudDriverPool::Mysql(pool) => self.block_on(async {
+                let res = sqlx::query("DELETE FROM rbac_users WHERE username = ?")
+                    .bind(username)
+                    .execute(pool)
+                    .await?;
+                Ok(res.rows_affected() > 0)
+            }),
+        }
+    }
+
+    pub fn load_rbac_users_json(&self) -> Result<Vec<String>> {
+        match &self.backend {
+            CloudDriverPool::Postgres(pool) => self.block_on(async {
+                let rows = sqlx::query("SELECT payload_json FROM rbac_users ORDER BY username ASC")
+                    .fetch_all(pool)
+                    .await?;
+                Ok(rows
+                    .into_iter()
+                    .filter_map(|r| r.try_get::<String, _>(0).ok())
+                    .collect())
+            }),
+            CloudDriverPool::Mysql(pool) => self.block_on(async {
+                let rows = sqlx::query("SELECT payload_json FROM rbac_users ORDER BY username ASC")
+                    .fetch_all(pool)
+                    .await?;
+                Ok(rows
+                    .into_iter()
+                    .filter_map(|r| r.try_get::<String, _>(0).ok())
+                    .collect())
+            }),
+        }
+    }
+
+    pub fn upsert_account_json(
+        &self,
+        account_id: &str,
+        exchange: &str,
+        updated_at_ms: i64,
+        payload_json: &str,
+    ) -> Result<()> {
+        match &self.backend {
+            CloudDriverPool::Postgres(pool) => self.block_on(async {
+                sqlx::query(
+                    "INSERT INTO exchange_accounts (account_id, exchange, updated_at_ms, payload_json)
+                     VALUES ($1, $2, $3, $4)
+                     ON CONFLICT (account_id) DO UPDATE SET
+                        exchange = EXCLUDED.exchange,
+                        updated_at_ms = EXCLUDED.updated_at_ms,
+                        payload_json = EXCLUDED.payload_json",
+                )
+                .bind(account_id)
+                .bind(exchange)
+                .bind(updated_at_ms)
+                .bind(payload_json)
+                .execute(pool)
+                .await?;
+                Ok(())
+            }),
+            CloudDriverPool::Mysql(pool) => self.block_on(async {
+                sqlx::query(
+                    "INSERT INTO exchange_accounts (account_id, exchange, updated_at_ms, payload_json)
+                     VALUES (?, ?, ?, ?)
+                     ON DUPLICATE KEY UPDATE
+                        exchange = VALUES(exchange),
+                        updated_at_ms = VALUES(updated_at_ms),
+                        payload_json = VALUES(payload_json)",
+                )
+                .bind(account_id)
+                .bind(exchange)
+                .bind(updated_at_ms)
+                .bind(payload_json)
+                .execute(pool)
+                .await?;
+                Ok(())
+            }),
+        }
+    }
+
+    pub fn delete_account(&self, account_id: &str) -> Result<bool> {
+        match &self.backend {
+            CloudDriverPool::Postgres(pool) => self.block_on(async {
+                let res = sqlx::query("DELETE FROM exchange_accounts WHERE account_id = $1")
+                    .bind(account_id)
+                    .execute(pool)
+                    .await?;
+                Ok(res.rows_affected() > 0)
+            }),
+            CloudDriverPool::Mysql(pool) => self.block_on(async {
+                let res = sqlx::query("DELETE FROM exchange_accounts WHERE account_id = ?")
+                    .bind(account_id)
+                    .execute(pool)
+                    .await?;
+                Ok(res.rows_affected() > 0)
+            }),
+        }
+    }
+
+    pub fn load_accounts_json(&self) -> Result<Vec<String>> {
+        match &self.backend {
+            CloudDriverPool::Postgres(pool) => self.block_on(async {
+                let rows = sqlx::query(
+                    "SELECT payload_json FROM exchange_accounts ORDER BY account_id ASC",
+                )
+                .fetch_all(pool)
+                .await?;
+                Ok(rows
+                    .into_iter()
+                    .filter_map(|r| r.try_get::<String, _>(0).ok())
+                    .collect())
+            }),
+            CloudDriverPool::Mysql(pool) => self.block_on(async {
+                let rows = sqlx::query(
+                    "SELECT payload_json FROM exchange_accounts ORDER BY account_id ASC",
+                )
+                .fetch_all(pool)
+                .await?;
+                Ok(rows
+                    .into_iter()
+                    .filter_map(|r| r.try_get::<String, _>(0).ok())
+                    .collect())
+            }),
+        }
+    }
+
+    pub fn upsert_rule_json(
+        &self,
+        symbol: &str,
+        enabled: bool,
+        updated_at_ms: i64,
+        payload_json: &str,
+    ) -> Result<()> {
+        let en_int: i32 = if enabled { 1 } else { 0 };
+        match &self.backend {
+            CloudDriverPool::Postgres(pool) => self.block_on(async {
+                sqlx::query(
+                    "INSERT INTO routing_rules (symbol, enabled, updated_at_ms, payload_json)
+                     VALUES ($1, $2, $3, $4)
+                     ON CONFLICT (symbol) DO UPDATE SET
+                        enabled = EXCLUDED.enabled,
+                        updated_at_ms = EXCLUDED.updated_at_ms,
+                        payload_json = EXCLUDED.payload_json",
+                )
+                .bind(symbol)
+                .bind(en_int)
+                .bind(updated_at_ms)
+                .bind(payload_json)
+                .execute(pool)
+                .await?;
+                Ok(())
+            }),
+            CloudDriverPool::Mysql(pool) => self.block_on(async {
+                sqlx::query(
+                    "INSERT INTO routing_rules (symbol, enabled, updated_at_ms, payload_json)
+                     VALUES (?, ?, ?, ?)
+                     ON DUPLICATE KEY UPDATE
+                        enabled = VALUES(enabled),
+                        updated_at_ms = VALUES(updated_at_ms),
+                        payload_json = VALUES(payload_json)",
+                )
+                .bind(symbol)
+                .bind(en_int)
+                .bind(updated_at_ms)
+                .bind(payload_json)
+                .execute(pool)
+                .await?;
+                Ok(())
+            }),
+        }
+    }
+
+    pub fn delete_rule(&self, symbol: &str) -> Result<bool> {
+        match &self.backend {
+            CloudDriverPool::Postgres(pool) => self.block_on(async {
+                let res = sqlx::query("DELETE FROM routing_rules WHERE symbol = $1")
+                    .bind(symbol)
+                    .execute(pool)
+                    .await?;
+                Ok(res.rows_affected() > 0)
+            }),
+            CloudDriverPool::Mysql(pool) => self.block_on(async {
+                let res = sqlx::query("DELETE FROM routing_rules WHERE symbol = ?")
+                    .bind(symbol)
+                    .execute(pool)
+                    .await?;
+                Ok(res.rows_affected() > 0)
+            }),
+        }
+    }
+
+    pub fn load_rules_json(&self) -> Result<Vec<String>> {
+        match &self.backend {
+            CloudDriverPool::Postgres(pool) => self.block_on(async {
+                let rows =
+                    sqlx::query("SELECT payload_json FROM routing_rules ORDER BY symbol ASC")
+                        .fetch_all(pool)
+                        .await?;
+                Ok(rows
+                    .into_iter()
+                    .filter_map(|r| r.try_get::<String, _>(0).ok())
+                    .collect())
+            }),
+            CloudDriverPool::Mysql(pool) => self.block_on(async {
+                let rows =
+                    sqlx::query("SELECT payload_json FROM routing_rules ORDER BY symbol ASC")
+                        .fetch_all(pool)
+                        .await?;
+                Ok(rows
+                    .into_iter()
+                    .filter_map(|r| r.try_get::<String, _>(0).ok())
+                    .collect())
+            }),
+        }
+    }
+
+    pub fn upsert_instance_json(
+        &self,
+        instance_id: &str,
+        archetype: &str,
+        updated_at_ms: i64,
+        payload_json: &str,
+    ) -> Result<()> {
+        match &self.backend {
+            CloudDriverPool::Postgres(pool) => self.block_on(async {
+                sqlx::query(
+                    "INSERT INTO strategy_instances (instance_id, archetype, updated_at_ms, payload_json)
+                     VALUES ($1, $2, $3, $4)
+                     ON CONFLICT (instance_id) DO UPDATE SET
+                        archetype = EXCLUDED.archetype,
+                        updated_at_ms = EXCLUDED.updated_at_ms,
+                        payload_json = EXCLUDED.payload_json",
+                )
+                .bind(instance_id)
+                .bind(archetype)
+                .bind(updated_at_ms)
+                .bind(payload_json)
+                .execute(pool)
+                .await?;
+                Ok(())
+            }),
+            CloudDriverPool::Mysql(pool) => self.block_on(async {
+                sqlx::query(
+                    "INSERT INTO strategy_instances (instance_id, archetype, updated_at_ms, payload_json)
+                     VALUES (?, ?, ?, ?)
+                     ON DUPLICATE KEY UPDATE
+                        archetype = VALUES(archetype),
+                        updated_at_ms = VALUES(updated_at_ms),
+                        payload_json = VALUES(payload_json)",
+                )
+                .bind(instance_id)
+                .bind(archetype)
+                .bind(updated_at_ms)
+                .bind(payload_json)
+                .execute(pool)
+                .await?;
+                Ok(())
+            }),
+        }
+    }
+
+    pub fn delete_instance(&self, instance_id: &str) -> Result<bool> {
+        match &self.backend {
+            CloudDriverPool::Postgres(pool) => self.block_on(async {
+                let res = sqlx::query("DELETE FROM strategy_instances WHERE instance_id = $1")
+                    .bind(instance_id)
+                    .execute(pool)
+                    .await?;
+                Ok(res.rows_affected() > 0)
+            }),
+            CloudDriverPool::Mysql(pool) => self.block_on(async {
+                let res = sqlx::query("DELETE FROM strategy_instances WHERE instance_id = ?")
+                    .bind(instance_id)
+                    .execute(pool)
+                    .await?;
+                Ok(res.rows_affected() > 0)
+            }),
+        }
+    }
+
+    pub fn load_instances_json(&self) -> Result<Vec<String>> {
+        match &self.backend {
+            CloudDriverPool::Postgres(pool) => self.block_on(async {
+                let rows = sqlx::query(
+                    "SELECT payload_json FROM strategy_instances ORDER BY instance_id ASC",
+                )
+                .fetch_all(pool)
+                .await?;
+                Ok(rows
+                    .into_iter()
+                    .filter_map(|r| r.try_get::<String, _>(0).ok())
+                    .collect())
+            }),
+            CloudDriverPool::Mysql(pool) => self.block_on(async {
+                let rows = sqlx::query(
+                    "SELECT payload_json FROM strategy_instances ORDER BY instance_id ASC",
+                )
+                .fetch_all(pool)
+                .await?;
+                Ok(rows
+                    .into_iter()
+                    .filter_map(|r| r.try_get::<String, _>(0).ok())
+                    .collect())
+            }),
+        }
+    }
+}

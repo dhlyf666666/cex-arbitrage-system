@@ -72,14 +72,20 @@ flowchart TB
     W1 & W2 & W3 <-->|"X-Cluster-Node-Token Heartbeat / Fencing Lease Sync / Outbox Flush"| AdminAPI
 ```
 
-### 4-Tier RBAC Roles & Physical Service Access Matrix (SQLite-Persisted, Changeable After First Sign-In)
+### 4-Tier RBAC Roles & Physical Service Access Matrix (PostgreSQL / MySQL / SQLite Persisted)
 
 | Initial Account / Password | Role (`UserRole`) | Read-Only Observation Desk (`:3001` -> `:8081`) | Admin Console (`:3000` -> `:8080`) | Privileges |
 |----------------------------|-------------------|-------------------------------------------------|------------------------------------|------------|
-| `admin` / `admin123` | **`SuperAdmin`** | ✓ Permitted | ✓ Permitted | Full system control (`AES-256-GCM` API key vault, operator user CRUD, password resets, active session kicks, config rollback) |
+| `admin` / `admin123` | **`SuperAdmin`** | ✓ Permitted | ✓ Permitted | Full system control (`AES-256-GCM` API key vault, Cloud DB hot-switch, operator user CRUD, password resets, session kicks, config rollback) |
 | `risk` / `risk123` | **`RiskOfficer`** | ✓ Permitted | ✓ Permitted | Governs `MasterRiskCeiling`, per-venue fault isolation & strategy controls; denied access to API key vault & user management |
 | `trader` / `trader123` | **`QuantOperator`** | ✓ Permitted | ✓ Permitted | Manages pair rules, strategy lifecycles & worker placement (bounded by `MasterRiskCeiling`); denied vault & ceiling edits |
 | `auditor` / `auditor123` | **`Viewer`** | ✓ **Observation Desk Only** | ✕ **Rejected (`HTTP 403`)** | Strictly read-only observation & CSV blotter export on isolated Desk service |
+
+### Cloud Relational Persistence (`PostgreSQL` Default + `MySQL / TiDB Serverless` + `SQLite` Fallback)
+
+- **Zero Trading-Path Latency (`0.00 ms` Impact)**: Regional `arb-worker` execution nodes remain **100% database-free and in-memory**; only `arb-admin-api` (`:8080`) connects to the database via an async connection pool + background batched write-behind WAL pipeline.
+- **Configuration-Driven & Runtime Hot-Switchable**: Defaults to `driver = "postgres"` in `config/default.toml` (overridable via `ARB_DATABASE_DRIVER=postgres|mysql|sqlite` and `ARB_DATABASE_URL` / `DATABASE_URL`, or hot-switched live with 1-click TLS connection probing inside `cex-arbitrage-admin-web` -> **Cloud DB & Config Backup**).
+- **Cloud Free-Tier Ready**: Built-in TLS (`rustls`), automatic compatibility with **Aiven PostgreSQL**, **Supabase PgBouncer (`:6543` transaction pooler)**, **Neon Serverless Postgres**, and **TiDB Cloud Serverless / MySQL 8.0**, persisting all **9 core tables** (`rbac_users`, `exchange_accounts` [with `AES-256-GCM` ciphertexts], `routing_rules`, `strategy_instances`, `config_versions`, `executions`, `hedged_positions`, `system_alerts`, `audit_logs`).
 
 ---
 

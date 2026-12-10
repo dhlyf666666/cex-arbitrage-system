@@ -147,6 +147,7 @@ pub struct AdminConfigResponse {
     pub version: u64,
     pub runtime_file: Option<String>,
     pub sqlite_db: String,
+    pub database_status: crate::persistence::DatabaseStatusSnapshot,
     pub config: SystemConfig,
     pub toml_raw: String,
 }
@@ -158,17 +159,145 @@ pub async fn get_admin_config(
     if let Err(err) = resolve_request_session(&headers, &engine) {
         return err.into_response();
     }
-    let cfg = engine.config_mgr.get();
+    let raw_db_cfg = engine.config_mgr.get().database;
+    let db_status = tokio::task::spawn_blocking({
+        let db = engine.db.clone();
+        move || db.status_snapshot(&raw_db_cfg)
+    })
+    .await
+    .unwrap_or_else(|_| engine.db.status_snapshot(&engine.config_mgr.get().database));
+
+    let cfg = engine.config_mgr.get_sanitized();
     let toml_raw = engine.config_mgr.export_toml().unwrap_or_default();
     Json(AdminConfigResponse {
         ok: true,
         version: engine.config_mgr.version(),
         runtime_file: engine.config_mgr.runtime_file_path(),
-        sqlite_db: engine.db.db_path().to_string(),
+        sqlite_db: engine.db.db_path(),
+        database_status: db_status,
         config: cfg,
         toml_raw,
     })
     .into_response()
+}
+
+pub async fn get_database_status(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    if let Err(err) = resolve_request_session(&headers, &engine) {
+        return err.into_response();
+    }
+    let db_cfg = engine.config_mgr.get().database;
+    let db = engine.db.clone();
+    match tokio::task::spawn_blocking(move || db.status_snapshot(&db_cfg)).await {
+        Ok(status) => Json(json!({
+            "ok": true,
+            "status": status,
+        }))
+        .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn test_database_connection(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(payload): Json<crate::config::DatabaseConfig>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    if !sess.role.can_manage_accounts_and_users() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "error": "RBAC Denied: only SuperAdmin may probe or modify database endpoints"
+            })),
+        )
+            .into_response();
+    }
+
+    let resolved = engine.resolve_candidate_database_config(payload);
+    let db = engine.db.clone();
+    match tokio::task::spawn_blocking(move || db.probe_candidate(&resolved)).await {
+        Ok(Ok(report)) => Json(json!({
+            "ok": true,
+            "probe": report,
+            "message": report.message.clone(),
+        }))
+        .into_response(),
+        Ok(Err(err)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": err.to_string(),
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn update_database_config(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(payload): Json<crate::config::DatabaseConfig>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    if !sess.role.can_manage_accounts_and_users() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "error": "RBAC Denied: only SuperAdmin may reconfigure persistence database"
+            })),
+        )
+            .into_response();
+    }
+
+    let eng_clone = engine.clone();
+    let actor = sess.username.clone();
+    match tokio::task::spawn_blocking(move || eng_clone.hot_switch_database(&actor, payload)).await
+    {
+        Ok(Ok(status)) => Json(json!({
+            "ok": true,
+            "version": engine.config_mgr.version(),
+            "status": status,
+            "config": engine.config_mgr.get_sanitized(),
+            "message": format!(
+                "Database switched to {:?} ({}) and governance state synchronized",
+                status.active_driver, status.endpoint_masked
+            ),
+        }))
+        .into_response(),
+        Ok(Err(err)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": err.to_string(),
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 pub async fn update_strategies_config(

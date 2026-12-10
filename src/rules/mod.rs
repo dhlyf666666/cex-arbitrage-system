@@ -241,6 +241,7 @@ pub fn discover_triangular_cycles(
 pub struct RuleAndInstanceEngine {
     rules: Arc<RwLock<HashMap<String, SymbolRoutingRule>>>,
     instances: Arc<RwLock<HashMap<String, StrategyInstance>>>,
+    db: Option<crate::persistence::RelationalStore>,
 }
 
 impl Default for RuleAndInstanceEngine {
@@ -251,12 +252,85 @@ impl Default for RuleAndInstanceEngine {
 
 impl RuleAndInstanceEngine {
     pub fn new() -> Self {
+        Self::new_with_db(None)
+    }
+
+    pub fn new_with_db(db: Option<crate::persistence::RelationalStore>) -> Self {
         let eng = Self {
             rules: Arc::new(RwLock::new(HashMap::new())),
             instances: Arc::new(RwLock::new(HashMap::new())),
+            db,
         };
-        eng.seed_defaults();
+
+        let mut loaded_rules = 0usize;
+        let mut loaded_instances = 0usize;
+        if let Some(ref store) = eng.db {
+            if let Ok(rows) = store.load_rules_json() {
+                let mut r_guard = eng.rules.write();
+                for raw in rows {
+                    if let Ok(r) = serde_json::from_str::<SymbolRoutingRule>(&raw) {
+                        r_guard.insert(r.symbol.clone(), r);
+                        loaded_rules += 1;
+                    }
+                }
+            }
+            if let Ok(rows) = store.load_instances_json() {
+                let mut i_guard = eng.instances.write();
+                for raw in rows {
+                    if let Ok(inst) = serde_json::from_str::<StrategyInstance>(&raw) {
+                        i_guard.insert(inst.instance_id.clone(), inst);
+                        loaded_instances += 1;
+                    }
+                }
+            }
+        }
+
+        if loaded_rules == 0 && loaded_instances == 0 {
+            eng.seed_defaults();
+            eng.flush_all_to_db();
+        }
         eng
+    }
+
+    fn persist_rule(&self, rule: &SymbolRoutingRule) {
+        if let Some(ref store) = self.db {
+            if let Ok(json_str) = serde_json::to_string(rule) {
+                let _ = store.upsert_rule_json(
+                    &rule.symbol,
+                    rule.enabled,
+                    chrono::Utc::now().timestamp_millis(),
+                    &json_str,
+                );
+            }
+        }
+    }
+
+    fn persist_instance(&self, inst: &StrategyInstance) {
+        if let Some(ref store) = self.db {
+            let arch = serde_json::to_value(inst.archetype)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_else(|| format!("{:?}", inst.archetype));
+            if let Ok(json_str) = serde_json::to_string(inst) {
+                let _ = store.upsert_instance_json(
+                    &inst.instance_id,
+                    &arch,
+                    chrono::Utc::now().timestamp_millis(),
+                    &json_str,
+                );
+            }
+        }
+    }
+
+    pub fn flush_all_to_db(&self) {
+        let rules_snap: Vec<SymbolRoutingRule> = self.rules.read().values().cloned().collect();
+        for r in &rules_snap {
+            self.persist_rule(r);
+        }
+        let inst_snap: Vec<StrategyInstance> = self.instances.read().values().cloned().collect();
+        for i in &inst_snap {
+            self.persist_instance(i);
+        }
     }
 
     fn seed_defaults(&self) {
@@ -639,11 +713,19 @@ impl RuleAndInstanceEngine {
     pub fn upsert_rule(&self, mut rule: SymbolRoutingRule) -> SymbolRoutingRule {
         rule.symbol = rule.symbol.trim().to_uppercase();
         self.rules.write().insert(rule.symbol.clone(), rule.clone());
+        self.persist_rule(&rule);
         rule
     }
 
     pub fn delete_rule(&self, symbol: &str) -> bool {
-        self.rules.write().remove(&symbol.to_uppercase()).is_some()
+        let key = symbol.to_uppercase();
+        let removed = self.rules.write().remove(&key).is_some();
+        if removed {
+            if let Some(ref store) = self.db {
+                let _ = store.delete_rule(&key);
+            }
+        }
+        removed
     }
 
     pub fn list_instances(&self) -> Vec<StrategyInstance> {
@@ -656,11 +738,18 @@ impl RuleAndInstanceEngine {
         self.instances
             .write()
             .insert(inst.instance_id.clone(), inst.clone());
+        self.persist_instance(&inst);
         inst
     }
 
     pub fn delete_instance(&self, instance_id: &str) -> bool {
-        self.instances.write().remove(instance_id).is_some()
+        let removed = self.instances.write().remove(instance_id).is_some();
+        if removed {
+            if let Some(ref store) = self.db {
+                let _ = store.delete_instance(instance_id);
+            }
+        }
+        removed
     }
 
     pub fn record_instance_pnl(&self, instance_id: &str, pnl_usd: Decimal, is_shadow: bool) {

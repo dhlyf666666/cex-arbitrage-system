@@ -1,9 +1,12 @@
+pub mod cloud_sql;
+
 use std::collections::VecDeque;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -11,11 +14,12 @@ use parking_lot::{Mutex, RwLock};
 use rusqlite::{params, Connection};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use tracing::warn;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::alerts::SystemAlert;
-use crate::config::SystemConfig;
+use crate::config::{mask_database_url, DatabaseConfig, DatabaseDriver, SystemConfig};
+use crate::persistence::cloud_sql::{CloudSqlPool, DatabaseTableCounts};
 use crate::positions::HedgedPosition;
 use crate::types::ExecutionReport;
 
@@ -39,31 +43,49 @@ pub struct ConfigVersionRecord {
     pub toml_snapshot: String,
 }
 
-/// Embedded relational SQLite storage engine (`data/arbitrage.db` in WAL mode, or `:memory:` in tests).
-#[derive(Clone)]
-pub struct SqliteStore {
-    conn: Arc<Mutex<Connection>>,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatabaseProbeReport {
+    pub ok: bool,
+    pub driver: DatabaseDriver,
+    pub masked_url: String,
+    pub rtt_ms: u64,
+    pub server_version: String,
+    pub schema_ready: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatabaseStatusSnapshot {
+    pub configured_driver: DatabaseDriver,
+    pub active_driver: DatabaseDriver,
+    pub connected: bool,
+    pub using_sqlite_fallback: bool,
+    pub endpoint_masked: String,
+    pub max_connections: u32,
+    pub fallback_to_sqlite: bool,
+    pub ping_ms: u64,
+    pub server_version: String,
+    pub status_note: String,
+    pub counts: DatabaseTableCounts,
+}
+
+struct LocalSqliteBackend {
+    conn: Mutex<Connection>,
     db_path_label: String,
 }
 
-impl Default for SqliteStore {
-    fn default() -> Self {
-        Self::new_in_memory().expect("in-memory SQLite initialization must succeed")
-    }
-}
-
-impl SqliteStore {
-    pub fn new_in_memory() -> Result<Self> {
+impl LocalSqliteBackend {
+    fn new_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         let store = Self {
-            conn: Arc::new(Mutex::new(conn)),
+            conn: Mutex::new(conn),
             db_path_label: ":memory:".to_string(),
         };
         store.init_schema()?;
         Ok(store)
     }
 
-    pub fn open(data_dir: Option<&Path>) -> Result<Self> {
+    fn open_path(data_dir: Option<&Path>) -> Result<Self> {
         let Some(dir) = data_dir else {
             return Self::new_in_memory();
         };
@@ -74,15 +96,11 @@ impl SqliteStore {
         let _ = conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
 
         let store = Self {
-            conn: Arc::new(Mutex::new(conn)),
+            conn: Mutex::new(conn),
             db_path_label: db_file.to_string_lossy().to_string(),
         };
         store.init_schema()?;
         Ok(store)
-    }
-
-    pub fn db_path(&self) -> &str {
-        &self.db_path_label
     }
 
     fn init_schema(&self) -> Result<()> {
@@ -138,76 +156,444 @@ impl SqliteStore {
                 username TEXT PRIMARY KEY,
                 payload_json TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS exchange_accounts (
+                account_id TEXT PRIMARY KEY,
+                exchange TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS routing_rules (
+                symbol TEXT PRIMARY KEY,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                updated_at_ms INTEGER NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS strategy_instances (
+                instance_id TEXT PRIMARY KEY,
+                archetype TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                payload_json TEXT NOT NULL
+            );
             ",
         )?;
         Ok(())
     }
 
-    pub fn insert_execution(&self, report: &ExecutionReport) -> Result<()> {
-        let json_str = serde_json::to_string(report)?;
+    fn ping_and_version(&self) -> Result<(u64, String)> {
+        let started = Instant::now();
         let guard = self.conn.lock();
-        guard.execute(
-            "INSERT OR REPLACE INTO executions (execution_id, timestamp_ms, strategy, status, notional_usd, realized_pnl_usd, payload_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                report.execution_id.to_string(),
-                report.timestamp_ms,
-                format!("{:?}", report.strategy).to_lowercase(),
-                format!("{:?}", report.status).to_lowercase(),
-                report.notional_usd.to_string(),
-                report.realized_pnl_usd.to_string(),
-                json_str,
-            ],
-        )?;
-        Ok(())
+        let ver: String = guard
+            .query_row("SELECT sqlite_version()", [], |r| r.get(0))
+            .unwrap_or_else(|_| "3.x".to_string());
+        let rtt_ms = started.elapsed().as_millis() as u64;
+        Ok((rtt_ms, format!("SQLite {} (WAL)", ver)))
     }
 
-    /// Commits a batch of write-behind WAL persistence records inside a single SQLite transaction,
-    /// amortizing disk fsync overhead under high-throughput execution bursts.
-    pub fn insert_wal_batch(&self, batch: &[WalPersistenceOp]) -> Result<()> {
-        if batch.is_empty() {
-            return Ok(());
-        }
-        let mut guard = self.conn.lock();
-        let tx = guard.transaction()?;
-        for op in batch {
-            match op {
-                WalPersistenceOp::Execution(report) => {
-                    if let Ok(json_str) = serde_json::to_string(report) {
-                        let _ = tx.execute(
-                            "INSERT OR REPLACE INTO executions (execution_id, timestamp_ms, strategy, status, notional_usd, realized_pnl_usd, payload_json)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                            params![
-                                report.execution_id.to_string(),
-                                report.timestamp_ms,
-                                format!("{:?}", report.strategy).to_lowercase(),
-                                format!("{:?}", report.status).to_lowercase(),
-                                report.notional_usd.to_string(),
-                                report.realized_pnl_usd.to_string(),
-                                json_str,
-                            ],
+    fn table_counts(&self) -> Result<DatabaseTableCounts> {
+        let guard = self.conn.lock();
+        let count_of = |tbl: &str| -> u64 {
+            guard
+                .query_row(&format!("SELECT COUNT(*) FROM {}", tbl), [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap_or(0)
+                .max(0) as u64
+        };
+        Ok(DatabaseTableCounts {
+            rbac_users: count_of("rbac_users"),
+            exchange_accounts: count_of("exchange_accounts"),
+            routing_rules: count_of("routing_rules"),
+            strategy_instances: count_of("strategy_instances"),
+            config_versions: count_of("config_versions"),
+            executions: count_of("executions"),
+            audit_logs: count_of("audit_logs"),
+        })
+    }
+}
+
+enum StorageBackend {
+    Cloud(Arc<CloudSqlPool>),
+    Sqlite {
+        inner: Arc<LocalSqliteBackend>,
+        is_fallback: bool,
+        fallback_reason: String,
+    },
+}
+
+/// Multi-engine relational persistence layer supporting **Cloud PostgreSQL (default)**,
+/// **Cloud MySQL / TiDB Serverless**, and **Embedded Local SQLite WAL** with zero-downtime hot switching.
+#[derive(Clone)]
+pub struct RelationalStore {
+    backend: Arc<RwLock<StorageBackend>>,
+    default_data_dir: Option<PathBuf>,
+}
+
+/// Backward-compatible type alias for existing callers and tests.
+pub type SqliteStore = RelationalStore;
+
+impl Default for RelationalStore {
+    fn default() -> Self {
+        Self::new_in_memory().expect("in-memory SQLite initialization must succeed")
+    }
+}
+
+impl RelationalStore {
+    pub fn new_in_memory() -> Result<Self> {
+        let sq = LocalSqliteBackend::new_in_memory()?;
+        Ok(Self {
+            backend: Arc::new(RwLock::new(StorageBackend::Sqlite {
+                inner: Arc::new(sq),
+                is_fallback: false,
+                fallback_reason: String::new(),
+            })),
+            default_data_dir: None,
+        })
+    }
+
+    pub fn open(data_dir: Option<&Path>) -> Result<Self> {
+        let sq = LocalSqliteBackend::open_path(data_dir)?;
+        Ok(Self {
+            backend: Arc::new(RwLock::new(StorageBackend::Sqlite {
+                inner: Arc::new(sq),
+                is_fallback: false,
+                fallback_reason: String::new(),
+            })),
+            default_data_dir: data_dir.map(Path::to_path_buf),
+        })
+    }
+
+    /// Initializes persistence according to `[database]` config (`driver = "postgres"` by default, `"mysql"`, or `"sqlite"`).
+    pub fn open_from_config(db_cfg: &DatabaseConfig, data_dir: Option<&Path>) -> Result<Self> {
+        let backend = Self::build_backend(db_cfg, data_dir)?;
+        Ok(Self {
+            backend: Arc::new(RwLock::new(backend)),
+            default_data_dir: data_dir.map(Path::to_path_buf),
+        })
+    }
+
+    fn build_backend(db_cfg: &DatabaseConfig, data_dir: Option<&Path>) -> Result<StorageBackend> {
+        let effective = db_cfg.effective_driver();
+        let trimmed_url = db_cfg.url.trim();
+
+        match effective {
+            DatabaseDriver::Sqlite => {
+                let custom_dir = if let Some(rest) = trimmed_url.strip_prefix("sqlite://") {
+                    Path::new(rest).parent().or(data_dir)
+                } else {
+                    data_dir
+                };
+                let sq = LocalSqliteBackend::open_path(custom_dir)?;
+                info!(
+                    "Persistence engine active: Embedded SQLite WAL ({})",
+                    sq.db_path_label
+                );
+                Ok(StorageBackend::Sqlite {
+                    inner: Arc::new(sq),
+                    is_fallback: false,
+                    fallback_reason: String::new(),
+                })
+            }
+            DatabaseDriver::Postgres | DatabaseDriver::Mysql => {
+                if trimmed_url.is_empty() {
+                    if db_cfg.fallback_to_sqlite {
+                        let sq = LocalSqliteBackend::open_path(data_dir)?;
+                        let note = format!(
+                            "Configured default driver '{}' has empty URL (fallback_to_sqlite=true) -> running on local SQLite ({})",
+                            effective.as_str(),
+                            sq.db_path_label
                         );
+                        info!("{}", note);
+                        return Ok(StorageBackend::Sqlite {
+                            inner: Arc::new(sq),
+                            is_fallback: true,
+                            fallback_reason:
+                                "URL not configured yet; using local SQLite WAL fallback"
+                                    .to_string(),
+                        });
                     }
+                    anyhow::bail!(
+                        "Database driver '{}' requires a non-empty [database].url or DATABASE_URL when fallback_to_sqlite=false",
+                        effective.as_str()
+                    );
                 }
-                WalPersistenceOp::Audit(entry) => {
-                    if let Ok(json_str) = serde_json::to_string(entry) {
-                        let _ = tx.execute(
-                            "INSERT OR REPLACE INTO audit_logs (id, timestamp_ms, category, config_version, payload_json)
-                             VALUES (?1, ?2, ?3, ?4, ?5)",
-                            params![
-                                entry.id.to_string(),
-                                entry.timestamp_ms,
-                                entry.category,
-                                entry.config_version as i64,
-                                json_str
-                            ],
+
+                match CloudSqlPool::connect(db_cfg) {
+                    Ok(pool) => {
+                        info!(
+                            "Connected to cloud {} database ({}, pool_max={})",
+                            effective.as_str().to_uppercase(),
+                            pool.masked_endpoint(),
+                            pool.max_connections()
                         );
+                        Ok(StorageBackend::Cloud(Arc::new(pool)))
+                    }
+                    Err(err) => {
+                        if db_cfg.fallback_to_sqlite {
+                            warn!(
+                                "Cloud {} database unreachable ({:#}); falling back to local SQLite WAL!",
+                                effective.as_str(),
+                                err
+                            );
+                            let sq = LocalSqliteBackend::open_path(data_dir)?;
+                            Ok(StorageBackend::Sqlite {
+                                inner: Arc::new(sq),
+                                is_fallback: true,
+                                fallback_reason: format!(
+                                    "Cloud connect failed ({}); fallback active",
+                                    err
+                                ),
+                            })
+                        } else {
+                            Err(err)
+                        }
                     }
                 }
             }
         }
-        tx.commit()?;
-        Ok(())
+    }
+
+    /// Tests connectivity, TLS handshake, schema readiness, and `SELECT 1` RTT against a candidate database config
+    /// without mutating the currently active persistence pool.
+    pub fn probe_connection(
+        candidate: &DatabaseConfig,
+        data_dir: Option<&Path>,
+    ) -> Result<DatabaseProbeReport> {
+        let effective = candidate.effective_driver();
+        if effective == DatabaseDriver::Sqlite {
+            let sq = LocalSqliteBackend::open_path(data_dir)?;
+            let (rtt_ms, ver) = sq.ping_and_version()?;
+            return Ok(DatabaseProbeReport {
+                ok: true,
+                driver: DatabaseDriver::Sqlite,
+                masked_url: sq.db_path_label.clone(),
+                rtt_ms,
+                server_version: ver,
+                schema_ready: true,
+                message: format!("Local SQLite WAL ready at {}", sq.db_path_label),
+            });
+        }
+
+        if candidate.url.trim().is_empty() {
+            anyhow::bail!(
+                "Please provide a valid {} connection URL (e.g. {}://user:pass@host:port/dbname)",
+                effective.as_str().to_uppercase(),
+                effective.as_str()
+            );
+        }
+
+        let mut strict_cfg = candidate.clone();
+        strict_cfg.fallback_to_sqlite = false;
+        let pool = CloudSqlPool::connect(&strict_cfg)?;
+        let (rtt_ms, ver) = pool.ping_and_version()?;
+        Ok(DatabaseProbeReport {
+            ok: true,
+            driver: pool.driver(),
+            masked_url: pool.masked_endpoint().to_string(),
+            rtt_ms,
+            server_version: ver,
+            schema_ready: true,
+            message: format!(
+                "Connected to {} ({} ms RTT) & verified 9 persistence tables",
+                pool.driver().as_str().to_uppercase(),
+                rtt_ms
+            ),
+        })
+    }
+
+    pub fn probe_candidate(&self, candidate: &DatabaseConfig) -> Result<DatabaseProbeReport> {
+        Self::probe_connection(candidate, self.default_data_dir.as_deref())
+    }
+
+    /// Hot-switches the active database backend at runtime without restarting `arb-admin-api`.
+    /// When a non-empty PostgreSQL/MySQL URL is supplied interactively, enforces a real connection
+    /// check so mistyped credentials fail cleanly without overwriting the active pool.
+    pub fn hot_switch(&self, next_cfg: &DatabaseConfig) -> Result<DatabaseStatusSnapshot> {
+        let mut connect_cfg = next_cfg.clone();
+        if !connect_cfg.url.trim().is_empty()
+            && matches!(
+                connect_cfg.effective_driver(),
+                DatabaseDriver::Postgres | DatabaseDriver::Mysql
+            )
+        {
+            connect_cfg.fallback_to_sqlite = false;
+        }
+        let next_backend = Self::build_backend(&connect_cfg, self.default_data_dir.as_deref())?;
+        *self.backend.write() = next_backend;
+        Ok(self.status_snapshot(next_cfg))
+    }
+
+    pub fn active_driver(&self) -> DatabaseDriver {
+        match &*self.backend.read() {
+            StorageBackend::Cloud(pool) => pool.driver(),
+            StorageBackend::Sqlite { .. } => DatabaseDriver::Sqlite,
+        }
+    }
+
+    pub fn db_path(&self) -> String {
+        match &*self.backend.read() {
+            StorageBackend::Cloud(pool) => pool.masked_endpoint().to_string(),
+            StorageBackend::Sqlite { inner, .. } => inner.db_path_label.clone(),
+        }
+    }
+
+    pub fn status_snapshot(&self, configured: &DatabaseConfig) -> DatabaseStatusSnapshot {
+        let guard = self.backend.read();
+        match &*guard {
+            StorageBackend::Cloud(pool) => {
+                let (connected, ping_ms, server_version, status_note) =
+                    match pool.ping_and_version() {
+                        Ok((ms, ver)) => (
+                            true,
+                            ms,
+                            ver,
+                            format!(
+                                "Active Cloud {} Pool ({} ms RTT)",
+                                pool.driver().as_str().to_uppercase(),
+                                ms
+                            ),
+                        ),
+                        Err(e) => (
+                            false,
+                            0,
+                            String::new(),
+                            format!("Connection degraded: {}", e),
+                        ),
+                    };
+                let counts = pool.table_counts().unwrap_or_default();
+                DatabaseStatusSnapshot {
+                    configured_driver: configured.driver,
+                    active_driver: pool.driver(),
+                    connected,
+                    using_sqlite_fallback: false,
+                    endpoint_masked: pool.masked_endpoint().to_string(),
+                    max_connections: pool.max_connections(),
+                    fallback_to_sqlite: configured.fallback_to_sqlite,
+                    ping_ms,
+                    server_version,
+                    status_note,
+                    counts,
+                }
+            }
+            StorageBackend::Sqlite {
+                inner,
+                is_fallback,
+                fallback_reason,
+            } => {
+                let (ping_ms, server_version) = inner
+                    .ping_and_version()
+                    .unwrap_or((0, "SQLite 3.x (WAL)".to_string()));
+                let counts = inner.table_counts().unwrap_or_default();
+                let note = if *is_fallback {
+                    fallback_reason.clone()
+                } else {
+                    format!("Embedded SQLite WAL ({})", inner.db_path_label)
+                };
+                DatabaseStatusSnapshot {
+                    configured_driver: configured.driver,
+                    active_driver: DatabaseDriver::Sqlite,
+                    connected: true,
+                    using_sqlite_fallback: *is_fallback,
+                    endpoint_masked: if configured.url.trim().is_empty() {
+                        inner.db_path_label.clone()
+                    } else {
+                        mask_database_url(&configured.url)
+                    },
+                    max_connections: configured.max_connections,
+                    fallback_to_sqlite: configured.fallback_to_sqlite,
+                    ping_ms,
+                    server_version,
+                    status_note: note,
+                    counts,
+                }
+            }
+        }
+    }
+
+    fn clone_active(&self) -> Result<Arc<CloudSqlPool>, Arc<LocalSqliteBackend>> {
+        match &*self.backend.read() {
+            StorageBackend::Cloud(pool) => Ok(Arc::clone(pool)),
+            StorageBackend::Sqlite { inner, .. } => Err(Arc::clone(inner)),
+        }
+    }
+
+    pub fn insert_execution(&self, report: &ExecutionReport) -> Result<()> {
+        match self.clone_active() {
+            Ok(pool) => pool.insert_execution(report),
+            Err(sq) => {
+                let json_str = serde_json::to_string(report)?;
+                let guard = sq.conn.lock();
+                guard.execute(
+                    "INSERT OR REPLACE INTO executions (execution_id, timestamp_ms, strategy, status, notional_usd, realized_pnl_usd, payload_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        report.execution_id.to_string(),
+                        report.timestamp_ms,
+                        format!("{:?}", report.strategy).to_lowercase(),
+                        format!("{:?}", report.status).to_lowercase(),
+                        report.notional_usd.to_string(),
+                        report.realized_pnl_usd.to_string(),
+                        json_str,
+                    ],
+                )?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Commits a batch of write-behind WAL persistence records inside a single SQL transaction
+    /// (PostgreSQL, MySQL/TiDB, or SQLite), keeping trading latency at `0.00 ms`.
+    pub fn insert_wal_batch(&self, batch: &[WalPersistenceOp]) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        match self.clone_active() {
+            Ok(pool) => pool.insert_wal_batch(batch),
+            Err(sq) => {
+                let mut guard = sq.conn.lock();
+                let tx = guard.transaction()?;
+                for op in batch {
+                    match op {
+                        WalPersistenceOp::Execution(report) => {
+                            if let Ok(json_str) = serde_json::to_string(report) {
+                                let _ = tx.execute(
+                                    "INSERT OR REPLACE INTO executions (execution_id, timestamp_ms, strategy, status, notional_usd, realized_pnl_usd, payload_json)
+                                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                                    params![
+                                        report.execution_id.to_string(),
+                                        report.timestamp_ms,
+                                        format!("{:?}", report.strategy).to_lowercase(),
+                                        format!("{:?}", report.status).to_lowercase(),
+                                        report.notional_usd.to_string(),
+                                        report.realized_pnl_usd.to_string(),
+                                        json_str,
+                                    ],
+                                );
+                            }
+                        }
+                        WalPersistenceOp::Audit(entry) => {
+                            if let Ok(json_str) = serde_json::to_string(entry) {
+                                let _ = tx.execute(
+                                    "INSERT OR REPLACE INTO audit_logs (id, timestamp_ms, category, config_version, payload_json)
+                                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                                    params![
+                                        entry.id.to_string(),
+                                        entry.timestamp_ms,
+                                        entry.category,
+                                        entry.config_version as i64,
+                                        json_str
+                                    ],
+                                );
+                            }
+                        }
+                    }
+                }
+                tx.commit()?;
+                Ok(())
+            }
+        }
     }
 
     pub fn query_executions(
@@ -216,204 +602,430 @@ impl SqliteStore {
         status_filter: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ExecutionReport>> {
-        let guard = self.conn.lock();
-        let mut stmt = guard.prepare(
-            "SELECT payload_json FROM executions
-             WHERE (?1 IS NULL OR strategy = ?1)
-               AND (?2 IS NULL OR status = ?2)
-             ORDER BY timestamp_ms DESC
-             LIMIT ?3",
-        )?;
-        let rows = stmt.query_map(
-            params![strategy_filter, status_filter, limit as i64],
-            |row| row.get::<_, String>(0),
-        )?;
-
-        let mut out = Vec::new();
-        for r in rows.flatten() {
-            if let Ok(parsed) = serde_json::from_str::<ExecutionReport>(&r) {
-                out.push(parsed);
+        let strat_norm = strategy_filter.map(str::to_lowercase);
+        let status_norm = status_filter.map(str::to_lowercase);
+        match self.clone_active() {
+            Ok(pool) => pool.query_executions(strat_norm.as_deref(), status_norm.as_deref(), limit),
+            Err(sq) => {
+                let guard = sq.conn.lock();
+                let mut stmt = guard.prepare(
+                    "SELECT payload_json FROM executions
+                     WHERE (?1 IS NULL OR strategy = ?1)
+                       AND (?2 IS NULL OR status = ?2)
+                     ORDER BY timestamp_ms DESC
+                     LIMIT ?3",
+                )?;
+                let rows = stmt.query_map(
+                    params![strat_norm.as_deref(), status_norm.as_deref(), limit as i64],
+                    |row| row.get::<_, String>(0),
+                )?;
+                let mut out = Vec::new();
+                for r in rows.flatten() {
+                    if let Ok(parsed) = serde_json::from_str::<ExecutionReport>(&r) {
+                        out.push(parsed);
+                    }
+                }
+                Ok(out)
             }
         }
-        Ok(out)
     }
 
     pub fn upsert_position(&self, pos: &HedgedPosition) -> Result<()> {
-        let json_str = serde_json::to_string(pos)?;
-        let status_str = match pos.status {
-            crate::positions::PositionStatus::Open => "open",
-            crate::positions::PositionStatus::Closed => "closed",
-        };
-        let guard = self.conn.lock();
-        guard.execute(
-            "INSERT OR REPLACE INTO hedged_positions (position_id, status, opened_at_ms, payload_json)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![pos.id.to_string(), status_str, pos.opened_at_ms, json_str],
-        )?;
-        Ok(())
+        match self.clone_active() {
+            Ok(pool) => pool.upsert_position(pos),
+            Err(sq) => {
+                let json_str = serde_json::to_string(pos)?;
+                let status_str = match pos.status {
+                    crate::positions::PositionStatus::Open => "open",
+                    crate::positions::PositionStatus::Closed => "closed",
+                };
+                let guard = sq.conn.lock();
+                guard.execute(
+                    "INSERT OR REPLACE INTO hedged_positions (position_id, status, opened_at_ms, payload_json)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![pos.id.to_string(), status_str, pos.opened_at_ms, json_str],
+                )?;
+                Ok(())
+            }
+        }
     }
 
     pub fn load_positions(&self, limit: usize) -> Result<Vec<HedgedPosition>> {
-        let guard = self.conn.lock();
-        let mut stmt = guard.prepare(
-            "SELECT payload_json FROM hedged_positions ORDER BY opened_at_ms DESC LIMIT ?1",
-        )?;
-        let rows = stmt.query_map(params![limit as i64], |row| row.get::<_, String>(0))?;
-        let mut out = Vec::new();
-        for r in rows.flatten() {
-            if let Ok(pos) = serde_json::from_str::<HedgedPosition>(&r) {
-                out.push(pos);
+        match self.clone_active() {
+            Ok(pool) => pool.load_positions(limit),
+            Err(sq) => {
+                let guard = sq.conn.lock();
+                let mut stmt = guard.prepare(
+                    "SELECT payload_json FROM hedged_positions ORDER BY opened_at_ms DESC LIMIT ?1",
+                )?;
+                let rows = stmt.query_map(params![limit as i64], |row| row.get::<_, String>(0))?;
+                let mut out = Vec::new();
+                for r in rows.flatten() {
+                    if let Ok(pos) = serde_json::from_str::<HedgedPosition>(&r) {
+                        out.push(pos);
+                    }
+                }
+                Ok(out)
             }
         }
-        Ok(out)
     }
 
     pub fn insert_alert(&self, alert: &SystemAlert) -> Result<()> {
-        let json_str = serde_json::to_string(alert)?;
-        let guard = self.conn.lock();
-        guard.execute(
-            "INSERT OR REPLACE INTO system_alerts (alert_id, timestamp_ms, severity, acknowledged, payload_json)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                alert.id.to_string(),
-                alert.timestamp_ms,
-                alert.severity.as_str(),
-                if alert.acknowledged { 1 } else { 0 },
-                json_str
-            ],
-        )?;
-        Ok(())
+        match self.clone_active() {
+            Ok(pool) => pool.insert_alert(alert),
+            Err(sq) => {
+                let json_str = serde_json::to_string(alert)?;
+                let guard = sq.conn.lock();
+                guard.execute(
+                    "INSERT OR REPLACE INTO system_alerts (alert_id, timestamp_ms, severity, acknowledged, payload_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        alert.id.to_string(),
+                        alert.timestamp_ms,
+                        alert.severity.as_str(),
+                        if alert.acknowledged { 1 } else { 0 },
+                        json_str
+                    ],
+                )?;
+                Ok(())
+            }
+        }
     }
 
     pub fn acknowledge_all_alerts(&self) -> Result<()> {
-        let guard = self.conn.lock();
-        let mut stmt = guard
-            .prepare("SELECT alert_id, payload_json FROM system_alerts WHERE acknowledged = 0")?;
-        let pending: Vec<(String, String)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .flatten()
-            .collect();
-        drop(stmt);
+        match self.clone_active() {
+            Ok(pool) => pool.acknowledge_all_alerts(),
+            Err(sq) => {
+                let guard = sq.conn.lock();
+                let mut stmt = guard.prepare(
+                    "SELECT alert_id, payload_json FROM system_alerts WHERE acknowledged = 0",
+                )?;
+                let pending: Vec<(String, String)> = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .flatten()
+                    .collect();
+                drop(stmt);
 
-        for (id, raw) in pending {
-            if let Ok(mut parsed) = serde_json::from_str::<SystemAlert>(&raw) {
-                parsed.acknowledged = true;
-                if let Ok(updated_json) = serde_json::to_string(&parsed) {
-                    let _ = guard.execute(
-                        "UPDATE system_alerts SET acknowledged = 1, payload_json = ?1 WHERE alert_id = ?2",
-                        params![updated_json, id],
-                    );
+                for (id, raw) in pending {
+                    if let Ok(mut parsed) = serde_json::from_str::<SystemAlert>(&raw) {
+                        parsed.acknowledged = true;
+                        if let Ok(updated_json) = serde_json::to_string(&parsed) {
+                            let _ = guard.execute(
+                                "UPDATE system_alerts SET acknowledged = 1, payload_json = ?1 WHERE alert_id = ?2",
+                                params![updated_json, id],
+                            );
+                        }
+                    }
                 }
+                Ok(())
             }
         }
-        Ok(())
     }
 
     pub fn load_recent_alerts(&self, limit: usize) -> Result<Vec<SystemAlert>> {
-        let guard = self.conn.lock();
-        let mut stmt = guard.prepare(
-            "SELECT payload_json FROM system_alerts ORDER BY timestamp_ms DESC LIMIT ?1",
-        )?;
-        let rows = stmt.query_map(params![limit as i64], |r| r.get::<_, String>(0))?;
-        let mut out = Vec::new();
-        for r in rows.flatten() {
-            if let Ok(a) = serde_json::from_str::<SystemAlert>(&r) {
-                out.push(a);
+        match self.clone_active() {
+            Ok(pool) => pool.load_recent_alerts(limit),
+            Err(sq) => {
+                let guard = sq.conn.lock();
+                let mut stmt = guard.prepare(
+                    "SELECT payload_json FROM system_alerts ORDER BY timestamp_ms DESC LIMIT ?1",
+                )?;
+                let rows = stmt.query_map(params![limit as i64], |r| r.get::<_, String>(0))?;
+                let mut out = Vec::new();
+                for r in rows.flatten() {
+                    if let Ok(a) = serde_json::from_str::<SystemAlert>(&r) {
+                        out.push(a);
+                    }
+                }
+                Ok(out)
             }
         }
-        Ok(out)
     }
 
     pub fn insert_audit(&self, entry: &AuditEntry) -> Result<()> {
-        let json_str = serde_json::to_string(entry)?;
-        let guard = self.conn.lock();
-        guard.execute(
-            "INSERT OR REPLACE INTO audit_logs (id, timestamp_ms, category, config_version, payload_json)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                entry.id.to_string(),
-                entry.timestamp_ms,
-                entry.category,
-                entry.config_version as i64,
-                json_str
-            ],
-        )?;
-        Ok(())
+        match self.clone_active() {
+            Ok(pool) => pool.insert_audit(entry),
+            Err(sq) => {
+                let json_str = serde_json::to_string(entry)?;
+                let guard = sq.conn.lock();
+                guard.execute(
+                    "INSERT OR REPLACE INTO audit_logs (id, timestamp_ms, category, config_version, payload_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        entry.id.to_string(),
+                        entry.timestamp_ms,
+                        entry.category,
+                        entry.config_version as i64,
+                        json_str
+                    ],
+                )?;
+                Ok(())
+            }
+        }
     }
 
     pub fn load_recent_audits(&self, limit: usize) -> Result<Vec<AuditEntry>> {
-        let guard = self.conn.lock();
-        let mut stmt = guard
-            .prepare("SELECT payload_json FROM audit_logs ORDER BY timestamp_ms DESC LIMIT ?1")?;
-        let rows = stmt.query_map(params![limit as i64], |r| r.get::<_, String>(0))?;
-        let mut out = Vec::new();
-        for r in rows.flatten() {
-            if let Ok(entry) = serde_json::from_str::<AuditEntry>(&r) {
-                out.push(entry);
+        match self.clone_active() {
+            Ok(pool) => pool.load_recent_audits(limit),
+            Err(sq) => {
+                let guard = sq.conn.lock();
+                let mut stmt = guard.prepare(
+                    "SELECT payload_json FROM audit_logs ORDER BY timestamp_ms DESC LIMIT ?1",
+                )?;
+                let rows = stmt.query_map(params![limit as i64], |r| r.get::<_, String>(0))?;
+                let mut out = Vec::new();
+                for r in rows.flatten() {
+                    if let Ok(entry) = serde_json::from_str::<AuditEntry>(&r) {
+                        out.push(entry);
+                    }
+                }
+                Ok(out)
             }
         }
-        Ok(out)
     }
 
     pub fn insert_config_version(&self, rec: &ConfigVersionRecord) -> Result<()> {
-        let guard = self.conn.lock();
-        guard.execute(
-            "INSERT OR REPLACE INTO config_versions (version, timestamp_ms, actor, note, toml_snapshot)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                rec.version as i64,
-                rec.timestamp_ms,
-                rec.actor,
-                rec.note,
-                rec.toml_snapshot
-            ],
-        )?;
-        Ok(())
+        match self.clone_active() {
+            Ok(pool) => pool.insert_config_version(rec),
+            Err(sq) => {
+                let guard = sq.conn.lock();
+                guard.execute(
+                    "INSERT OR REPLACE INTO config_versions (version, timestamp_ms, actor, note, toml_snapshot)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        rec.version as i64,
+                        rec.timestamp_ms,
+                        rec.actor,
+                        rec.note,
+                        rec.toml_snapshot
+                    ],
+                )?;
+                Ok(())
+            }
+        }
     }
 
     pub fn load_config_versions(&self, limit: usize) -> Result<Vec<ConfigVersionRecord>> {
-        let guard = self.conn.lock();
-        let mut stmt = guard.prepare(
-            "SELECT version, timestamp_ms, actor, note, toml_snapshot
-             FROM config_versions ORDER BY version DESC LIMIT ?1",
-        )?;
-        let rows = stmt.query_map(params![limit as i64], |r| {
-            Ok(ConfigVersionRecord {
-                version: r.get::<_, i64>(0)? as u64,
-                timestamp_ms: r.get::<_, i64>(1)?,
-                actor: r.get::<_, String>(2)?,
-                note: r.get::<_, String>(3)?,
-                toml_snapshot: r.get::<_, String>(4)?,
-            })
-        })?;
-        Ok(rows.flatten().collect())
+        match self.clone_active() {
+            Ok(pool) => pool.load_config_versions(limit),
+            Err(sq) => {
+                let guard = sq.conn.lock();
+                let mut stmt = guard.prepare(
+                    "SELECT version, timestamp_ms, actor, note, toml_snapshot
+                     FROM config_versions ORDER BY version DESC LIMIT ?1",
+                )?;
+                let rows = stmt.query_map(params![limit as i64], |r| {
+                    Ok(ConfigVersionRecord {
+                        version: r.get::<_, i64>(0)? as u64,
+                        timestamp_ms: r.get::<_, i64>(1)?,
+                        actor: r.get::<_, String>(2)?,
+                        note: r.get::<_, String>(3)?,
+                        toml_snapshot: r.get::<_, String>(4)?,
+                    })
+                })?;
+                Ok(rows.flatten().collect())
+            }
+        }
     }
 
     pub fn upsert_rbac_user_json(&self, username: &str, payload_json: &str) -> Result<()> {
-        let guard = self.conn.lock();
-        guard.execute(
-            "INSERT OR REPLACE INTO rbac_users (username, payload_json) VALUES (?1, ?2)",
-            params![username, payload_json],
-        )?;
-        Ok(())
+        match self.clone_active() {
+            Ok(pool) => pool.upsert_rbac_user_json(username, payload_json),
+            Err(sq) => {
+                let guard = sq.conn.lock();
+                guard.execute(
+                    "INSERT OR REPLACE INTO rbac_users (username, payload_json) VALUES (?1, ?2)",
+                    params![username, payload_json],
+                )?;
+                Ok(())
+            }
+        }
     }
 
     pub fn delete_rbac_user(&self, username: &str) -> Result<bool> {
-        let guard = self.conn.lock();
-        let rows = guard.execute(
-            "DELETE FROM rbac_users WHERE username = ?1",
-            params![username],
-        )?;
-        Ok(rows > 0)
+        match self.clone_active() {
+            Ok(pool) => pool.delete_rbac_user(username),
+            Err(sq) => {
+                let guard = sq.conn.lock();
+                let rows = guard.execute(
+                    "DELETE FROM rbac_users WHERE username = ?1",
+                    params![username],
+                )?;
+                Ok(rows > 0)
+            }
+        }
     }
 
     pub fn load_rbac_users_json(&self) -> Result<Vec<String>> {
-        let guard = self.conn.lock();
-        let mut stmt =
-            guard.prepare("SELECT payload_json FROM rbac_users ORDER BY username ASC")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        Ok(rows.flatten().collect())
+        match self.clone_active() {
+            Ok(pool) => pool.load_rbac_users_json(),
+            Err(sq) => {
+                let guard = sq.conn.lock();
+                let mut stmt =
+                    guard.prepare("SELECT payload_json FROM rbac_users ORDER BY username ASC")?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                Ok(rows.flatten().collect())
+            }
+        }
     }
+
+    pub fn upsert_account_json(
+        &self,
+        account_id: &str,
+        exchange: &str,
+        updated_at_ms: i64,
+        payload_json: &str,
+    ) -> Result<()> {
+        match self.clone_active() {
+            Ok(pool) => pool.upsert_account_json(account_id, exchange, updated_at_ms, payload_json),
+            Err(sq) => {
+                let guard = sq.conn.lock();
+                guard.execute(
+                    "INSERT OR REPLACE INTO exchange_accounts (account_id, exchange, updated_at_ms, payload_json)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![account_id, exchange, updated_at_ms, payload_json],
+                )?;
+                Ok(())
+            }
+        }
+    }
+
+    pub fn delete_account(&self, account_id: &str) -> Result<bool> {
+        match self.clone_active() {
+            Ok(pool) => pool.delete_account(account_id),
+            Err(sq) => {
+                let guard = sq.conn.lock();
+                let rows = guard.execute(
+                    "DELETE FROM exchange_accounts WHERE account_id = ?1",
+                    params![account_id],
+                )?;
+                Ok(rows > 0)
+            }
+        }
+    }
+
+    pub fn load_accounts_json(&self) -> Result<Vec<String>> {
+        match self.clone_active() {
+            Ok(pool) => pool.load_accounts_json(),
+            Err(sq) => {
+                let guard = sq.conn.lock();
+                let mut stmt = guard.prepare(
+                    "SELECT payload_json FROM exchange_accounts ORDER BY account_id ASC",
+                )?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                Ok(rows.flatten().collect())
+            }
+        }
+    }
+
+    pub fn upsert_rule_json(
+        &self,
+        symbol: &str,
+        enabled: bool,
+        updated_at_ms: i64,
+        payload_json: &str,
+    ) -> Result<()> {
+        match self.clone_active() {
+            Ok(pool) => pool.upsert_rule_json(symbol, enabled, updated_at_ms, payload_json),
+            Err(sq) => {
+                let guard = sq.conn.lock();
+                guard.execute(
+                    "INSERT OR REPLACE INTO routing_rules (symbol, enabled, updated_at_ms, payload_json)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![symbol, if enabled { 1 } else { 0 }, updated_at_ms, payload_json],
+                )?;
+                Ok(())
+            }
+        }
+    }
+
+    pub fn delete_rule(&self, symbol: &str) -> Result<bool> {
+        match self.clone_active() {
+            Ok(pool) => pool.delete_rule(symbol),
+            Err(sq) => {
+                let guard = sq.conn.lock();
+                let rows = guard.execute(
+                    "DELETE FROM routing_rules WHERE symbol = ?1",
+                    params![symbol],
+                )?;
+                Ok(rows > 0)
+            }
+        }
+    }
+
+    pub fn load_rules_json(&self) -> Result<Vec<String>> {
+        match self.clone_active() {
+            Ok(pool) => pool.load_rules_json(),
+            Err(sq) => {
+                let guard = sq.conn.lock();
+                let mut stmt =
+                    guard.prepare("SELECT payload_json FROM routing_rules ORDER BY symbol ASC")?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                Ok(rows.flatten().collect())
+            }
+        }
+    }
+
+    pub fn upsert_instance_json(
+        &self,
+        instance_id: &str,
+        archetype: &str,
+        updated_at_ms: i64,
+        payload_json: &str,
+    ) -> Result<()> {
+        match self.clone_active() {
+            Ok(pool) => {
+                pool.upsert_instance_json(instance_id, archetype, updated_at_ms, payload_json)
+            }
+            Err(sq) => {
+                let guard = sq.conn.lock();
+                guard.execute(
+                    "INSERT OR REPLACE INTO strategy_instances (instance_id, archetype, updated_at_ms, payload_json)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![instance_id, archetype, updated_at_ms, payload_json],
+                )?;
+                Ok(())
+            }
+        }
+    }
+
+    pub fn delete_instance(&self, instance_id: &str) -> Result<bool> {
+        match self.clone_active() {
+            Ok(pool) => pool.delete_instance(instance_id),
+            Err(sq) => {
+                let guard = sq.conn.lock();
+                let rows = guard.execute(
+                    "DELETE FROM strategy_instances WHERE instance_id = ?1",
+                    params![instance_id],
+                )?;
+                Ok(rows > 0)
+            }
+        }
+    }
+
+    pub fn load_instances_json(&self) -> Result<Vec<String>> {
+        match self.clone_active() {
+            Ok(pool) => pool.load_instances_json(),
+            Err(sq) => {
+                let guard = sq.conn.lock();
+                let mut stmt = guard.prepare(
+                    "SELECT payload_json FROM strategy_instances ORDER BY instance_id ASC",
+                )?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                Ok(rows.flatten().collect())
+            }
+        }
+    }
+}
+
+fn sanitize_system_config(mut cfg: SystemConfig) -> SystemConfig {
+    cfg.database.url = cfg.database.masked_url();
+    cfg
+}
+
+fn sanitized_toml_snapshot(cfg: &SystemConfig) -> String {
+    let masked_cfg = sanitize_system_config(cfg.clone());
+    toml::to_string_pretty(&masked_cfg).unwrap_or_default()
 }
 
 #[derive(Clone)]
@@ -422,13 +1034,13 @@ pub struct ConfigManager {
     version: Arc<AtomicU64>,
     runtime_file: Option<PathBuf>,
     history: Arc<RwLock<VecDeque<ConfigVersionRecord>>>,
-    db: Option<SqliteStore>,
+    db: Option<RelationalStore>,
 }
 
 impl ConfigManager {
     pub fn new(initial: SystemConfig, data_dir: Option<&Path>) -> Self {
         let runtime_file = data_dir.map(|dir| dir.join("runtime_config.toml"));
-        let toml_snap = toml::to_string_pretty(&initial).unwrap_or_default();
+        let toml_snap = sanitized_toml_snapshot(&initial);
         let mut hist = VecDeque::with_capacity(64);
         hist.push_front(ConfigVersionRecord {
             version: 1,
@@ -446,7 +1058,11 @@ impl ConfigManager {
         }
     }
 
-    pub fn attach_sqlite(&mut self, db: SqliteStore) {
+    pub fn attach_sqlite(&mut self, db: RelationalStore) {
+        self.attach_store(db);
+    }
+
+    pub fn attach_store(&mut self, db: RelationalStore) {
         if let Ok(loaded) = db.load_config_versions(64) {
             if !loaded.is_empty() {
                 let max_v = loaded.iter().map(|r| r.version).max().unwrap_or(1);
@@ -461,6 +1077,15 @@ impl ConfigManager {
             }
         }
         self.db = Some(db);
+    }
+
+    pub fn flush_history_to_db(&self) {
+        if let Some(ref db) = self.db {
+            let records: Vec<ConfigVersionRecord> = self.history.read().iter().cloned().collect();
+            for rec in records.iter().rev() {
+                let _ = db.insert_config_version(rec);
+            }
+        }
     }
 
     pub fn from_default_in_memory() -> Self {
@@ -492,6 +1117,11 @@ impl ConfigManager {
         self.config.read().clone()
     }
 
+    /// Returns a copy of `SystemConfig` with `[database].url` password masked (`****`) safe for HTTP/WS responses.
+    pub fn get_sanitized(&self) -> SystemConfig {
+        sanitize_system_config(self.config.read().clone())
+    }
+
     pub fn version(&self) -> u64 {
         self.version.load(Ordering::SeqCst)
     }
@@ -507,7 +1137,7 @@ impl ConfigManager {
     }
 
     fn record_snapshot(&self, ver: u64, actor: &str, note: &str, cfg: &SystemConfig) {
-        let snap = toml::to_string_pretty(cfg).unwrap_or_default();
+        let snap = sanitized_toml_snapshot(cfg);
         let rec = ConfigVersionRecord {
             version: ver,
             timestamp_ms: Utc::now().timestamp_millis(),
@@ -581,7 +1211,7 @@ impl ConfigManager {
             self.persist_to_disk(&candidate)?;
         }
 
-        Ok((next_ver, candidate))
+        Ok((next_ver, sanitize_system_config(candidate)))
     }
 
     pub fn update_with<F>(&self, persist: bool, mutator: F) -> Result<(u64, SystemConfig)>
@@ -592,7 +1222,11 @@ impl ConfigManager {
     }
 
     pub fn reset_to_factory_default(&self, persist: bool) -> Result<(u64, SystemConfig)> {
-        let factory = SystemConfig::default();
+        // Preserve active database connection config across strategy/risk factory resets
+        let factory = SystemConfig {
+            database: self.config.read().database.clone(),
+            ..SystemConfig::default()
+        };
         let next_ver = {
             let mut guard = self.config.write();
             *guard = factory.clone();
@@ -602,7 +1236,7 @@ impl ConfigManager {
         if persist {
             self.persist_to_disk(&factory)?;
         }
-        Ok((next_ver, factory))
+        Ok((next_ver, sanitize_system_config(factory)))
     }
 
     pub fn rollback_to_version(
@@ -621,8 +1255,11 @@ impl ConfigManager {
                 anyhow::anyhow!("Configuration version v{} not found", target_version)
             })?;
 
-        let parsed: SystemConfig =
+        let mut parsed: SystemConfig =
             toml::from_str(&target_toml).context("failed to parse historical TOML snapshot")?;
+        if parsed.database.url.contains(":****@") || parsed.database.url.is_empty() {
+            parsed.database.url = self.config.read().database.url.clone();
+        }
         Self::validate(&parsed)?;
 
         let next_ver = {
@@ -635,17 +1272,20 @@ impl ConfigManager {
         if persist {
             self.persist_to_disk(&parsed)?;
         }
-        Ok((next_ver, parsed))
+        Ok((next_ver, sanitize_system_config(parsed)))
     }
 
     pub fn export_toml(&self) -> Result<String> {
-        let snap = self.get();
+        let snap = self.get_sanitized();
         toml::to_string_pretty(&snap).context("failed to serialize config to TOML")
     }
 
     pub fn import_toml(&self, raw_toml: &str, persist: bool) -> Result<(u64, SystemConfig)> {
-        let parsed: SystemConfig =
+        let mut parsed: SystemConfig =
             toml::from_str(raw_toml).context("invalid TOML configuration syntax")?;
+        if parsed.database.url.contains(":****@") {
+            parsed.database.url = self.config.read().database.url.clone();
+        }
         Self::validate(&parsed)?;
         let next_ver = {
             let mut guard = self.config.write();
@@ -656,7 +1296,7 @@ impl ConfigManager {
         if persist {
             self.persist_to_disk(&parsed)?;
         }
-        Ok((next_ver, parsed))
+        Ok((next_ver, sanitize_system_config(parsed)))
     }
 
     fn persist_to_disk(&self, cfg: &SystemConfig) -> Result<()> {
@@ -681,18 +1321,18 @@ pub enum WalPersistenceOp {
 #[derive(Clone)]
 pub struct AuditStore {
     entries: Arc<Mutex<VecDeque<AuditEntry>>>,
-    db: SqliteStore,
+    db: RelationalStore,
     async_wal: Arc<RwLock<Option<arb_runtime::AsyncBatchWriter<WalPersistenceOp>>>>,
 }
 
 impl Default for AuditStore {
     fn default() -> Self {
-        Self::new_with_db(SqliteStore::default())
+        Self::new_with_db(RelationalStore::default())
     }
 }
 
 impl AuditStore {
-    pub fn new_with_db(db: SqliteStore) -> Self {
+    pub fn new_with_db(db: RelationalStore) -> Self {
         let initial = db.load_recent_audits(200).unwrap_or_default();
         let mut loaded = VecDeque::with_capacity(200);
         for item in initial {
@@ -705,8 +1345,8 @@ impl AuditStore {
         }
     }
 
-    /// Launches the background write-behind WAL batcher (`spawn_blocking` batched SQLite commits)
-    /// so hot trading shards never block on synchronous disk `fsync`.
+    /// Launches the background write-behind WAL batcher (`spawn_blocking` batched SQL commits
+    /// to Cloud PostgreSQL / Cloud MySQL / local SQLite) so hot trading shards never block on DB I/O.
     pub fn start_async_wal_pipeline(
         &self,
         capacity: usize,
@@ -763,7 +1403,7 @@ impl AuditStore {
                 let _ = self.db.insert_audit(&fallback);
             }
         } else if let Err(err) = self.db.insert_audit(&entry) {
-            warn!("Failed to persist audit log to SQLite: {}", err);
+            warn!("Failed to persist audit log to database: {}", err);
         }
 
         entry
@@ -778,7 +1418,7 @@ impl AuditStore {
                 let _ = self.db.insert_execution(&fallback);
             }
         } else if let Err(err) = self.db.insert_execution(report) {
-            warn!("Failed to persist execution to SQLite: {}", err);
+            warn!("Failed to persist execution to database: {}", err);
         }
     }
 

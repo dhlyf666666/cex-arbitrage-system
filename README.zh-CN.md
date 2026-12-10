@@ -72,14 +72,20 @@ flowchart TB
     W1 & W2 & W3 <-->|"X-Cluster-Node-Token 心跳 / Fencing Lease 续租 / Outbox 回传"| AdminAPI
 ```
 
-### 四级企业账号角色与物理服务端访问边界（首次启动自动初始化至 SQLite，登录后可修改密码或新增员工账号）
+### 四级企业账号角色与物理服务端访问边界（支持云端 PostgreSQL / MySQL / 本地 SQLite 持久化）
 
 | 初始账号 / 密码 | 角色 (`UserRole`) | 独立只读观测台 (`:3001` -> `:8081`) | 独立管理后台 (`:3000` -> `:8080`) | 权限范围 |
 |----------------|------------------|-----------------------------------|----------------------------------|---------|
-| `admin` / `admin123` | **超级管理员 (`SuperAdmin`)** | ✓ 允许登录 | ✓ 允许登录 | 全部权限（交易所 `AES-256-GCM` 私钥金库、系统账号增删改/重置密码/踢会话、配置回滚） |
+| `admin` / `admin123` | **超级管理员 (`SuperAdmin`)** | ✓ 允许登录 | ✓ 允许登录 | 全部权限（交易所 `AES-256-GCM` 私钥金库、云数据库在线热切换、系统账号增删改/重置密码/踢会话、配置回滚） |
 | `risk` / `risk123` | **风控总监 (`RiskOfficer`)** | ✓ 允许登录 | ✓ 允许登录 | 管控最高安全风控红线 (`MasterRiskCeiling`)、单所隔离与策略启停；禁止触碰私钥与系统账号 |
 | `trader` / `trader123` | **量化交易员 (`QuantOperator`)** | ✓ 允许登录 | ✓ 允许登录 | 配置币对规则、策略参数与执行节点热迁移调度（受最高风控红线硬约束）；禁止触碰私钥与红线 |
 | `auditor` / `auditor123` | **只读观察员 (`Viewer`)** | ✓ **仅允许登录独立观测台** | ✕ **协议层拒绝登录 (`HTTP 403`)** | 纯只读查看收益、盘口、持仓与导出 CSV 对账单，物理层无法接触管理后台与任何写接口 |
+
+### 多引擎云端关系型持久化架构（默认 `PostgreSQL`，同时支持 `MySQL / TiDB Cloud` 与本地 `SQLite` 兜底）
+
+- **对高频交易零延迟影响 (`0.00 ms`)**：跨机房 `arb-worker` 交易执行节点保持 **100% 纯内存无锁运行、零数据库依赖**；仅管控端 `arb-admin-api (:8080)` 通过异步连接池与后台批量合并队列 (`AsyncBatchWriter`) 写入云数据库。
+- **配置驱动 + 后台可视化免重启热切换**：`config/default.toml` 默认 `driver = "postgres"`，既可通过环境变量 `ARB_DATABASE_DRIVER=postgres|mysql|sqlite` 与 `ARB_DATABASE_URL` / `DATABASE_URL` 配置，也可直接在管理后台 **「云数据库与配置备份」** 页面一键探测 TLS 延迟并在线热切换数据库。
+- **原生适配主流免费云数据库**：内置 `rustls` 加密传输，自动兼容 **Aiven PostgreSQL**、**Supabase PgBouncer (`:6543` 事务连接池)**、**Neon Serverless Postgres** 以及 **TiDB Cloud Serverless / MySQL 8.0**，完整持久化 **9 张核心治理与审计表**（`rbac_users`、`exchange_accounts` [`AES-256-GCM` 密文金库]、`routing_rules`、`strategy_instances`、`config_versions`、`executions`、`hedged_positions`、`system_alerts`、`audit_logs`）。
 
 ---
 

@@ -10,6 +10,7 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 
+use crate::persistence::RelationalStore;
 use crate::security::{mask_api_key, SecretCipher};
 use crate::types::ExchangeId;
 
@@ -59,6 +60,99 @@ pub struct ExchangeAccount {
     pub last_rtt_ms: Option<u64>,
     pub last_health_status: String,
     pub withdraw_permission_warning: bool,
+}
+
+/// Internal database storage model that preserves AES-256-GCM `enc:v1:...` ciphertexts at rest
+/// while keeping `ExchangeAccount`'s public HTTP/WS `skip_serializing` guard intact.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedExchangeAccount {
+    account_id: String,
+    label: String,
+    exchange: ExchangeId,
+    enabled: bool,
+    environment: AccountEnvironment,
+    margin_mode: AccountMarginMode,
+    vip_tier: String,
+    spot_maker_bps: Decimal,
+    spot_taker_bps: Decimal,
+    perp_maker_bps: Decimal,
+    perp_taker_bps: Decimal,
+    platform_token_fee_discount: bool,
+    max_orders_per_sec: u32,
+    rest_weight_per_min: u32,
+    api_key_masked: String,
+    #[serde(default)]
+    encrypted_api_key: String,
+    #[serde(default)]
+    encrypted_api_secret: String,
+    #[serde(default)]
+    encrypted_passphrase: String,
+    #[serde(default)]
+    clock_offset_ms: i64,
+    #[serde(default)]
+    last_rtt_ms: Option<u64>,
+    #[serde(default)]
+    last_health_status: String,
+    #[serde(default)]
+    withdraw_permission_warning: bool,
+}
+
+impl From<&ExchangeAccount> for PersistedExchangeAccount {
+    fn from(a: &ExchangeAccount) -> Self {
+        Self {
+            account_id: a.account_id.clone(),
+            label: a.label.clone(),
+            exchange: a.exchange,
+            enabled: a.enabled,
+            environment: a.environment,
+            margin_mode: a.margin_mode,
+            vip_tier: a.vip_tier.clone(),
+            spot_maker_bps: a.spot_maker_bps,
+            spot_taker_bps: a.spot_taker_bps,
+            perp_maker_bps: a.perp_maker_bps,
+            perp_taker_bps: a.perp_taker_bps,
+            platform_token_fee_discount: a.platform_token_fee_discount,
+            max_orders_per_sec: a.max_orders_per_sec,
+            rest_weight_per_min: a.rest_weight_per_min,
+            api_key_masked: a.api_key_masked.clone(),
+            encrypted_api_key: a.encrypted_api_key.clone(),
+            encrypted_api_secret: a.encrypted_api_secret.clone(),
+            encrypted_passphrase: a.encrypted_passphrase.clone(),
+            clock_offset_ms: a.clock_offset_ms,
+            last_rtt_ms: a.last_rtt_ms,
+            last_health_status: a.last_health_status.clone(),
+            withdraw_permission_warning: a.withdraw_permission_warning,
+        }
+    }
+}
+
+impl From<PersistedExchangeAccount> for ExchangeAccount {
+    fn from(a: PersistedExchangeAccount) -> Self {
+        Self {
+            account_id: a.account_id,
+            label: a.label,
+            exchange: a.exchange,
+            enabled: a.enabled,
+            environment: a.environment,
+            margin_mode: a.margin_mode,
+            vip_tier: a.vip_tier,
+            spot_maker_bps: a.spot_maker_bps,
+            spot_taker_bps: a.spot_taker_bps,
+            perp_maker_bps: a.perp_maker_bps,
+            perp_taker_bps: a.perp_taker_bps,
+            platform_token_fee_discount: a.platform_token_fee_discount,
+            max_orders_per_sec: a.max_orders_per_sec,
+            rest_weight_per_min: a.rest_weight_per_min,
+            api_key_masked: a.api_key_masked,
+            encrypted_api_key: a.encrypted_api_key,
+            encrypted_api_secret: a.encrypted_api_secret,
+            encrypted_passphrase: a.encrypted_passphrase,
+            clock_offset_ms: a.clock_offset_ms,
+            last_rtt_ms: a.last_rtt_ms,
+            last_health_status: a.last_health_status,
+            withdraw_permission_warning: a.withdraw_permission_warning,
+        }
+    }
 }
 
 impl ExchangeAccount {
@@ -163,6 +257,7 @@ pub struct AccountRegistry {
     limiters: Arc<Mutex<HashMap<String, AccountRateLimiter>>>,
     cipher: SecretCipher,
     http: Client,
+    db: Option<RelationalStore>,
 }
 
 impl Default for AccountRegistry {
@@ -173,6 +268,10 @@ impl Default for AccountRegistry {
 
 impl AccountRegistry {
     pub fn new(cipher: SecretCipher) -> Self {
+        Self::new_with_db(cipher, None)
+    }
+
+    pub fn new_with_db(cipher: SecretCipher, db: Option<RelationalStore>) -> Self {
         let http = Client::builder()
             .timeout(Duration::from_millis(3500))
             .build()
@@ -182,9 +281,54 @@ impl AccountRegistry {
             limiters: Arc::new(Mutex::new(HashMap::new())),
             cipher,
             http,
+            db,
         };
-        reg.seed_defaults();
+
+        let mut loaded_count = 0usize;
+        if let Some(ref store) = reg.db {
+            if let Ok(rows) = store.load_accounts_json() {
+                let mut acc_guard = reg.accounts.write();
+                let mut lim_guard = reg.limiters.lock();
+                for raw in rows {
+                    if let Ok(persisted) = serde_json::from_str::<PersistedExchangeAccount>(&raw) {
+                        let acc = ExchangeAccount::from(persisted);
+                        lim_guard.insert(
+                            acc.account_id.clone(),
+                            AccountRateLimiter::new(acc.max_orders_per_sec),
+                        );
+                        acc_guard.insert(acc.account_id.clone(), acc);
+                        loaded_count += 1;
+                    }
+                }
+            }
+        }
+
+        if loaded_count == 0 {
+            reg.seed_defaults();
+            reg.flush_all_to_db();
+        }
         reg
+    }
+
+    fn persist_account(&self, acc: &ExchangeAccount) {
+        if let Some(ref store) = self.db {
+            let dto = PersistedExchangeAccount::from(acc);
+            if let Ok(json_str) = serde_json::to_string(&dto) {
+                let _ = store.upsert_account_json(
+                    &acc.account_id,
+                    acc.exchange.as_str(),
+                    Utc::now().timestamp_millis(),
+                    &json_str,
+                );
+            }
+        }
+    }
+
+    pub fn flush_all_to_db(&self) {
+        let snapshot: Vec<ExchangeAccount> = self.accounts.read().values().cloned().collect();
+        for acc in &snapshot {
+            self.persist_account(acc);
+        }
     }
 
     fn seed_defaults(&self) {
@@ -406,12 +550,21 @@ impl AccountRegistry {
             AccountRateLimiter::new(updated.max_orders_per_sec),
         );
         guard.insert(id, updated.clone());
+        drop(guard);
+
+        self.persist_account(&updated);
         Ok(updated)
     }
 
     pub fn delete(&self, account_id: &str) -> bool {
         self.limiters.lock().remove(account_id);
-        self.accounts.write().remove(account_id).is_some()
+        let removed = self.accounts.write().remove(account_id).is_some();
+        if removed {
+            if let Some(ref store) = self.db {
+                let _ = store.delete_account(account_id);
+            }
+        }
+        removed
     }
 
     pub fn acquire_order_quota(&self, account_id: &str, is_emergency_unwind: bool) -> bool {

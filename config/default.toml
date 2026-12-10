@@ -17,6 +17,14 @@ host = "0.0.0.0"
 port = 8080
 ws_push_interval_ms = 250
 
+[database]
+driver = "postgres"             # "postgres" (default: Aiven / Supabase / Neon / RDS), "mysql" (TiDB Cloud / RDS MySQL), or "sqlite"
+url = ""                        # Cloud DSN or set ARB_DATABASE_URL / DATABASE_URL in .env (e.g. postgres://... or mysql://...)
+max_connections = 10
+min_connections = 1
+connect_timeout_ms = 5000
+fallback_to_sqlite = true       # Auto-fallback to local data/arbitrage.db when url is empty; set false in strict prod to fail-fast
+
 [exchanges.binance]
 enabled = true
 spot_ws_url = "wss://data-stream.binance.vision/ws"

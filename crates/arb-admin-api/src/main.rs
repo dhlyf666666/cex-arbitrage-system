@@ -73,7 +73,7 @@ async fn main() -> Result<()> {
         Ok(())
     })?;
 
-    let engine = ArbitrageEngine::new_with_persistence(config_mgr.clone(), Some(&data_dir));
+    let engine = ArbitrageEngine::try_new_with_persistence(config_mgr.clone(), Some(&data_dir))?;
     // Control-Plane never places exchange orders itself — 100% of execution runs on registered `arb-worker` nodes!
     engine.set_paused(true);
 
