@@ -599,10 +599,18 @@ impl Default for RuleAndInstanceEngine {
 
 impl RuleAndInstanceEngine {
     pub fn new() -> Self {
-        Self::new_with_db(None)
+        Self::new_with_db_and_seed(None, false)
     }
 
     pub fn new_with_db(db: Option<crate::persistence::RelationalStore>) -> Self {
+        Self::new_with_db_and_seed(db, false)
+    }
+
+    /// 初始化币对路由规则与策略实例引擎，仅当 `seed_demo_data` 显式为 `true` 时在空库注入演示规则与策略。
+    pub fn new_with_db_and_seed(
+        db: Option<crate::persistence::RelationalStore>,
+        seed_demo_data: bool,
+    ) -> Self {
         let eng = Self {
             rules: Arc::new(RwLock::new(HashMap::new())),
             instances: Arc::new(RwLock::new(HashMap::new())),
@@ -633,7 +641,7 @@ impl RuleAndInstanceEngine {
             }
         }
 
-        if loaded_rules == 0 && loaded_instances == 0 {
+        if seed_demo_data && loaded_rules == 0 && loaded_instances == 0 {
             eng.seed_defaults();
             eng.flush_all_to_db();
         }

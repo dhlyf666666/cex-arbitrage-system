@@ -361,10 +361,11 @@ impl TreasuryEngine {
             "DRIFT_DETECTED".to_string()
         };
 
+        let checked_accounts = portfolio.snapshot_wallets(store).len();
         ReconciliationReport {
             checked_at_ms: Utc::now().timestamp_millis(),
             status,
-            total_accounts_checked: 3,
+            total_accounts_checked: checked_accounts,
             max_drift_usd: max_drift,
             drifts,
         }

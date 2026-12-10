@@ -79,10 +79,16 @@ fn parse_levels(raw: &[[String; 2]]) -> Vec<PriceLevel> {
 
 pub async fn run_binance_spot_feed(
     cfg: ExchangeEndpointConfig,
-    symbols: Vec<String>,
+    mut symbols: Vec<String>,
     store: MarketStore,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    // 始终附加 USDC/USDT 与 FDUSD/USDT 现货实盘流，供稳定币脱锚保护盾读取真实市场价格
+    for peg_sym in ["USDC/USDT", "FDUSD/USDT"] {
+        if !symbols.iter().any(|s| s.eq_ignore_ascii_case(peg_sym)) {
+            symbols.push(peg_sym.to_string());
+        }
+    }
     let streams: Vec<String> = symbols
         .iter()
         .map(|s| {
@@ -100,9 +106,14 @@ pub async fn run_binance_spot_feed(
         match connect_binance_spot_once(&url, &symbols, &store, &mut shutdown).await {
             Ok(()) => break,
             Err(err) => {
-                debug!(
-                    "Binance Spot WS disconnected ({}), retrying in {}s",
-                    err, backoff_secs
+                let err_str = err.to_string();
+                store.record_feed_error(ExchangeId::Binance, format!("Spot WS: {}", err_str));
+                warn!(
+                    exchange = "binance",
+                    instrument = "spot",
+                    error = %err_str,
+                    retry_secs = backoff_secs,
+                    "Binance 现货 WebSocket 连接中断，准备自动重连"
                 );
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
@@ -186,7 +197,18 @@ pub async fn run_binance_perp_feed(
         streams.push(format!("{}@depth5@100ms", ex_sym));
         streams.push(format!("{}@markPrice@1s", ex_sym));
     }
+    streams.push("!markPrice@arr@1s".to_string());
     let url = build_combined_url(&cfg.perp_ws_url, &streams);
+
+    // 启动轻量级 REST 资金费率兜底同步（首次启动秒级拉取 + 当 WS 标记价格超过 15 秒未刷新时自动补齐）
+    let rest_url = cfg.perp_rest_url.clone();
+    let rest_syms = perp_symbols.clone();
+    let rest_store = store.clone();
+    let mut rest_shutdown = shutdown.clone();
+    tokio::spawn(async move {
+        poll_binance_premium_index_fallback(&rest_url, &rest_syms, &rest_store, &mut rest_shutdown)
+            .await;
+    });
 
     let mut backoff_secs = 3u64;
     loop {
@@ -196,9 +218,14 @@ pub async fn run_binance_perp_feed(
         match connect_binance_perp_once(&url, &perp_symbols, &store, &mut shutdown).await {
             Ok(()) => break,
             Err(err) => {
+                let err_str = err.to_string();
+                store.record_feed_error(ExchangeId::Binance, format!("Perp WS: {}", err_str));
                 warn!(
-                    "Binance Perp WS unavailable ({}), retrying in {}s",
-                    err, backoff_secs
+                    exchange = "binance",
+                    instrument = "perp",
+                    error = %err_str,
+                    retry_secs = backoff_secs,
+                    "Binance 永续合约 WebSocket 连接中断，准备自动重连"
                 );
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
@@ -257,27 +284,8 @@ async fn connect_binance_perp_once(
                                         }
                                     }
                                 }
-                            } else if wrapper.stream.contains("@markPrice") {
-                                if let Ok(mp) = serde_json::from_value::<FuturesMarkPricePayload>(wrapper.data) {
-                                    if let Some(symbol) = normalize_exchange_symbol(&mp.symbol, symbols) {
-                                        if let (Ok(rate), Ok(mark), Ok(index)) = (
-                                            Decimal::from_str(&mp.funding_rate),
-                                            Decimal::from_str(&mp.mark_price),
-                                            Decimal::from_str(&mp.index_price),
-                                        ) {
-                                            store.update_funding(FundingRateTick {
-                                                exchange: ExchangeId::Binance,
-                                                symbol,
-                                                funding_rate: rate,
-                                                mark_price: mark,
-                                                index_price: index,
-                                                next_funding_time_ms: mp.next_funding_time,
-                                                timestamp_ms: Utc::now().timestamp_millis(),
-                                                source: FeedSource::LiveWs,
-                                            });
-                                        }
-                                    }
-                                }
+                            } else if wrapper.stream.contains("markPrice") {
+                                ingest_binance_mark_price_value(wrapper.data, symbols, store);
                             }
                         }
                     }
@@ -286,6 +294,128 @@ async fn connect_binance_perp_once(
                     }
                     Message::Close(_) => anyhow::bail!("Binance Perp WS server sent close"),
                     _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// 解析 Binance 永续合约单对象或全市场数组格式的标记价格与资金费率推送。
+fn ingest_binance_mark_price_value(
+    data: serde_json::Value,
+    symbols: &[String],
+    store: &MarketStore,
+) {
+    let items: Vec<FuturesMarkPricePayload> = if data.is_array() {
+        serde_json::from_value(data).unwrap_or_default()
+    } else {
+        serde_json::from_value::<FuturesMarkPricePayload>(data)
+            .map(|x| vec![x])
+            .unwrap_or_default()
+    };
+    let now_ms = Utc::now().timestamp_millis();
+    for mp in items {
+        let Some(symbol) = normalize_exchange_symbol(&mp.symbol, symbols) else {
+            continue;
+        };
+        if let (Ok(rate), Ok(mark), Ok(index)) = (
+            Decimal::from_str(&mp.funding_rate),
+            Decimal::from_str(&mp.mark_price),
+            Decimal::from_str(&mp.index_price),
+        ) {
+            store.update_funding(FundingRateTick {
+                exchange: ExchangeId::Binance,
+                symbol,
+                funding_rate: rate,
+                mark_price: mark,
+                index_price: index,
+                next_funding_time_ms: mp.next_funding_time,
+                timestamp_ms: now_ms,
+                source: FeedSource::LiveWs,
+            });
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RestPremiumIndexItem {
+    symbol: String,
+    #[serde(rename = "markPrice")]
+    mark_price: String,
+    #[serde(rename = "indexPrice")]
+    index_price: String,
+    #[serde(rename = "lastFundingRate")]
+    last_funding_rate: String,
+    #[serde(rename = "nextFundingTime", default)]
+    next_funding_time: i64,
+}
+
+/// 通过 Binance 公开 `/fapi/v1/premiumIndex` 接口同步真实资金费率，作为 WS 推送延迟或受限时的可靠实时补充。
+async fn poll_binance_premium_index_fallback(
+    perp_rest_url: &str,
+    symbols: &[String],
+    store: &MarketStore,
+    shutdown: &mut watch::Receiver<bool>,
+) {
+    if symbols.is_empty() {
+        return;
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(4))
+        .build()
+        .unwrap_or_default();
+    let url = format!(
+        "{}/fapi/v1/premiumIndex",
+        perp_rest_url.trim_end_matches('/')
+    );
+    let mut ticker = tokio::time::interval(Duration::from_secs(20));
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => break,
+            _ = ticker.tick() => {
+                let needs_sync = symbols
+                    .iter()
+                    .any(|s| !store.has_fresh_live_funding(ExchangeId::Binance, s, 18_000));
+                if !needs_sync {
+                    continue;
+                }
+                match client.get(&url).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        if let Ok(items) = resp.json::<Vec<RestPremiumIndexItem>>().await {
+                            let now_ms = Utc::now().timestamp_millis();
+                            for item in items {
+                                let Some(sym) = normalize_exchange_symbol(&item.symbol, symbols) else {
+                                    continue;
+                                };
+                                if let (Ok(rate), Ok(mark), Ok(index)) = (
+                                    Decimal::from_str(&item.last_funding_rate),
+                                    Decimal::from_str(&item.mark_price),
+                                    Decimal::from_str(&item.index_price),
+                                ) {
+                                    store.update_funding(FundingRateTick {
+                                        exchange: ExchangeId::Binance,
+                                        symbol: sym,
+                                        funding_rate: rate,
+                                        mark_price: mark,
+                                        index_price: index,
+                                        next_funding_time_ms: item.next_funding_time,
+                                        timestamp_ms: now_ms,
+                                        source: FeedSource::LiveWs,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    Ok(resp) => {
+                        warn!(
+                            exchange = "binance",
+                            status = %resp.status(),
+                            "Binance /fapi/v1/premiumIndex 资金费率拉取返回非 200 状态"
+                        );
+                    }
+                    Err(err) => {
+                        debug!("Binance premiumIndex fallback request failed: {}", err);
+                    }
                 }
             }
         }

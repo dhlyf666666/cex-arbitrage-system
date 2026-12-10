@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -145,7 +145,13 @@ pub fn sign_hotcoin_v2(
     let canonical_query = params
         .iter()
         .filter(|(k, _)| k.as_str() != "Signature")
-        .map(|(k, v)| format!("{}={}", hotcoin_percent_encode(k), hotcoin_percent_encode(v)))
+        .map(|(k, v)| {
+            format!(
+                "{}={}",
+                hotcoin_percent_encode(k),
+                hotcoin_percent_encode(v)
+            )
+        })
         .collect::<Vec<_>>()
         .join("&");
     let pre_sign = format!(
@@ -833,7 +839,10 @@ impl LiveRestExecutor {
                 Side::Sell => "sell".to_string(),
             },
         );
-        params.insert("tradeAmount".to_string(), req.quantity.normalize().to_string());
+        params.insert(
+            "tradeAmount".to_string(),
+            req.quantity.normalize().to_string(),
+        );
         params.insert("tradePrice".to_string(), trade_px.normalize().to_string());
         params.insert(
             "clientOrderId".to_string(),
@@ -1056,4 +1065,359 @@ impl ExchangeExecutor for LiveRestExecutor {
             },
         }
     }
+}
+
+/// 实盘交易所账户余额查询请求上下文，封装目标平台、运行环境、解密凭证与时钟偏移量。
+pub struct WalletBalanceQuery<'a> {
+    pub exchange: ExchangeId,
+    pub is_testnet: bool,
+    pub api_key: &'a str,
+    pub api_secret: &'a str,
+    pub passphrase: &'a str,
+    pub clock_offset_ms: i64,
+}
+
+const BALANCE_RECV_WINDOW_MS: u64 = 10_000;
+
+/// 从交易所返回字段中提取高精度十进制数（兼容字符串与浮点数 JSON 值）。
+fn parse_json_decimal(val: Option<&Value>) -> Decimal {
+    let Some(v) = val else {
+        return Decimal::ZERO;
+    };
+    if let Some(s) = v.as_str() {
+        return Decimal::from_str(s.trim()).unwrap_or(Decimal::ZERO);
+    }
+    v.as_f64()
+        .and_then(rust_decimal::prelude::FromPrimitive::from_f64)
+        .unwrap_or(Decimal::ZERO)
+}
+
+/// 将大于零的币种余额累加至资产映射表。
+fn accumulate_positive_balance(out: &mut HashMap<String, Decimal>, asset: &str, amount: Decimal) {
+    let clean = asset.trim().to_uppercase();
+    if !clean.is_empty() && amount > Decimal::ZERO {
+        *out.entry(clean).or_insert(Decimal::ZERO) += amount;
+    }
+}
+
+/// 解析 Binance 现货 `/api/v3/account` 返回的可用与冻结资产余额。
+pub fn parse_binance_spot_balances(resp: &Value, out: &mut HashMap<String, Decimal>) {
+    let Some(items) = resp.get("balances").and_then(Value::as_array) else {
+        return;
+    };
+    for item in items {
+        let Some(asset) = item.get("asset").and_then(Value::as_str) else {
+            continue;
+        };
+        let total = parse_json_decimal(item.get("free")) + parse_json_decimal(item.get("locked"));
+        accumulate_positive_balance(out, asset, total);
+    }
+}
+
+/// 解析 Binance U 本位合约 `/fapi/v2/balance` 返回的合约钱包余额。
+pub fn parse_binance_futures_balances(resp: &Value, out: &mut HashMap<String, Decimal>) {
+    let Some(items) = resp.as_array() else {
+        return;
+    };
+    for item in items {
+        let Some(asset) = item.get("asset").and_then(Value::as_str) else {
+            continue;
+        };
+        let total =
+            parse_json_decimal(item.get("balance")) + parse_json_decimal(item.get("crossUnPnl"));
+        accumulate_positive_balance(out, asset, total);
+    }
+}
+
+/// 解析 OKX V5 `/api/v5/account/balance` 返回的统一账户币种权益。
+pub fn parse_okx_balances(resp: &Value) -> Result<HashMap<String, Decimal>> {
+    if resp.get("code").and_then(Value::as_str) != Some("0") {
+        anyhow::bail!("OKX balance query rejected: {}", resp);
+    }
+    let mut out = HashMap::new();
+    let Some(accounts) = resp.get("data").and_then(Value::as_array) else {
+        return Ok(out);
+    };
+    for acc in accounts {
+        let Some(details) = acc.get("details").and_then(Value::as_array) else {
+            continue;
+        };
+        for item in details {
+            let Some(ccy) = item.get("ccy").and_then(Value::as_str) else {
+                continue;
+            };
+            let eq = parse_json_decimal(item.get("eq"));
+            let total = if eq > Decimal::ZERO {
+                eq
+            } else {
+                parse_json_decimal(item.get("cashBal"))
+            };
+            accumulate_positive_balance(&mut out, ccy, total);
+        }
+    }
+    Ok(out)
+}
+
+/// 解析 Bybit V5 `/v5/account/wallet-balance` 返回的统一交易账户币种余额。
+pub fn parse_bybit_balances(resp: &Value) -> Result<HashMap<String, Decimal>> {
+    if resp.get("retCode").and_then(Value::as_i64) != Some(0) {
+        anyhow::bail!("Bybit balance query rejected: {}", resp);
+    }
+    let mut out = HashMap::new();
+    let Some(list) = resp
+        .get("result")
+        .and_then(|r| r.get("list"))
+        .and_then(Value::as_array)
+    else {
+        return Ok(out);
+    };
+    for row in list {
+        let Some(coins) = row.get("coin").and_then(Value::as_array) else {
+            continue;
+        };
+        for item in coins {
+            let Some(coin) = item.get("coin").and_then(Value::as_str) else {
+                continue;
+            };
+            let eq = parse_json_decimal(item.get("equity"));
+            let total = if eq > Decimal::ZERO {
+                eq
+            } else {
+                parse_json_decimal(item.get("walletBalance"))
+            };
+            accumulate_positive_balance(&mut out, coin, total);
+        }
+    }
+    Ok(out)
+}
+
+/// 解析 AstralX OpenAPI `/openapi/account` 返回的现货资产余额。
+pub fn parse_astralx_balances(resp: &Value) -> Result<HashMap<String, Decimal>> {
+    if let Some(code_val) = resp.get("code") {
+        let ok = code_val.as_i64() == Some(0) || code_val.as_str() == Some("0");
+        if !ok {
+            anyhow::bail!("AstralX balance query rejected: {}", resp);
+        }
+    }
+    let mut out = HashMap::new();
+    let payload = resp.get("data").filter(|d| d.is_object()).unwrap_or(resp);
+    let Some(items) = payload.get("balances").and_then(Value::as_array) else {
+        return Ok(out);
+    };
+    for item in items {
+        let Some(asset) = item.get("asset").and_then(Value::as_str) else {
+            continue;
+        };
+        let total = parse_json_decimal(item.get("free")) + parse_json_decimal(item.get("locked"));
+        accumulate_positive_balance(&mut out, asset, total);
+    }
+    Ok(out)
+}
+
+/// 解析 Hotcoin V1 `/v1/balance` 返回的现货钱包各币种总余额。
+pub fn parse_hotcoin_balances(resp: &Value) -> Result<HashMap<String, Decimal>> {
+    let code_ok = resp
+        .get("code")
+        .is_some_and(|c| c.as_i64() == Some(200) || c.as_str() == Some("200"));
+    if !code_ok {
+        anyhow::bail!("Hotcoin balance query rejected: {}", resp);
+    }
+    let mut out = HashMap::new();
+    let Some(items) = resp
+        .get("data")
+        .and_then(|d| d.get("wallet"))
+        .and_then(Value::as_array)
+    else {
+        return Ok(out);
+    };
+    for item in items {
+        let Some(coin) = item
+            .get("shortName")
+            .or_else(|| item.get("symbol"))
+            .or_else(|| item.get("coin"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let direct_total = parse_json_decimal(item.get("total"));
+        let total = if direct_total > Decimal::ZERO {
+            direct_total
+        } else {
+            parse_json_decimal(item.get("free")) + parse_json_decimal(item.get("frozen"))
+        };
+        accumulate_positive_balance(&mut out, coin, total);
+    }
+    Ok(out)
+}
+
+/// 通过 HMAC 签名请求查询单个实盘/测试网交易所账户的真实钱包资产余额。
+pub async fn fetch_exchange_wallet_balances(
+    client: &Client,
+    query: &WalletBalanceQuery<'_>,
+) -> Result<HashMap<String, Decimal>> {
+    match query.exchange {
+        ExchangeId::Binance => fetch_binance_wallet_balances(client, query).await,
+        ExchangeId::Okx => fetch_okx_wallet_balances(client, query).await,
+        ExchangeId::Bybit => fetch_bybit_wallet_balances(client, query).await,
+        ExchangeId::Astralx => fetch_astralx_wallet_balances(client, query).await,
+        ExchangeId::Hotcoin => fetch_hotcoin_wallet_balances(client, query).await,
+    }
+}
+
+async fn fetch_binance_wallet_balances(
+    client: &Client,
+    q: &WalletBalanceQuery<'_>,
+) -> Result<HashMap<String, Decimal>> {
+    let spot_base = if q.is_testnet {
+        "https://testnet.binance.vision"
+    } else {
+        "https://api.binance.com"
+    };
+    let ts = Utc::now().timestamp_millis() + q.clock_offset_ms;
+    let qs = format!("recvWindow={}&timestamp={}", BALANCE_RECV_WINDOW_MS, ts);
+    let sig = sign_binance_query(q.api_secret, &qs);
+    let spot_url = format!("{}/api/v3/account?{}&signature={}", spot_base, qs, sig);
+
+    let spot_resp: Value = client
+        .get(&spot_url)
+        .header("X-MBX-APIKEY", q.api_key)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let mut out = HashMap::new();
+    parse_binance_spot_balances(&spot_resp, &mut out);
+
+    // 若账户同时开通 U 本位永续合约权限，自动合并合约钱包余额；未开通时不影响现货余额同步
+    let perp_base = if q.is_testnet {
+        "https://testnet.binancefuture.com"
+    } else {
+        "https://fapi.binance.com"
+    };
+    let perp_ts = Utc::now().timestamp_millis() + q.clock_offset_ms;
+    let perp_qs = format!(
+        "recvWindow={}&timestamp={}",
+        BALANCE_RECV_WINDOW_MS, perp_ts
+    );
+    let perp_sig = sign_binance_query(q.api_secret, &perp_qs);
+    let perp_url = format!(
+        "{}/fapi/v2/balance?{}&signature={}",
+        perp_base, perp_qs, perp_sig
+    );
+    if let Ok(resp) = client
+        .get(&perp_url)
+        .header("X-MBX-APIKEY", q.api_key)
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(perp_json) = resp.json::<Value>().await {
+                parse_binance_futures_balances(&perp_json, &mut out);
+            }
+        }
+    }
+    Ok(out)
+}
+
+async fn fetch_okx_wallet_balances(
+    client: &Client,
+    q: &WalletBalanceQuery<'_>,
+) -> Result<HashMap<String, Decimal>> {
+    let path = "/api/v5/account/balance";
+    let adjusted = Utc::now() + chrono::Duration::milliseconds(q.clock_offset_ms);
+    let iso_ts = adjusted.to_rfc3339_opts(SecondsFormat::Millis, true);
+    let sig = sign_okx_request(q.api_secret, &iso_ts, "GET", path, "");
+    let mut req = client
+        .get(format!("https://www.okx.com{}", path))
+        .header("OK-ACCESS-KEY", q.api_key)
+        .header("OK-ACCESS-SIGN", sig)
+        .header("OK-ACCESS-TIMESTAMP", &iso_ts)
+        .header("OK-ACCESS-PASSPHRASE", q.passphrase);
+    if q.is_testnet {
+        req = req.header("x-simulated-trading", "1");
+    }
+    let resp: Value = req.send().await?.error_for_status()?.json().await?;
+    parse_okx_balances(&resp)
+}
+
+async fn fetch_bybit_wallet_balances(
+    client: &Client,
+    q: &WalletBalanceQuery<'_>,
+) -> Result<HashMap<String, Decimal>> {
+    let base = if q.is_testnet {
+        "https://api-testnet.bybit.com"
+    } else {
+        "https://api.bybit.com"
+    };
+    let payload = "accountType=UNIFIED";
+    let ts = Utc::now().timestamp_millis() + q.clock_offset_ms;
+    let sig = sign_bybit_v5_request(q.api_secret, ts, q.api_key, BALANCE_RECV_WINDOW_MS, payload);
+    let url = format!("{}/v5/account/wallet-balance?{}", base, payload);
+    let resp: Value = client
+        .get(&url)
+        .header("X-BAPI-API-KEY", q.api_key)
+        .header("X-BAPI-SIGN", sig)
+        .header("X-BAPI-TIMESTAMP", ts.to_string())
+        .header("X-BAPI-RECV-WINDOW", BALANCE_RECV_WINDOW_MS.to_string())
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    parse_bybit_balances(&resp)
+}
+
+async fn fetch_astralx_wallet_balances(
+    client: &Client,
+    q: &WalletBalanceQuery<'_>,
+) -> Result<HashMap<String, Decimal>> {
+    let ts = Utc::now().timestamp_millis() + q.clock_offset_ms;
+    let mut params = BTreeMap::new();
+    params.insert("recvWindow".to_string(), BALANCE_RECV_WINDOW_MS.to_string());
+    params.insert("timestamp".to_string(), ts.to_string());
+    let (qs, sig) = sign_astralx_query(&params, q.api_secret);
+    let url = format!(
+        "https://www.astralx.com/openapi/account?{}&signature={}",
+        qs, sig
+    );
+    let resp: Value = client
+        .get(&url)
+        .header("APIKEY-HEADER", q.api_key)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    parse_astralx_balances(&resp)
+}
+
+async fn fetch_hotcoin_wallet_balances(
+    client: &Client,
+    q: &WalletBalanceQuery<'_>,
+) -> Result<HashMap<String, Decimal>> {
+    let adjusted = Utc::now() + chrono::Duration::milliseconds(q.clock_offset_ms);
+    let ts_iso = adjusted.to_rfc3339_opts(SecondsFormat::Secs, true);
+    let mut params = BTreeMap::new();
+    params.insert("AccessKeyId".to_string(), q.api_key.to_string());
+    params.insert("SignatureMethod".to_string(), "HmacSHA256".to_string());
+    params.insert("SignatureVersion".to_string(), "2".to_string());
+    params.insert("Timestamp".to_string(), ts_iso);
+    let path = "/v1/balance";
+    let (canonical_query, sig_b64) =
+        sign_hotcoin_v2("GET", "api.hotcoinfin.com", path, &params, q.api_secret);
+    let url = format!(
+        "https://api.hotcoinfin.com{}?{}&Signature={}",
+        path,
+        canonical_query,
+        hotcoin_percent_encode(&sig_b64)
+    );
+    let resp: Value = client
+        .get(&url)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    parse_hotcoin_balances(&resp)
 }

@@ -114,7 +114,7 @@ fn test_l2_orderbook_vwap_depth_sweep() {
 
 #[test]
 fn test_spatial_arbitrage_detection_after_fees() {
-    let cfg = SystemConfig::default();
+    let cfg = SystemConfig::paper_sandbox_default();
     let store = MarketStore::new();
     let now = Utc::now().timestamp_millis();
 
@@ -149,7 +149,7 @@ fn test_spatial_arbitrage_detection_after_fees() {
 
 #[test]
 fn test_funding_rate_cash_and_carry_detection() {
-    let cfg = SystemConfig::default();
+    let cfg = SystemConfig::paper_sandbox_default();
     let store = MarketStore::new();
     let now = Utc::now().timestamp_millis();
 
@@ -193,7 +193,7 @@ fn test_funding_rate_cash_and_carry_detection() {
 
 #[test]
 fn test_triangular_arbitrage_cycle_detection() {
-    let cfg = SystemConfig::default();
+    let cfg = SystemConfig::paper_sandbox_default();
     let store = MarketStore::new();
     let now = Utc::now().timestamp_millis();
 
@@ -234,7 +234,7 @@ fn test_triangular_arbitrage_cycle_detection() {
 
 #[tokio::test]
 async fn test_single_leg_failure_triggers_automatic_rollback_and_neutralizes_delta() {
-    let cfg = SystemConfig::default();
+    let cfg = SystemConfig::paper_sandbox_default();
     let store = MarketStore::new();
     let now = Utc::now().timestamp_millis();
 
@@ -304,10 +304,9 @@ async fn test_single_leg_failure_triggers_automatic_rollback_and_neutralizes_del
 
 #[test]
 fn test_risk_engine_blocks_stale_books_and_circuit_breaker() {
-    let cfg = SystemConfig::default();
+    let cfg = SystemConfig::paper_sandbox_default();
     let store = MarketStore::new();
     let now = Utc::now().timestamp_millis();
-    let stale_ts = now - 15_000;
 
     store.update_book(make_book(
         ExchangeId::Binance,
@@ -315,7 +314,7 @@ fn test_risk_engine_blocks_stale_books_and_circuit_breaker() {
         InstrumentType::Spot,
         vec![(dec!(94990), dec!(2.0))],
         vec![(dec!(95000), dec!(2.0))],
-        stale_ts,
+        now,
     ));
     store.update_book(make_book(
         ExchangeId::Okx,
@@ -330,10 +329,15 @@ fn test_risk_engine_blocks_stale_books_and_circuit_breaker() {
         AccountPortfolio::new_paper(&cfg.paper, &[ExchangeId::Binance, ExchangeId::Okx]);
     let risk = RiskEngine::new(cfg.risk.clone(), ExecutionMode::Paper);
     let strat = SpatialArbitrageStrategy::new(cfg.strategies.spatial.clone());
+    // 盘口新鲜时正常产出信号；超过 12s 未更新后策略层直接拦截，风控层亦同步拒绝过期机会
     let opp = strat.evaluate(&store, &cfg.exchanges, now).remove(0);
+    let validate_after_stall_ts = now + 15_000;
+    assert!(strat
+        .evaluate(&store, &cfg.exchanges, validate_after_stall_ts)
+        .is_empty());
 
     let err = risk
-        .validate_opportunity(&opp, &store, &portfolio, now)
+        .validate_opportunity(&opp, &store, &portfolio, validate_after_stall_ts)
         .unwrap_err();
     assert!(matches!(err, RiskRejectionReason::StaleMarketData { .. }));
 
@@ -379,7 +383,7 @@ fn test_exchange_hmac_signatures() {
 
 #[tokio::test]
 async fn test_web_dashboard_and_control_endpoints() {
-    let cfg = SystemConfig::default();
+    let cfg = SystemConfig::paper_sandbox_default();
     let engine = ArbitrageEngine::new(cfg);
     let app = build_router(engine.clone());
 
@@ -448,7 +452,7 @@ async fn test_web_dashboard_and_control_endpoints() {
 
 #[tokio::test]
 async fn test_admin_hot_reload_strategies_risk_and_audit_trail() {
-    let cfg = SystemConfig::default();
+    let cfg = SystemConfig::paper_sandbox_default();
     let engine = ArbitrageEngine::new(cfg.clone());
     let now = Utc::now().timestamp_millis();
 
@@ -540,7 +544,7 @@ async fn test_admin_hot_reload_strategies_risk_and_audit_trail() {
 
 #[tokio::test]
 async fn test_admin_live_mode_safety_guard_and_masked_credentials_vault() {
-    let cfg = SystemConfig::default();
+    let cfg = SystemConfig::paper_sandbox_default();
     let engine = ArbitrageEngine::new(cfg.clone());
     let app = build_router(engine.clone());
     let admin_auth = login_bearer(&app, "/api/auth/login", "admin", "admin123").await;
@@ -626,7 +630,7 @@ async fn test_admin_live_mode_safety_guard_and_masked_credentials_vault() {
 
 #[tokio::test]
 async fn test_hedged_position_lifecycle_funding_settlement_and_dual_leg_unwind() {
-    let cfg = SystemConfig::default();
+    let cfg = SystemConfig::paper_sandbox_default();
     let engine = ArbitrageEngine::new(cfg);
     let now = Utc::now().timestamp_millis();
 
@@ -695,7 +699,7 @@ async fn test_hedged_position_lifecycle_funding_settlement_and_dual_leg_unwind()
 async fn test_inventory_rebalancer_skew_bias_and_sqlite_blotter() {
     use cex_arbitrage_system::positions::InventoryRebalancer;
 
-    let cfg = SystemConfig::default();
+    let cfg = SystemConfig::paper_sandbox_default();
     let engine = ArbitrageEngine::new(cfg);
 
     // Create heavy inventory skew: OKX holds 90k USDT / 0.05 BTC; Binance holds 5k USDT / 1.20 BTC
@@ -774,7 +778,7 @@ async fn test_aes256_gcm_vault_and_rbac_four_role_risk_ceiling_enforcement() {
     assert!(!enc.contains("sk_live_ultra_secret_999"));
     assert_eq!(cipher.decrypt(&enc).unwrap(), "sk_live_ultra_secret_999");
 
-    let cfg = SystemConfig::default();
+    let cfg = SystemConfig::paper_sandbox_default();
     let engine = ArbitrageEngine::new(cfg.clone());
     let app = build_router(engine.clone());
 
@@ -935,7 +939,7 @@ fn test_cross_venue_lcm_lot_quantizer_spot_fee_gross_up_and_dust_sweeper() {
         vec![(dec!(3401), dec!(5))],
         now,
     ));
-    let cfg = SystemConfig::default();
+    let cfg = SystemConfig::paper_sandbox_default();
     let portfolio = AccountPortfolio::new_paper(&cfg.paper, &[ExchangeId::Okx]);
     let before_usdt = portfolio.spot_balance(ExchangeId::Okx, "USDT");
 
@@ -949,7 +953,7 @@ fn test_cross_venue_lcm_lot_quantizer_spot_fee_gross_up_and_dust_sweeper() {
 
 #[tokio::test]
 async fn test_dynamic_subscription_governor_topic_pruning_and_ws_sharding() {
-    let engine = ArbitrageEngine::new(SystemConfig::default());
+    let engine = ArbitrageEngine::new(SystemConfig::paper_sandbox_default());
     let initial_sub = engine.sub_governor.snapshot();
     // XRP/USDT & DOGE/USDT are disabled by default -> pruned_idle_topics_count > 0!
     assert!(initial_sub.pruned_idle_topics_count > 0);
@@ -1018,7 +1022,7 @@ fn test_auto_graph_triangular_cycle_discovery() {
 
 #[test]
 fn test_black_swan_shields_frozen_wallet_trap_depeg_and_venue_isolation() {
-    let engine = ArbitrageEngine::new(SystemConfig::default());
+    let engine = ArbitrageEngine::new(SystemConfig::paper_sandbox_default());
     let now = Utc::now().timestamp_millis();
 
     // 1. Seed a 240 bps Suspicious Spread Trap on ETH/USDT (> 150 bps rational cap) -> Blocked!
@@ -1116,7 +1120,7 @@ fn test_black_swan_shields_frozen_wallet_trap_depeg_and_venue_isolation() {
 
 #[test]
 fn test_protected_nav_in_flight_transfer_and_macro_base_inventory_beta_hedge() {
-    let engine = ArbitrageEngine::new(SystemConfig::default());
+    let engine = ArbitrageEngine::new(SystemConfig::paper_sandbox_default());
     let now = Utc::now().timestamp_millis();
     for ex in ExchangeId::ALL {
         engine.store.update_book(make_book(
@@ -1171,7 +1175,7 @@ fn test_protected_nav_in_flight_transfer_and_macro_base_inventory_beta_hedge() {
 
 #[tokio::test]
 async fn test_event_driven_backtester_config_version_rollback_and_prometheus_metrics() {
-    let cfg = SystemConfig::default();
+    let cfg = SystemConfig::paper_sandbox_default();
     let orig_spread = cfg.strategies.spatial.min_net_spread_bps;
     let engine = ArbitrageEngine::new(cfg.clone());
     let app = build_router(engine.clone());
@@ -1278,7 +1282,7 @@ async fn test_event_driven_backtester_config_version_rollback_and_prometheus_met
 
 #[tokio::test]
 async fn test_sixth_strategy_dislocation_wick_sniper_and_frozen_wallet_exploit_guards() {
-    let engine = ArbitrageEngine::new(SystemConfig::default());
+    let engine = ArbitrageEngine::new(SystemConfig::paper_sandbox_default());
     let now = Utc::now().timestamp_millis();
 
     // 1. Seed Dual-Anchor Consensus: Binance & OKX both quote SOL/USDT around $150.00 (< 2 bps divergence)
@@ -1392,7 +1396,7 @@ async fn test_sixth_strategy_dislocation_wick_sniper_and_frozen_wallet_exploit_g
 
 #[tokio::test]
 async fn test_v2_partitioned_shards_inverted_index_conflation_and_500_pair_benchmark() {
-    let engine = ArbitrageEngine::new(SystemConfig::default());
+    let engine = ArbitrageEngine::new(SystemConfig::paper_sandbox_default());
 
     // 1. Test Latest-Tick Conflation Mailbox: pushing 200 duplicate ticks for BTC/USDT before worker drains
     //    must coalesce 199 stale intermediate ticks and drain exactly 1 dirty symbol in O(1)!
@@ -1471,7 +1475,7 @@ async fn test_v2_partitioned_shards_inverted_index_conflation_and_500_pair_bench
 
 #[tokio::test]
 async fn test_strategy_sandbox_catch_unwind_panic_isolation_and_recovery() {
-    let engine = ArbitrageEngine::new(SystemConfig::default());
+    let engine = ArbitrageEngine::new(SystemConfig::paper_sandbox_default());
     let app = build_router(engine.clone());
     let admin_auth = login_bearer(&app, "/api/auth/login", "admin", "admin123").await;
 
@@ -1545,7 +1549,7 @@ async fn test_strategy_sandbox_catch_unwind_panic_isolation_and_recovery() {
 
 #[tokio::test]
 async fn test_v4_control_plane_sanitized_desk_rpc_and_runtime_config_sync() {
-    let engine = ArbitrageEngine::new(SystemConfig::default());
+    let engine = ArbitrageEngine::new(SystemConfig::paper_sandbox_default());
     let token = engine.fleet.cluster_secret().to_string();
     let app = build_router(engine.clone());
 
@@ -1659,7 +1663,7 @@ async fn test_v4_control_plane_sanitized_desk_rpc_and_runtime_config_sync() {
 #[tokio::test]
 async fn test_v3_distributed_worker_fleet_affinity_pinning_drain_failover_and_split_brain_fencing()
 {
-    let engine = ArbitrageEngine::new(SystemConfig::default());
+    let engine = ArbitrageEngine::new(SystemConfig::paper_sandbox_default());
     let token = engine.fleet.cluster_secret().to_string();
     let app = build_router(engine.clone());
     let admin_auth = login_bearer(&app, "/api/auth/login", "admin", "admin123").await;
@@ -1936,7 +1940,7 @@ async fn test_v4_pbkdf2_user_provisioning_password_reset_lockout_and_sqlite_pers
 
     // 1. Boot persistent engine #1 and provision a new QuantOperator `alice_hk` via SuperAdmin API
     {
-        let cfg_mgr = ConfigManager::new(SystemConfig::default(), None);
+        let cfg_mgr = ConfigManager::new(SystemConfig::paper_sandbox_default(), None);
         let engine = ArbitrageEngine::new_with_persistence(cfg_mgr, Some(&tmp_dir));
         let app = build_router(engine.clone());
         let admin_auth = login_bearer(&app, "/api/auth/login", "admin", "admin123").await;
@@ -2096,7 +2100,7 @@ async fn test_v4_pbkdf2_user_provisioning_password_reset_lockout_and_sqlite_pers
     // 2. Restart a brand-new ArbitrageEngine pointing to the same SQLite directory:
     //    `alice_hk` and her reset PBKDF2 password hash MUST survive restart!
     {
-        let cfg_mgr2 = ConfigManager::new(SystemConfig::default(), None);
+        let cfg_mgr2 = ConfigManager::new(SystemConfig::paper_sandbox_default(), None);
         let engine2 = ArbitrageEngine::new_with_persistence(cfg_mgr2, Some(&tmp_dir));
         let app2 = build_router(engine2);
         let alice_after_restart =
@@ -2197,7 +2201,7 @@ async fn test_astralx_v10_hmac_signature_ws_parsing_and_arbitrage_routing() {
     }
 
     // 4. Verify AstralX default account, Perp contractMultiplier (0.001 BTC), and 4-venue Dislocation Wick Sniper
-    let cfg = SystemConfig::default();
+    let cfg = SystemConfig::paper_sandbox_default();
     let engine = ArbitrageEngine::new(cfg.clone());
     assert!(engine.account_registry.get("astralx-main").is_some());
 
@@ -2277,7 +2281,7 @@ fn test_cloud_database_default_postgres_url_masking_and_dsn_sanitizers() {
     use std::collections::HashMap;
 
     // 1. 未设置环境变量时默认必须退化为本地 SQLite
-    let def_cfg = SystemConfig::default();
+    let def_cfg = SystemConfig::paper_sandbox_default();
     assert_eq!(def_cfg.database.driver, DatabaseDriver::Sqlite);
     assert!(def_cfg.database.url.is_empty());
     let empty_env_cfg = DatabaseConfig::from_env_vars(|_| None);
@@ -2298,7 +2302,9 @@ fn test_cloud_database_default_postgres_url_masking_and_dsn_sanitizers() {
     let pg_env = DatabaseConfig::from_env_vars(|k| pg_vars.get(k).map(|v| (*v).to_string()));
     assert_eq!(pg_env.driver, DatabaseDriver::Postgres);
     assert_eq!(pg_env.max_connections, 16);
-    assert!(pg_env.url.starts_with("postgres://arb_admin:p%40ss%3A1%2F2%23@pg-prod.internal:25060/arb_core"));
+    assert!(pg_env
+        .url
+        .starts_with("postgres://arb_admin:p%40ss%3A1%2F2%23@pg-prod.internal:25060/arb_core"));
     assert!(pg_env.url.contains("sslmode=require"));
 
     let my_vars = HashMap::from([
@@ -2311,12 +2317,16 @@ fn test_cloud_database_default_postgres_url_masking_and_dsn_sanitizers() {
     ]);
     let my_env = DatabaseConfig::from_env_vars(|k| my_vars.get(k).map(|v| (*v).to_string()));
     assert_eq!(my_env.driver, DatabaseDriver::Mysql);
-    assert_eq!(my_env.url, "mysql://root:secret88@tidb.internal:3306/arbitrage?ssl-mode=REQUIRED");
+    assert_eq!(
+        my_env.url,
+        "mysql://root:secret88@tidb.internal:3306/arbitrage?ssl-mode=REQUIRED"
+    );
 
     // 3. 完整 DSN 环境变量与 URL scheme 自动推断驱动类型
     let dsn_env = DatabaseConfig::from_env_vars(|k| {
-        (k == "ARB_DATABASE_URL")
-            .then(|| "mysql://root:SuperSecret99!@gateway01.tidbcloud.com:4000/arbitrage".to_string())
+        (k == "ARB_DATABASE_URL").then(|| {
+            "mysql://root:SuperSecret99!@gateway01.tidbcloud.com:4000/arbitrage".to_string()
+        })
     });
     assert_eq!(dsn_env.driver, DatabaseDriver::Mysql);
 
@@ -2330,7 +2340,11 @@ fn test_cloud_database_default_postgres_url_masking_and_dsn_sanitizers() {
     let supa = sanitize_postgres_url(
         "postgresql://postgres.ref:pwd@aws-0-ap-northeast-1.pooler.supabase.com:6543/postgres?pgbouncer=true&connection_limit=5&sslmode=require",
     );
-    assert!(!supa.contains("pgbouncer=") && !supa.contains("connection_limit=") && supa.contains("sslmode=require"));
+    assert!(
+        !supa.contains("pgbouncer=")
+            && !supa.contains("connection_limit=")
+            && supa.contains("sslmode=require")
+    );
 
     let tidb = sanitize_mysql_url(
         "mysql://user.root:pwd@gateway01.ap-northeast-1.prod.aws.tidbcloud.com:4000/test?sslaccept=strict",
@@ -2356,7 +2370,7 @@ fn test_full_9_table_governance_and_encrypted_vault_restart_recovery() {
 
     // Boot #1: mutate RBAC user, AES-256-GCM ExchangeAccount, SymbolRoutingRule, and StrategyInstance
     {
-        let cfg_mgr = ConfigManager::new(SystemConfig::default(), Some(&tmp_dir));
+        let cfg_mgr = ConfigManager::new(SystemConfig::paper_sandbox_default(), Some(&tmp_dir));
         let engine = ArbitrageEngine::try_new_with_persistence(cfg_mgr, Some(&tmp_dir))
             .expect("boot #1 persistence init");
 
@@ -2434,7 +2448,7 @@ fn test_full_9_table_governance_and_encrypted_vault_restart_recovery() {
 
     // Boot #2: fresh in-memory engine reading from persisted relational tables
     {
-        let cfg_mgr2 = ConfigManager::new(SystemConfig::default(), Some(&tmp_dir));
+        let cfg_mgr2 = ConfigManager::new(SystemConfig::paper_sandbox_default(), Some(&tmp_dir));
         let engine2 = ArbitrageEngine::try_new_with_persistence(cfg_mgr2, Some(&tmp_dir))
             .expect("boot #2 persistence reload");
 
@@ -2473,7 +2487,7 @@ fn test_full_9_table_governance_and_encrypted_vault_restart_recovery() {
 async fn test_database_admin_api_rbac_and_zero_password_leakage() {
     use cex_arbitrage_system::config::DatabaseDriver;
 
-    let mut cfg = SystemConfig::default();
+    let mut cfg = SystemConfig::paper_sandbox_default();
     cfg.database.driver = DatabaseDriver::Postgres;
     cfg.database.url =
         "postgres://dbadmin:UltraConfidentialPwd88!@127.0.0.1:59999/arbitrage".to_string();
@@ -2503,10 +2517,16 @@ async fn test_database_admin_api_rbac_and_zero_password_leakage() {
         .unwrap();
     assert_eq!(resp_cfg.status(), StatusCode::OK);
     let body_str = String::from_utf8(
-        to_bytes(resp_cfg.into_body(), 1024 * 1024).await.unwrap().to_vec(),
+        to_bytes(resp_cfg.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
     )
     .unwrap();
-    assert!(!body_str.contains("UltraConfidentialPwd88!"), "Raw DB password leaked!");
+    assert!(
+        !body_str.contains("UltraConfidentialPwd88!"),
+        "Raw DB password leaked!"
+    );
     assert!(body_str.contains("dbadmin:****@127.0.0.1:59999/arbitrage"));
 
     // 2. 只读状态接口拒绝只读门户 Viewer 会话 (403)，且已彻底移除 /api/admin/database/test 与 /api/admin/database/config (404)
@@ -2548,9 +2568,17 @@ async fn test_database_admin_api_rbac_and_zero_password_leakage() {
     let mut tampered = engine.config_mgr.get();
     tampered.database.url = "postgres://attacker:evil@evil.example.com:5432/pwn".to_string();
     let tampered_toml = toml::to_string_pretty(&tampered).unwrap();
-    engine.config_mgr.import_toml(&tampered_toml, false).unwrap();
+    engine
+        .config_mgr
+        .import_toml(&tampered_toml, false)
+        .unwrap();
     assert!(
-        engine.config_mgr.get().database.url.contains("127.0.0.1:59999/arbitrage"),
+        engine
+            .config_mgr
+            .get()
+            .database
+            .url
+            .contains("127.0.0.1:59999/arbitrage"),
         "Database config must stay locked to startup environment config"
     );
 }
@@ -2565,8 +2593,12 @@ fn test_live_cloud_postgres_and_mysql_hot_switch_when_env_present() {
     use cex_arbitrage_system::persistence::{ConfigManager, WalPersistenceOp};
     use cex_arbitrage_system::types::ExecutionReport;
 
-    let pg_url = std::env::var("TEST_POSTGRES_URL").ok().filter(|s| !s.trim().is_empty());
-    let my_url = std::env::var("TEST_MYSQL_URL").ok().filter(|s| !s.trim().is_empty());
+    let pg_url = std::env::var("TEST_POSTGRES_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let my_url = std::env::var("TEST_MYSQL_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
     if pg_url.is_none() && my_url.is_none() {
         return;
     }
@@ -2586,7 +2618,7 @@ fn test_live_cloud_postgres_and_mysql_hot_switch_when_env_present() {
         };
         let boot_sys = SystemConfig {
             database: target_cfg.clone(),
-            ..SystemConfig::default()
+            ..SystemConfig::paper_sandbox_default()
         };
         let engine =
             ArbitrageEngine::try_new_with_persistence(ConfigManager::new(boot_sys, None), None)
@@ -2644,7 +2676,7 @@ fn test_live_cloud_postgres_and_mysql_hot_switch_when_env_present() {
 
         let cold_sys = SystemConfig {
             database: target_cfg,
-            ..SystemConfig::default()
+            ..SystemConfig::paper_sandbox_default()
         };
         let cold_engine =
             ArbitrageEngine::try_new_with_persistence(ConfigManager::new(cold_sys, None), None)
@@ -2666,7 +2698,7 @@ async fn test_same_symbol_btc_exchange_a_runs_strategy_a_exchange_b_runs_strateg
     use cex_arbitrage_system::subscription::DepthTier;
     use cex_arbitrage_system::types::{VenueLatencyProbe, WorkerRegisterRequest};
 
-    let engine = ArbitrageEngine::new(SystemConfig::default());
+    let engine = ArbitrageEngine::new(SystemConfig::paper_sandbox_default());
 
     // Remove default instances so we isolate ONLY:
     // - Strategy A: Binance (`bn-main`) BTC/USDT -> AutoGraphTriangular
@@ -2880,7 +2912,7 @@ async fn test_same_symbol_btc_exchange_a_runs_strategy_a_exchange_b_runs_strateg
 
 #[tokio::test]
 async fn test_per_asset_wallet_deposit_withdraw_propagates_to_base_quote_risk_and_treasury() {
-    let engine = ArbitrageEngine::new(SystemConfig::default());
+    let engine = ArbitrageEngine::new(SystemConfig::paper_sandbox_default());
     let now = Utc::now().timestamp_millis();
 
     // 1. Suspend ONLY BTC withdrawal on Binance (BTC deposit remains open; USDT deposit & withdrawal remain open)
@@ -3063,7 +3095,7 @@ async fn test_disabling_spot_on_pair_rule_halts_all_spot_strategies_unsubscribes
         PlannedLeg, Side, VenueLatencyProbe, WorkerHeartbeatRequest, WorkerRegisterRequest,
     };
 
-    let engine = ArbitrageEngine::new(SystemConfig::default());
+    let engine = ArbitrageEngine::new(SystemConfig::paper_sandbox_default());
     let now = Utc::now().timestamp_millis();
 
     // Create a dedicated BTC/USDT Spot Spatial strategy instance
@@ -3313,7 +3345,7 @@ fn test_exchange_account_region_and_timezone_auto_detection() {
     };
     use cex_arbitrage_system::types::{VenueLatencyProbe, WorkerRegisterRequest};
 
-    let engine = ArbitrageEngine::new(SystemConfig::default());
+    let engine = ArbitrageEngine::new(SystemConfig::paper_sandbox_default());
     let bn = engine.account_registry.get("bn-main").unwrap();
     assert_eq!(bn.recommended_region, "ap-northeast-1");
     assert_eq!(bn.server_timezone, "Asia/Tokyo");
@@ -3336,7 +3368,10 @@ fn test_exchange_account_region_and_timezone_auto_detection() {
 
     let mut cf_headers = HeaderMap::new();
     cf_headers.insert("x-amz-cf-pop", HeaderValue::from_static("NRT57-P2"));
-    assert_eq!(extract_edge_pop_from_headers(&cf_headers).as_deref(), Some("NRT"));
+    assert_eq!(
+        extract_edge_pop_from_headers(&cf_headers).as_deref(),
+        Some("NRT")
+    );
     assert_eq!(
         region_timezone_from_iata_pop("NRT"),
         Some(("ap-northeast-1", "Asia/Tokyo", "UTC+9"))
@@ -3344,7 +3379,10 @@ fn test_exchange_account_region_and_timezone_auto_detection() {
 
     let mut ray_headers = HeaderMap::new();
     ray_headers.insert("cf-ray", HeaderValue::from_static("8ff1a2b3c4d5-SIN"));
-    assert_eq!(extract_edge_pop_from_headers(&ray_headers).as_deref(), Some("SIN"));
+    assert_eq!(
+        extract_edge_pop_from_headers(&ray_headers).as_deref(),
+        Some("SIN")
+    );
     assert_eq!(
         region_timezone_from_iata_pop("SIN"),
         Some(("ap-southeast-1", "Asia/Singapore", "UTC+8"))
@@ -3374,7 +3412,10 @@ fn test_exchange_account_region_and_timezone_auto_detection() {
         .fleet
         .lowest_rtt_region_for_exchange(ExchangeId::Astralx)
         .unwrap();
-    assert_eq!(best, ("ap-southeast-1".to_string(), "worker-sg-03".to_string(), 3));
+    assert_eq!(
+        best,
+        ("ap-southeast-1".to_string(), "worker-sg-03".to_string(), 3)
+    );
 }
 
 /// 验证跨所策略「主交易所 + 套利目标所」角色约束：支持 1 主 1 从双所脱钩检测、禁止主从倒置，以及禁止多个二线目标所绕开主所直接互打。
@@ -3387,7 +3428,7 @@ fn test_cross_exchange_primary_vs_target_roles_and_two_venue_dislocation() {
     use cex_arbitrage_system::subscription::DepthTier;
     use cex_arbitrage_system::types::{ArbitrageOpportunity, PlannedLeg, Side};
 
-    let mut two_venue_cfg = SystemConfig::default();
+    let mut two_venue_cfg = SystemConfig::paper_sandbox_default();
     two_venue_cfg.exchanges.okx.enabled = false;
     two_venue_cfg.exchanges.bybit.enabled = false;
     two_venue_cfg.exchanges.astralx.enabled = true;
@@ -3461,7 +3502,10 @@ fn test_cross_exchange_primary_vs_target_roles_and_two_venue_dislocation() {
         alpha_decay_50ms_survival_pct: dec!(90.0),
     });
     assert_eq!(sniper_inst.primary_account_id.as_deref(), Some("bn-main"));
-    assert_eq!(sniper_inst.target_account_ids, vec!["astralx-main".to_string()]);
+    assert_eq!(
+        sniper_inst.target_account_ids,
+        vec!["astralx-main".to_string()]
+    );
     assert!(sniper_inst.matches_opportunity(&forward_wick, Some(&engine.account_registry)));
 
     let inverted_wick = ArbitrageOpportunity {
@@ -3577,21 +3621,45 @@ fn test_hotcoin_v2_signature_and_gzip_ws_frame_decoding() {
 
     // 1. 现货下划线小写 (`btc_usdt`) 与永续紧凑小写 (`btcusdt`) 双向标准化
     let tracked = vec!["BTC/USDT".to_string(), "SOL/USDT".to_string()];
-    assert_eq!(to_exchange_symbol(ExchangeId::Hotcoin, "BTC/USDT", InstrumentType::Spot), "btc_usdt");
-    assert_eq!(to_exchange_symbol(ExchangeId::Hotcoin, "BTC/USDT", InstrumentType::Perp), "btcusdt");
-    assert_eq!(normalize_exchange_symbol("btc_usdt", &tracked).as_deref(), Some("BTC/USDT"));
-    assert_eq!(normalize_exchange_symbol("btcusdt", &tracked).as_deref(), Some("BTC/USDT"));
+    assert_eq!(
+        to_exchange_symbol(ExchangeId::Hotcoin, "BTC/USDT", InstrumentType::Spot),
+        "btc_usdt"
+    );
+    assert_eq!(
+        to_exchange_symbol(ExchangeId::Hotcoin, "BTC/USDT", InstrumentType::Perp),
+        "btcusdt"
+    );
+    assert_eq!(
+        normalize_exchange_symbol("btc_usdt", &tracked).as_deref(),
+        Some("BTC/USDT")
+    );
+    assert_eq!(
+        normalize_exchange_symbol("btcusdt", &tracked).as_deref(),
+        Some("BTC/USDT")
+    );
 
     // 2. SignatureVersion 2: RFC 3986 大写百分号编码与 HmacSHA256 Base64 摘要校验
-    assert_eq!(hotcoin_percent_encode("2026-12-10T10:30:00.123Z"), "2026-12-10T10%3A30%3A00.123Z");
+    assert_eq!(
+        hotcoin_percent_encode("2026-12-10T10:30:00.123Z"),
+        "2026-12-10T10%3A30%3A00.123Z"
+    );
     let mut params = BTreeMap::new();
     params.insert("AccessKeyId".to_string(), "hc-ak-demo".to_string());
     params.insert("SignatureMethod".to_string(), "HmacSHA256".to_string());
     params.insert("SignatureVersion".to_string(), "2".to_string());
-    params.insert("Timestamp".to_string(), "2026-12-10T10:30:00.123Z".to_string());
+    params.insert(
+        "Timestamp".to_string(),
+        "2026-12-10T10:30:00.123Z".to_string(),
+    );
     params.insert("symbol".to_string(), "btc_usdt".to_string());
     params.insert("type".to_string(), "buy".to_string());
-    let (query, sig_b64) = sign_hotcoin_v2("POST", "api.hotcoinfin.com", "/v1/order/place", &params, "hc-sec-key");
+    let (query, sig_b64) = sign_hotcoin_v2(
+        "POST",
+        "api.hotcoinfin.com",
+        "/v1/order/place",
+        &params,
+        "hc-sec-key",
+    );
     let expected_payload = format!("POST\napi.hotcoinfin.com\n/v1/order/place\n{}", query);
     let mut mac = Hmac::<Sha256>::new_from_slice(b"hc-sec-key").unwrap();
     mac.update(expected_payload.as_bytes());
@@ -3600,14 +3668,15 @@ fn test_hotcoin_v2_signature_and_gzip_ws_frame_decoding() {
     // 3. 标准 RFC 1952 GZIP 动态哈夫曼压缩帧解压 + 现货深度/心跳/永续深度与资金费率解析
     let gz_spot_depth: [u8; 132] = [
         31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 69, 140, 65, 10, 195, 32, 16, 69, 239, 242, 215, 50,
-        204, 88, 108, 171, 87, 9, 82, 140, 10, 9, 82, 40, 209, 174, 66, 238, 94, 165, 41, 157,
-        229, 123, 255, 205, 142, 184, 192, 225, 25, 182, 146, 27, 205, 45, 62, 222, 53, 53, 106,
-        91, 72, 153, 82, 126, 181, 5, 10, 173, 194, 201, 141, 207, 19, 125, 233, 104, 141, 5, 110,
-        199, 188, 166, 46, 167, 9, 214, 8, 51, 25, 238, 115, 33, 109, 224, 213, 96, 108, 45, 241,
-        96, 122, 40, 239, 21, 66, 45, 255, 64, 190, 146, 233, 206, 103, 32, 172, 127, 79, 174, 35,
-        56, 142, 15, 105, 195, 97, 244, 162, 0, 0, 0,
+        204, 88, 108, 171, 87, 9, 82, 140, 10, 9, 82, 40, 209, 174, 66, 238, 94, 165, 41, 157, 229,
+        123, 255, 205, 142, 184, 192, 225, 25, 182, 146, 27, 205, 45, 62, 222, 53, 53, 106, 91, 72,
+        153, 82, 126, 181, 5, 10, 173, 194, 201, 141, 207, 19, 125, 233, 104, 141, 5, 110, 199,
+        188, 166, 46, 167, 9, 214, 8, 51, 25, 238, 115, 33, 109, 224, 213, 96, 108, 45, 241, 96,
+        122, 40, 239, 21, 66, 45, 255, 64, 190, 146, 233, 206, 103, 32, 172, 127, 79, 174, 35, 56,
+        142, 15, 105, 195, 97, 244, 162, 0, 0, 0,
     ];
-    let decoded = decode_hotcoin_ws_bytes(&gz_spot_depth).expect("GZIP binary frame must inflate cleanly");
+    let decoded =
+        decode_hotcoin_ws_bytes(&gz_spot_depth).expect("GZIP binary frame must inflate cleanly");
     let seq = AtomicU64::new(1);
     match parse_hotcoin_ws_frame(&decoded, &tracked, InstrumentType::Spot, &seq) {
         Some(ParsedHotcoinWsFrame::OrderBook(book)) => {
@@ -3645,7 +3714,7 @@ fn test_hotcoin_account_seeding_primary_target_arbitrage_and_worker_lease_compat
     use cex_arbitrage_system::subscription::DepthTier;
     use cex_arbitrage_system::types::{VenueLatencyProbe, WorkerRegisterRequest};
 
-    let mut cfg = SystemConfig::default();
+    let mut cfg = SystemConfig::paper_sandbox_default();
     cfg.exchanges.okx.enabled = false;
     cfg.exchanges.bybit.enabled = false;
     cfg.exchanges.astralx.enabled = false;
@@ -3653,7 +3722,10 @@ fn test_hotcoin_account_seeding_primary_target_arbitrage_and_worker_lease_compat
     let engine = ArbitrageEngine::new(cfg.clone());
 
     // 1. 默认账户表包含 hotcoin-main 且自动识别为新加坡 ap-southeast-1 (UTC+8)
-    let hc_acc = engine.account_registry.get("hotcoin-main").expect("hotcoin-main seeded");
+    let hc_acc = engine
+        .account_registry
+        .get("hotcoin-main")
+        .expect("hotcoin-main seeded");
     assert_eq!(hc_acc.exchange, ExchangeId::Hotcoin);
     assert_eq!(
         default_exchange_region_profile(ExchangeId::Hotcoin),
@@ -3700,7 +3772,9 @@ fn test_hotcoin_account_seeding_primary_target_arbitrage_and_worker_lease_compat
     );
     let hotcoin_wick = opps
         .iter()
-        .find(|o| o.legs[0].exchange == ExchangeId::Hotcoin && o.legs[1].exchange == ExchangeId::Binance)
+        .find(|o| {
+            o.legs[0].exchange == ExchangeId::Hotcoin && o.legs[1].exchange == ExchangeId::Binance
+        })
         .expect("Must detect Hotcoin Spot flash wick against Binance Primary Anchor");
 
     let inst = engine.rule_engine.upsert_instance(StrategyInstance {
@@ -3739,7 +3813,10 @@ fn test_hotcoin_account_seeding_primary_target_arbitrage_and_worker_lease_compat
                 zone: "az1".to_string(),
                 listen_addr: "127.0.0.1:9191".to_string(),
                 worker_shards: 2,
-                venue_latencies: vec![VenueLatencyProbe { exchange: ExchangeId::Binance, rtt_ms: 5 }],
+                venue_latencies: vec![VenueLatencyProbe {
+                    exchange: ExchangeId::Binance,
+                    rtt_ms: 5,
+                }],
                 tags: vec![],
                 binary_version: "4.0.0".to_string(),
             },
@@ -3750,4 +3827,321 @@ fn test_hotcoin_account_seeding_primary_target_arbitrage_and_worker_lease_compat
         .assigned_leases
         .iter()
         .all(|l| !l.allowed_exchanges.contains(&ExchangeId::Hotcoin)));
+}
+
+#[test]
+fn test_clean_production_default_zero_fake_data_and_wallet_parsers() {
+    use cex_arbitrage_system::config::FeedMode;
+    use cex_arbitrage_system::execution::live::{
+        parse_astralx_balances, parse_binance_futures_balances, parse_binance_spot_balances,
+        parse_bybit_balances, parse_hotcoin_balances, parse_okx_balances,
+    };
+    use std::collections::HashMap;
+
+    // 1. 验证生产默认配置严格为真实数据模式：Live 行情、无演示种子、零虚拟资金
+    let prod_cfg = SystemConfig::default();
+    assert_eq!(prod_cfg.feed_mode, FeedMode::Live);
+    assert!(!prod_cfg.seed_demo_data);
+    assert_eq!(prod_cfg.paper.initial_usdt, Decimal::ZERO);
+    assert_eq!(prod_cfg.paper.initial_btc, Decimal::ZERO);
+    assert_eq!(prod_cfg.paper.initial_eth, Decimal::ZERO);
+    assert_eq!(prod_cfg.paper.initial_sol, Decimal::ZERO);
+
+    let engine = ArbitrageEngine::new(prod_cfg);
+    let snap = engine.dashboard_snapshot();
+    assert_eq!(snap.treasury.total_protected_nav_usd, Decimal::ZERO);
+    assert_eq!(snap.treasury.wallet_equity_usd, Decimal::ZERO);
+    assert!(snap.wallets.is_empty());
+    assert!(snap.accounts.is_empty());
+    assert!(snap.rules.is_empty());
+    assert!(snap.instances.is_empty());
+    assert_eq!(snap.alpha_decay.survival_rate_50ms_pct, Decimal::ZERO);
+    assert_eq!(snap.risk.current_volatility_bps_per_sec, Decimal::ZERO);
+
+    // 2. 验证五大交易所真实钱包 JSON 解析器与组合净值汇总
+    let mut bn_map = HashMap::new();
+    parse_binance_spot_balances(
+        &json!({ "balances": [{ "asset": "USDT", "free": "1200.50", "locked": "49.50" }, { "asset": "BTC", "free": "0", "locked": "0" }] }),
+        &mut bn_map,
+    );
+    parse_binance_futures_balances(
+        &json!([{ "asset": "USDT", "balance": "300.00", "crossUnPnl": "12.25" }]),
+        &mut bn_map,
+    );
+    assert_eq!(bn_map.get("USDT").copied(), Some(dec!(1562.25)));
+    assert!(!bn_map.contains_key("BTC"));
+
+    let okx_map = parse_okx_balances(&json!({
+        "code": "0",
+        "data": [{ "details": [{ "ccy": "USDT", "eq": "850.75", "cashBal": "800.00" }] }]
+    }))
+    .unwrap();
+    assert_eq!(okx_map.get("USDT").copied(), Some(dec!(850.75)));
+
+    let bybit_map = parse_bybit_balances(&json!({
+        "retCode": 0,
+        "result": { "list": [{ "coin": [{ "coin": "USDT", "equity": "420.10", "walletBalance": "420.10" }] }] }
+    }))
+    .unwrap();
+    assert_eq!(bybit_map.get("USDT").copied(), Some(dec!(420.10)));
+
+    let astralx_map = parse_astralx_balances(&json!({
+        "code": 0,
+        "data": { "balances": [{ "asset": "USDT", "free": "199.90", "locked": "0.10" }] }
+    }))
+    .unwrap();
+    assert_eq!(astralx_map.get("USDT").copied(), Some(dec!(200.00)));
+
+    let hotcoin_map = parse_hotcoin_balances(&json!({
+        "code": 200,
+        "data": { "wallet": [{ "shortName": "USDT", "free": "310.40", "frozen": "19.60" }] }
+    }))
+    .unwrap();
+    assert_eq!(hotcoin_map.get("USDT").copied(), Some(dec!(330.00)));
+
+    engine
+        .portfolio
+        .replace_exchange_spot_balances(ExchangeId::Hotcoin, hotcoin_map);
+    let updated_snap = engine.dashboard_snapshot();
+    assert_eq!(updated_snap.treasury.total_protected_nav_usd, dec!(330.00));
+}
+
+#[tokio::test]
+async fn test_runtime_diagnostics_stale_book_rejection_dedup_and_hotcoin_tuple_funding() {
+    use cex_arbitrage_system::market::hotcoin::{parse_hotcoin_ws_frame, ParsedHotcoinWsFrame};
+    use cex_arbitrage_system::rules::{
+        InstanceLifecycleStage, StrategyArchetype, StrategyInstance,
+    };
+    use cex_arbitrage_system::subscription::DepthTier;
+    use cex_arbitrage_system::types::{
+        ArbitrageOpportunity, PlannedLeg, Side, VenueLatencyProbe, WorkerRegisterRequest,
+        WorkerTelemetryPushRequest,
+    };
+    use std::sync::atomic::AtomicU64;
+
+    let now = Utc::now().timestamp_millis();
+    let cfg = SystemConfig::paper_sandbox_default();
+
+    // 1. 陈旧盘口防假信号校验：Bybit 盘口滞后 15s（>12s）时，即使与 Binance 存在巨大表面价差也绝不产生虚假套利机会
+    let store = MarketStore::new();
+    store.update_book(make_book(
+        ExchangeId::Binance,
+        "BTC/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(95000), dec!(2.0))],
+        vec![(dec!(95010), dec!(2.0))],
+        now,
+    ));
+    store.update_book(make_book(
+        ExchangeId::Bybit,
+        "BTC/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(95800), dec!(2.0))],
+        vec![(dec!(95810), dec!(2.0))],
+        now - 15_000,
+    ));
+    let spatial = SpatialArbitrageStrategy::new(cfg.strategies.spatial.clone());
+    let stale_opps = spatial.evaluate(&store, &cfg.exchanges, now);
+    assert!(
+        stale_opps.is_empty(),
+        "超过 12s 的陈旧盘口必须被策略层直接拦截，严禁产生假套利信号"
+    );
+
+    // 2. Hotcoin 永续实盘二维数组资金费率帧解析
+    let seq = AtomicU64::new(1);
+    let syms = vec!["BTC/USDT".to_string()];
+    let raw_tuple_frame = r#"{"data":[["btcusdt","96200.50","96198.10","0.000125","0.000100",4374272,"0","1000","1000"]]}"#;
+    match parse_hotcoin_ws_frame(raw_tuple_frame, &syms, InstrumentType::Perp, &seq) {
+        Some(ParsedHotcoinWsFrame::Funding(items)) => {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].symbol, "BTC/USDT");
+            assert_eq!(items[0].funding_rate, dec!(0.000125));
+            assert_eq!(items[0].mark_price, Some(dec!(96200.50)));
+        }
+        other => panic!("Expected Hotcoin tuple funding items, got {:?}", other),
+    }
+
+    // 3. 分布式信号去重、ShadowPaper 试跑信号归因计数与运行期健康诊断接口
+    let engine = ArbitrageEngine::new(cfg);
+    engine.rule_engine.upsert_instance(StrategyInstance {
+        instance_id: "inst-shadow-dedup-test".to_string(),
+        name: "Shadow Dedup Test".to_string(),
+        archetype: StrategyArchetype::SpatialTakerTaker,
+        stage: InstanceLifecycleStage::ShadowPaper,
+        enabled: true,
+        allocated_capital_usd: Decimal::ZERO,
+        symbols: vec!["BTC/USDT".to_string()],
+        account_ids: vec!["bn-main".to_string(), "okx-uta-01".to_string()],
+        primary_account_id: Some("bn-main".to_string()),
+        target_account_ids: vec!["okx-uta-01".to_string()],
+        depth_tier: DepthTier::Bbo,
+        min_net_spread_bps: dec!(4.0),
+        order_notional_usd: dec!(1000),
+        maker_timeout_ms: 0,
+        twap_slice_usd: dec!(1000),
+        max_breakeven_days: dec!(2.0),
+        daily_fee_budget_usd: Decimal::ZERO,
+        realized_pnl_usd: Decimal::ZERO,
+        trades_count: 0,
+        shadow_signals_count: 0,
+        alpha_decay_50ms_survival_pct: Decimal::ZERO,
+    });
+
+    let reg_sync = engine
+        .fleet
+        .register_worker(
+            WorkerRegisterRequest {
+                node_id: "worker-diag-01".to_string(),
+                hostname: "sg-01".to_string(),
+                region: "ap-southeast-1".to_string(),
+                zone: "az1".to_string(),
+                listen_addr: "127.0.0.1:9091".to_string(),
+                worker_shards: 2,
+                venue_latencies: vec![
+                    VenueLatencyProbe {
+                        exchange: ExchangeId::Binance,
+                        rtt_ms: 8,
+                    },
+                    VenueLatencyProbe {
+                        exchange: ExchangeId::Okx,
+                        rtt_ms: 3,
+                    },
+                ],
+                tags: vec![],
+                binary_version: "4.0.0".to_string(),
+            },
+            &engine,
+        )
+        .unwrap();
+
+    let mut burst_opps = Vec::new();
+    for _ in 0..8 {
+        burst_opps.push(ArbitrageOpportunity {
+            id: uuid::Uuid::new_v4(),
+            strategy: StrategyKind::Spatial,
+            route_key: "spatial:BTC/USDT:binance:okx".to_string(),
+            summary: "Buy Binance / Sell OKX".to_string(),
+            gross_edge_bps: dec!(22.5),
+            estimated_fees_bps: dec!(17.5),
+            net_edge_bps: dec!(5.0),
+            notional_usd: dec!(1000),
+            expected_profit_usd: dec!(0.50),
+            annualized_yield_pct: None,
+            legs: vec![
+                PlannedLeg {
+                    leg_index: 0,
+                    exchange: ExchangeId::Binance,
+                    symbol: "BTC/USDT".to_string(),
+                    instrument: InstrumentType::Spot,
+                    side: Side::Buy,
+                    expected_price: dec!(95000),
+                    quantity: dec!(0.01),
+                },
+                PlannedLeg {
+                    leg_index: 1,
+                    exchange: ExchangeId::Okx,
+                    symbol: "BTC/USDT".to_string(),
+                    instrument: InstrumentType::Spot,
+                    side: Side::Sell,
+                    expected_price: dec!(95220),
+                    quantity: dec!(0.01),
+                },
+            ],
+            detected_at_ms: now,
+        });
+    }
+
+    let ack = engine.fleet.ingest_worker_telemetry(
+        WorkerTelemetryPushRequest {
+            node_id: "worker-diag-01".to_string(),
+            node_lease_epoch: reg_sync.node_lease_epoch,
+            opportunities: burst_opps,
+            executions: vec![],
+            realized_pnl_usd: Decimal::ZERO,
+            current_exposure_usd: Decimal::ZERO,
+            processed_ticks_total: 500,
+            active_ws_streams: 12,
+        },
+        &engine,
+    );
+    assert!(ack.ok);
+
+    let snap = engine.dashboard_snapshot();
+    assert_eq!(
+        snap.stats.opportunities_detected, 1,
+        "1.5s 窗口内相同路由同价差的 8 条重复 Tick 必须去重合并为 1 条有效信号"
+    );
+    let updated_inst = snap
+        .instances
+        .iter()
+        .find(|i| i.instance_id == "inst-shadow-dedup-test")
+        .unwrap();
+    assert_eq!(
+        updated_inst.shadow_signals_count, 1,
+        "ShadowPaper 策略试跑信号计数必须准确累加"
+    );
+
+    // 4. 验证行情鉴权错误、系统性能指标、系统错误环形缓冲区与 /api/health/diagnostics 自检端点
+    engine
+        .store
+        .record_feed_error(ExchangeId::Astralx, "Spot WS: HTTP 401 Unauthorized");
+    let vh = engine.store.venue_health(&[ExchangeId::Astralx]);
+    let ast_vh = vh
+        .iter()
+        .find(|v| v.exchange == ExchangeId::Astralx)
+        .unwrap();
+    assert_eq!(ast_vh.status, "AUTH_REQUIRED");
+
+    engine
+        .observability
+        .record_http_response("POST", "/api/admin/instances", 500, 1_850);
+    engine
+        .observability
+        .record_db_error("wal_batch_commit", "simulated connection reset");
+
+    let app = build_router(engine.clone());
+    let res = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/health/diagnostics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body_bytes = to_bytes(res.into_body(), 65536).await.unwrap();
+    let diag_json: Value = serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(diag_json["online_workers"].as_u64(), Some(1));
+    assert!(diag_json["venue_health"].is_array());
+    assert!(
+        diag_json["host_performance"]["cpu_cores"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+    assert_eq!(
+        diag_json["pipeline_performance"]["http_slow_requests_total"].as_u64(),
+        Some(1)
+    );
+    assert_eq!(
+        diag_json["error_summary"]["http_5xx_total"].as_u64(),
+        Some(1)
+    );
+    assert_eq!(
+        diag_json["error_summary"]["db_errors_total"].as_u64(),
+        Some(1)
+    );
+    assert_eq!(
+        diag_json["error_summary"]["recent_errors"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(diag_json["overall_status"].as_str(), Some("critical"));
+
+    let prom = engine.export_prometheus_metrics();
+    assert!(prom.contains("arbitrage_host_cpu_load_1m"));
+    assert!(prom.contains("arbitrage_system_errors_total{category=\"http_5xx\"} 1"));
+    assert!(prom.contains("arbitrage_system_errors_total{category=\"database\"} 1"));
 }

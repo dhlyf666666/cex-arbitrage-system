@@ -143,7 +143,13 @@ where
     );
     let ssl_mode = first_non_empty_var(get_var, &["ARB_DB_SSL_MODE", "DB_SSL_MODE"]);
 
-    let base_raw = format!("{}://{}:{}/{}", scheme, host.trim(), port, db_name.trim_start_matches('/'));
+    let base_raw = format!(
+        "{}://{}:{}/{}",
+        scheme,
+        host.trim(),
+        port,
+        db_name.trim_start_matches('/')
+    );
     let Ok(mut parsed) = url::Url::parse(&base_raw) else {
         return base_raw;
     };
@@ -171,22 +177,32 @@ impl DatabaseConfig {
         F: Fn(&str) -> Option<String>,
     {
         let mut cfg = Self::default();
-        if let Some(max_s) = first_non_empty_var(&get_var, &["ARB_DB_MAX_CONNECTIONS", "DB_MAX_CONNECTIONS"]) {
+        if let Some(max_s) =
+            first_non_empty_var(&get_var, &["ARB_DB_MAX_CONNECTIONS", "DB_MAX_CONNECTIONS"])
+        {
             if let Ok(n) = max_s.parse::<u32>() {
                 cfg.max_connections = n.clamp(1, 64);
             }
         }
-        if let Some(min_s) = first_non_empty_var(&get_var, &["ARB_DB_MIN_CONNECTIONS", "DB_MIN_CONNECTIONS"]) {
+        if let Some(min_s) =
+            first_non_empty_var(&get_var, &["ARB_DB_MIN_CONNECTIONS", "DB_MIN_CONNECTIONS"])
+        {
             if let Ok(n) = min_s.parse::<u32>() {
                 cfg.min_connections = n.clamp(1, cfg.max_connections);
             }
         }
-        if let Some(to_s) = first_non_empty_var(&get_var, &["ARB_DB_CONNECT_TIMEOUT_MS", "DB_CONNECT_TIMEOUT_MS"]) {
+        if let Some(to_s) = first_non_empty_var(
+            &get_var,
+            &["ARB_DB_CONNECT_TIMEOUT_MS", "DB_CONNECT_TIMEOUT_MS"],
+        ) {
             if let Ok(ms) = to_s.parse::<u64>() {
                 cfg.connect_timeout_ms = ms.clamp(500, 60_000);
             }
         }
-        if let Some(fb_s) = first_non_empty_var(&get_var, &["ARB_DATABASE_FALLBACK_SQLITE", "ARB_DB_FALLBACK_SQLITE"]) {
+        if let Some(fb_s) = first_non_empty_var(
+            &get_var,
+            &["ARB_DATABASE_FALLBACK_SQLITE", "ARB_DB_FALLBACK_SQLITE"],
+        ) {
             match fb_s.to_lowercase().as_str() {
                 "false" | "0" | "no" => cfg.fallback_to_sqlite = false,
                 "true" | "1" | "yes" => cfg.fallback_to_sqlite = true,
@@ -200,7 +216,8 @@ impl DatabaseConfig {
         )
         .and_then(|s| DatabaseDriver::parse_flexible(&s));
 
-        if let Some(full_url) = first_non_empty_var(&get_var, &["ARB_DATABASE_URL", "DATABASE_URL"]) {
+        if let Some(full_url) = first_non_empty_var(&get_var, &["ARB_DATABASE_URL", "DATABASE_URL"])
+        {
             cfg.url = full_url;
             cfg.driver = explicit_drv.unwrap_or_default();
             cfg.driver = cfg.effective_driver();
@@ -358,6 +375,9 @@ pub fn mask_database_url(raw: &str) -> String {
 pub struct SystemConfig {
     pub execution_mode: ExecutionMode,
     pub feed_mode: FeedMode,
+    /// 是否在空库启动时自动注入本地演示账户、演示路由规则与模拟资产余额（生产默认关闭）。
+    #[serde(default)]
+    pub seed_demo_data: bool,
     pub symbols: Vec<String>,
     pub server: ServerConfig,
     #[serde(default)]
@@ -655,6 +675,26 @@ pub struct PaperConfig {
 }
 
 impl PaperConfig {
+    /// 返回全零初始模拟盘资金配置，确保生产环境未接入实盘账户时总净值严格为 0。
+    pub fn zero() -> Self {
+        Self {
+            initial_usdt: Decimal::ZERO,
+            initial_btc: Decimal::ZERO,
+            initial_eth: Decimal::ZERO,
+            initial_sol: Decimal::ZERO,
+        }
+    }
+
+    /// 返回离线单元测试与沙盒演练专用的非零模拟资金配置。
+    pub fn sandbox_default() -> Self {
+        Self {
+            initial_usdt: dec!(50000),
+            initial_btc: dec!(0.50),
+            initial_eth: dec!(8.0),
+            initial_sol: dec!(120.0),
+        }
+    }
+
     pub fn initial_balances(&self) -> HashMap<String, Decimal> {
         let mut map = HashMap::new();
         map.insert("USDT".to_string(), self.initial_usdt);
@@ -673,6 +713,16 @@ impl Default for SystemConfig {
 }
 
 impl SystemConfig {
+    /// 构建显式开启演示种子数据与沙盒模拟资金的配置实例（供离线单元测试与本地沙盒使用）。
+    pub fn paper_sandbox_default() -> Self {
+        Self {
+            feed_mode: FeedMode::HybridAuto,
+            seed_demo_data: true,
+            paper: PaperConfig::sandbox_default(),
+            ..Self::default()
+        }
+    }
+
     pub fn load(config_path: Option<&Path>) -> Result<Self> {
         let _ = dotenvy::dotenv();
 
@@ -721,6 +771,25 @@ impl SystemConfig {
         if let Ok(port_str) = env::var("ARB_SERVER_PORT") {
             if let Ok(port) = port_str.parse::<u16>() {
                 cfg.server.port = port;
+            }
+        }
+
+        if let Ok(seed_raw) = env::var("ARB_SEED_DEMO_DATA") {
+            match seed_raw.trim().to_lowercase().as_str() {
+                "true" | "1" | "yes" => cfg.seed_demo_data = true,
+                "false" | "0" | "no" => cfg.seed_demo_data = false,
+                _ => {}
+            }
+        }
+
+        if let Ok(clean_prod) = env::var("ARB_CLEAN_PRODUCTION") {
+            if matches!(
+                clean_prod.trim().to_lowercase().as_str(),
+                "true" | "1" | "yes"
+            ) {
+                cfg.feed_mode = FeedMode::Live;
+                cfg.seed_demo_data = false;
+                cfg.paper = PaperConfig::zero();
             }
         }
 

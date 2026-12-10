@@ -159,7 +159,10 @@ impl StrategyAssignmentLease {
 
         if let Some(primary_ex) = self.primary_exchange {
             if !self.target_exchanges.is_empty()
-                && matches!(opp.strategy, StrategyKind::Spatial | StrategyKind::Dislocation)
+                && matches!(
+                    opp.strategy,
+                    StrategyKind::Spatial | StrategyKind::Dislocation
+                )
                 && !cross_exchange_legs_match_roles(
                     &self.archetype_key,
                     opp,

@@ -1,12 +1,14 @@
 # Enterprise CEX Arbitrage Workstation Default Configuration
 
 execution_mode = "paper"        # "paper" or "live"
-feed_mode = "hybrid_auto"       # "hybrid_auto", "simulated", or "live"
+feed_mode = "live"              # "live", "hybrid_auto", or "simulated"
+seed_demo_data = false          # 生产默认关闭演示种子账户、策略与虚拟资金
 
 symbols = [
     "BTC/USDT",
     "ETH/USDT",
     "SOL/USDT",
+    "ARB/USDT",
     "ETH/BTC",
     "SOL/BTC",
     "SOL/ETH",
@@ -165,7 +167,7 @@ notify_on_circuit_breaker = true
 notify_on_skew = true
 
 [paper]
-initial_usdt = "50000"
-initial_btc = "0.50"
-initial_eth = "8.0"
-initial_sol = "120.0"
+initial_usdt = "0"
+initial_btc = "0"
+initial_eth = "0"
+initial_sol = "0"

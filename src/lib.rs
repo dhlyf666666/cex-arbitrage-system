@@ -7,6 +7,7 @@ pub mod engine;
 pub mod execution;
 pub mod fleet;
 pub mod market;
+pub mod observability;
 pub mod oms;
 pub mod persistence;
 pub mod positions;

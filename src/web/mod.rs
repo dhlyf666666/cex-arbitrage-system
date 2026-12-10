@@ -77,6 +77,26 @@ async fn security_headers_middleware(
     res
 }
 
+/// 统计所有 HTTP API 请求的耗时、慢请求与服务端 5xx 错误（跳过长连接 `/ws` 升级请求）。
+async fn http_observability_middleware(
+    State(engine): State<ArbitrageEngine>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let path = req.uri().path().to_string();
+    if path == "/ws" {
+        return next.run(req).await;
+    }
+    let method = req.method().as_str().to_string();
+    let started = std::time::Instant::now();
+    let res = next.run(req).await;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    engine
+        .observability
+        .record_http_response(&method, &path, res.status().as_u16(), elapsed_ms);
+    res
+}
+
 /// Builds the **Enterprise `Admin-API` & Cluster Fleet Coordinator Router** (`arb-admin-api` `:8080`).
 /// Enforces real PBKDF2-authenticated Bearer sessions (`Viewer` accounts rejected from Admin login!).
 pub fn build_router(engine: ArbitrageEngine) -> Router {
@@ -86,6 +106,14 @@ pub fn build_router(engine: ArbitrageEngine) -> Router {
         // Observability & Prometheus OpenMetrics
         .route("/metrics", get(enterprise::prometheus_metrics))
         .route("/api/health", get(api_health))
+        .route(
+            "/api/health/diagnostics",
+            get(enterprise::get_runtime_diagnostics_public),
+        )
+        .route(
+            "/api/admin/diagnostics",
+            get(enterprise::get_runtime_diagnostics_admin),
+        )
         .route("/api/state", get(api_state))
         // Enterprise Auth, Password Lifecycle, RBAC Users & Active Session Governance
         .route("/api/auth/status", get(admin::api_auth_status))
@@ -336,6 +364,10 @@ pub fn build_router(engine: ArbitrageEngine) -> Router {
             get(admin::export_executions_csv),
         )
         .route("/api/admin/audit-logs", get(admin::get_audit_logs))
+        .layer(axum::middleware::from_fn_with_state(
+            engine.clone(),
+            http_observability_middleware,
+        ))
         .layer(axum::middleware::from_fn(security_headers_middleware))
         .layer(CorsLayer::permissive())
         .with_state(engine)

@@ -52,7 +52,26 @@ impl AccountPortfolio {
         };
         for &ex in targets {
             for (asset, qty) in &initial {
-                guard.spot_balances.insert((ex, asset.clone()), *qty);
+                if *qty > Decimal::ZERO {
+                    guard.spot_balances.insert((ex, asset.clone()), *qty);
+                }
+            }
+        }
+    }
+
+    /// 原子替换指定交易所的全部现货/钱包真实资产余额快照（零余额币种自动移除）。
+    pub fn replace_exchange_spot_balances(
+        &self,
+        exchange: ExchangeId,
+        balances: HashMap<String, Decimal>,
+    ) {
+        let mut guard = self.inner.write();
+        guard.spot_balances.retain(|(ex, _), _| *ex != exchange);
+        for (asset, qty) in balances {
+            if qty > Decimal::ZERO {
+                guard
+                    .spot_balances
+                    .insert((exchange, asset.trim().to_uppercase()), qty);
             }
         }
     }

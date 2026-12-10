@@ -448,10 +448,19 @@ impl Default for AccountRegistry {
 
 impl AccountRegistry {
     pub fn new(cipher: SecretCipher) -> Self {
-        Self::new_with_db(cipher, None)
+        Self::new_with_db_and_seed(cipher, None, false)
     }
 
     pub fn new_with_db(cipher: SecretCipher, db: Option<RelationalStore>) -> Self {
+        Self::new_with_db_and_seed(cipher, db, false)
+    }
+
+    /// 初始化多账户加密注册表，仅当 `seed_demo_data` 显式为 `true` 时在空库注入本地模拟盘演示账户。
+    pub fn new_with_db_and_seed(
+        cipher: SecretCipher,
+        db: Option<RelationalStore>,
+        seed_demo_data: bool,
+    ) -> Self {
         let http = Client::builder()
             .timeout(Duration::from_millis(3500))
             .build()
@@ -483,11 +492,13 @@ impl AccountRegistry {
             }
         }
 
-        if loaded_count == 0 {
-            reg.seed_defaults();
-            reg.flush_all_to_db();
-        } else {
-            reg.ensure_hotcoin_default_seeded();
+        if seed_demo_data {
+            if loaded_count == 0 {
+                reg.seed_defaults();
+                reg.flush_all_to_db();
+            } else {
+                reg.ensure_hotcoin_default_seeded();
+            }
         }
         reg
     }
@@ -776,7 +787,9 @@ impl AccountRegistry {
             );
         }
 
-        let same_exchange = existing.as_ref().is_some_and(|e| e.exchange == payload.exchange);
+        let same_exchange = existing
+            .as_ref()
+            .is_some_and(|e| e.exchange == payload.exchange);
         let (def_reg, def_tz, def_off) = default_exchange_region_profile(payload.exchange);
         let (rec_reg, srv_tz, srv_off, edge_pop, detect_src) = match existing.as_ref() {
             Some(prev) if same_exchange && !prev.recommended_region.is_empty() => (
@@ -979,14 +992,12 @@ fn parse_exchange_server_time_ms(exchange: ExchangeId, val: &serde_json::Value) 
         ExchangeId::Okx => val["data"][0]["ts"]
             .as_str()
             .and_then(|s| s.parse::<i64>().ok()),
-        ExchangeId::Bybit => val["time"]
-            .as_i64()
-            .or_else(|| {
-                val["result"]["timeSecond"]
-                    .as_str()
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .map(|sec| sec * 1000)
-            }),
+        ExchangeId::Bybit => val["time"].as_i64().or_else(|| {
+            val["result"]["timeSecond"]
+                .as_str()
+                .and_then(|s| s.parse::<i64>().ok())
+                .map(|sec| sec * 1000)
+        }),
         ExchangeId::Astralx => val["serverTime"]
             .as_i64()
             .or_else(|| val["data"]["serverTime"].as_i64()),

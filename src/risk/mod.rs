@@ -169,7 +169,7 @@ impl RiskEngine {
                 consecutive_failures: 0,
                 route_last_exec_ms: HashMap::new(),
                 isolated_venues: BTreeSet::new(),
-                current_volatility_bps_per_sec: dec!(4.2),
+                current_volatility_bps_per_sec: Decimal::ZERO,
                 total_rejected_count: 0,
                 recent_rejections: VecDeque::with_capacity(64),
             })),

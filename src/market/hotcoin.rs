@@ -10,7 +10,7 @@ use rust_decimal::Decimal;
 use serde_json::{json, Value};
 use tokio::sync::watch;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
-use tracing::{debug, info};
+use tracing::{info, warn};
 
 use crate::config::ExchangeEndpointConfig;
 use crate::market::store::MarketStore;
@@ -22,8 +22,8 @@ use crate::types::{
 const MAX_DECOMPRESSED_WS_BYTES: usize = 2 * 1024 * 1024;
 
 const LEN_BASES: [usize; 29] = [
-    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
-    131, 163, 195, 227, 258,
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
 ];
 const LEN_EXTRA: [u8; 29] = [
     0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
@@ -54,6 +54,8 @@ pub enum ParsedHotcoinWsFrame {
 pub struct HotcoinFundingItem {
     pub symbol: String,
     pub funding_rate: Decimal,
+    pub mark_price: Option<Decimal>,
+    pub index_price: Option<Decimal>,
     pub next_funding_time_ms: i64,
     pub timestamp_ms: i64,
 }
@@ -264,7 +266,10 @@ fn inflate_huffman_block(
             let dist_idx = dist_dec.decode(reader)? as usize;
             let distance =
                 *DIST_BASES.get(dist_idx)? + reader.read_bits(*DIST_EXTRA.get(dist_idx)?)? as usize;
-            if distance == 0 || distance > out.len() || out.len() + copy_len > MAX_DECOMPRESSED_WS_BYTES {
+            if distance == 0
+                || distance > out.len()
+                || out.len() + copy_len > MAX_DECOMPRESSED_WS_BYTES
+            {
                 return None;
             }
             for _ in 0..copy_len {
@@ -418,15 +423,14 @@ pub fn parse_hotcoin_ws_frame(
 ) -> Option<ParsedHotcoinWsFrame> {
     let root: Value = serde_json::from_str(text).ok()?;
     if let Some(ping_val) = root.get("ping") {
-        let pong = if ping_val.is_string() {
-            json!({ "pong": ping_val }).to_string()
-        } else {
-            json!({ "pong": ping_val }).to_string()
-        };
-        return Some(ParsedHotcoinWsFrame::Ping(pong));
+        return Some(ParsedHotcoinWsFrame::Ping(
+            json!({ "pong": ping_val }).to_string(),
+        ));
     }
     if root.get("event").and_then(Value::as_str) == Some("ping") {
-        return Some(ParsedHotcoinWsFrame::Ping(r#"{"event":"pong"}"#.to_string()));
+        return Some(ParsedHotcoinWsFrame::Ping(
+            r#"{"event":"pong"}"#.to_string(),
+        ));
     }
     if root.get("pong").is_some() || root.get("event").and_then(Value::as_str) == Some("pong") {
         return Some(ParsedHotcoinWsFrame::Pong);
@@ -451,12 +455,20 @@ pub fn parse_hotcoin_ws_frame(
     }
 
     // 2. 永续合约频道: {"biz": "perpetual", "type": "depth" | "fund_rates", "contractCode": "btcusdt", "data": ...}
-    let msg_type = root
-        .get("type")
-        .and_then(Value::as_str)
-        .or_else(|| root.get("params").and_then(|p| p.get("type")).and_then(Value::as_str));
+    let msg_type = root.get("type").and_then(Value::as_str).or_else(|| {
+        root.get("params")
+            .and_then(|p| p.get("type"))
+            .and_then(Value::as_str)
+    });
 
-    if msg_type == Some("fund_rates") {
+    let is_tuple_funding = root
+        .get("data")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(Value::as_array)
+        .is_some_and(|t| t.len() >= 6 && t[0].is_string());
+
+    if msg_type == Some("fund_rates") || is_tuple_funding {
         let data = root.get("data")?;
         let items = parse_perp_funding_items(data, symbols, now_ms);
         return (!items.is_empty()).then_some(ParsedHotcoinWsFrame::Funding(items));
@@ -491,6 +503,41 @@ fn parse_perp_funding_items(
     };
 
     for item in entries {
+        // 兼容 Hotcoin 永续实盘推送的二维数组格式: ["btcusdt", "markPx", "indexPx", "feeRate", "estRate", nextIntervalMs, ...]
+        if let Some(tuple) = item.as_array() {
+            if tuple.len() < 4 {
+                continue;
+            }
+            let Some(raw_sym) = tuple[0].as_str() else {
+                continue;
+            };
+            let Some(symbol) = normalize_exchange_symbol(raw_sym, symbols) else {
+                continue;
+            };
+            let Some(funding_rate) = parse_decimal_val(&tuple[3]) else {
+                continue;
+            };
+            let mark_price = parse_decimal_val(&tuple[1]).filter(|p| *p > Decimal::ZERO);
+            let index_price = parse_decimal_val(&tuple[2]).filter(|p| *p > Decimal::ZERO);
+            let raw_next = tuple.get(5).and_then(parse_i64_val).unwrap_or(0);
+            let next_ts = if raw_next > 1_000_000_000_000 {
+                raw_next
+            } else if raw_next > 0 {
+                now_ms + raw_next
+            } else {
+                now_ms + 8 * 3_600_000
+            };
+            out.push(HotcoinFundingItem {
+                symbol,
+                funding_rate,
+                mark_price,
+                index_price,
+                next_funding_time_ms: next_ts,
+                timestamp_ms: now_ms,
+            });
+            continue;
+        }
+
         let Some(raw_sym) = item
             .get("contractCode")
             .or_else(|| item.get("symbol"))
@@ -510,6 +557,14 @@ fn parse_perp_funding_items(
         else {
             continue;
         };
+        let mark_price = item
+            .get("markPrice")
+            .and_then(parse_decimal_val)
+            .filter(|p| *p > Decimal::ZERO);
+        let index_price = item
+            .get("indexPrice")
+            .and_then(parse_decimal_val)
+            .filter(|p| *p > Decimal::ZERO);
         let next_ts = item
             .get("nextLiquidationInterval")
             .or_else(|| item.get("nextFundingTime"))
@@ -519,6 +574,8 @@ fn parse_perp_funding_items(
         out.push(HotcoinFundingItem {
             symbol,
             funding_rate,
+            mark_price,
+            index_price,
             next_funding_time_ms: next_ts,
             timestamp_ms: now_ms,
         });
@@ -550,9 +607,17 @@ pub async fn run_hotcoin_feed(
         match connect_hotcoin_once(&url, &symbols, instrument, &store, &mut shutdown).await {
             Ok(()) => break,
             Err(err) => {
-                debug!(
-                    "Hotcoin {} WS unavailable ({}), retrying in {}s",
-                    instrument, err, backoff_secs
+                let err_str = err.to_string();
+                store.record_feed_error(
+                    ExchangeId::Hotcoin,
+                    format!("{} WS: {}", instrument, err_str),
+                );
+                warn!(
+                    exchange = "hotcoin",
+                    instrument = %instrument,
+                    error = %err_str,
+                    retry_secs = backoff_secs,
+                    "Hotcoin 行情 WebSocket 连接中断，准备自动重连"
                 );
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
@@ -649,13 +714,21 @@ async fn connect_hotcoin_once(
                     }
                     Some(ParsedHotcoinWsFrame::Funding(items)) => {
                         for item in items {
-                            let mark = store
-                                .get_book(ExchangeId::Hotcoin, &item.symbol, InstrumentType::Perp)
-                                .and_then(|b| b.mid_price())
+                            let mark = item
+                                .mark_price
+                                .or_else(|| {
+                                    store
+                                        .get_book(ExchangeId::Hotcoin, &item.symbol, InstrumentType::Perp)
+                                        .and_then(|b| b.mid_price())
+                                })
                                 .unwrap_or(Decimal::ZERO);
-                            let idx_px = store
-                                .get_book(ExchangeId::Hotcoin, &item.symbol, InstrumentType::Spot)
-                                .and_then(|b| b.mid_price())
+                            let idx_px = item
+                                .index_price
+                                .or_else(|| {
+                                    store
+                                        .get_book(ExchangeId::Hotcoin, &item.symbol, InstrumentType::Spot)
+                                        .and_then(|b| b.mid_price())
+                                })
                                 .unwrap_or(mark);
                             store.update_funding(FundingRateTick {
                                 exchange: ExchangeId::Hotcoin,

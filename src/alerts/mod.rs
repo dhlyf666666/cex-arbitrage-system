@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -46,6 +46,7 @@ pub struct AlertManager {
     config_mgr: ConfigManager,
     db: SqliteStore,
     recent: Arc<Mutex<VecDeque<SystemAlert>>>,
+    dedup_last_ms: Arc<Mutex<HashMap<String, i64>>>,
     http: Client,
 }
 
@@ -65,8 +66,32 @@ impl AlertManager {
             config_mgr,
             db,
             recent: Arc::new(Mutex::new(deque)),
+            dedup_last_ms: Arc::new(Mutex::new(HashMap::new())),
             http,
         }
+    }
+
+    /// 按去重键与冷却窗口发射系统告警，避免运行期巡检对同一异常重复刷屏。
+    pub fn emit_deduped(
+        &self,
+        dedup_key: &str,
+        cooldown_ms: i64,
+        severity: AlertSeverity,
+        category: impl Into<String>,
+        title: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Option<SystemAlert> {
+        let now_ms = Utc::now().timestamp_millis();
+        {
+            let mut guard = self.dedup_last_ms.lock();
+            if let Some(&prev_ms) = guard.get(dedup_key) {
+                if now_ms.saturating_sub(prev_ms) < cooldown_ms {
+                    return None;
+                }
+            }
+            guard.insert(dedup_key.to_string(), now_ms);
+        }
+        Some(self.emit(severity, category, title, message))
     }
 
     pub fn emit(

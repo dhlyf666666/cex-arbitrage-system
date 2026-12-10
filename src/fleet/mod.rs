@@ -9,7 +9,6 @@ use chrono::Utc;
 use dashmap::DashMap;
 use parking_lot::RwLock;
 use rust_decimal::Decimal;
-use rust_decimal_macros::dec;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::warn;
@@ -765,8 +764,8 @@ impl ClusterFleetCoordinator {
             listen_addr: req.listen_addr,
             status: WorkerNodeStatus::Online,
             worker_shards: req.worker_shards.clamp(1, 32),
-            cpu_usage_pct: dec!(8.5),
-            memory_mb: 64,
+            cpu_usage_pct: Decimal::ZERO,
+            memory_mb: 0,
             active_ws_streams: 0,
             venue_latencies: req.venue_latencies,
             tags: req.tags,
@@ -899,16 +898,36 @@ impl ClusterFleetCoordinator {
         node.active_ws_streams = req.active_ws_streams;
         node.current_exposure_usd = req.current_exposure_usd;
         node.realized_pnl_usd = req.realized_pnl_usd;
-        node.opportunities_total += req.opportunities.len() as u64;
         node.fills_total += req.executions.len() as u64;
         drop(node);
 
         let sys_cfg = engine.config_mgr.get();
         let all_instances = engine.rule_engine.list_instances();
+        let mut accepted_opps = 0u64;
 
-        // Aggregate opportunities & executions into Control-Plane unified blotter, portfolio, positions & RCU state
+        // 汇总工作节点上报的去重有效套利机会，并同步累加 ShadowPaper 策略的实盘试跑信号计数与 50ms 衰减统计
         for opp in req.opportunities {
-            engine.ingest_remote_opportunity(opp);
+            if engine.ingest_remote_opportunity(opp.clone()) {
+                accepted_opps += 1;
+                for inst in &all_instances {
+                    if inst.enabled
+                        && inst.stage == crate::rules::InstanceLifecycleStage::ShadowPaper
+                        && leased_inst_ids.contains(&inst.instance_id)
+                        && inst.matches_opportunity(&opp, Some(&engine.account_registry))
+                    {
+                        engine.rule_engine.record_instance_pnl(
+                            &inst.instance_id,
+                            Decimal::ZERO,
+                            true,
+                        );
+                    }
+                }
+            }
+        }
+        if accepted_opps > 0 {
+            if let Some(mut node_mut) = self.nodes.get_mut(&req.node_id) {
+                node_mut.opportunities_total += accepted_opps;
+            }
         }
         for mut exec in req.executions {
             if !exec.notes.contains(&req.node_id) {

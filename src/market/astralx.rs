@@ -15,7 +15,7 @@ use tokio_tungstenite::{
     connect_async,
     tungstenite::{client::IntoClientRequest, http::HeaderValue, Message},
 };
-use tracing::{debug, info};
+use tracing::{info, warn};
 
 use crate::config::ExchangeEndpointConfig;
 use crate::market::store::MarketStore;
@@ -205,6 +205,7 @@ pub async fn run_astralx_feed(
     };
 
     let mut backoff_secs = 3u64;
+    let mut consecutive_auth_failures = 0u64;
     loop {
         if *shutdown.borrow() {
             break;
@@ -215,10 +216,38 @@ pub async fn run_astralx_feed(
         match connect_astralx_once(&url, &symbols, instrument, &store, &mut shutdown).await {
             Ok(()) => break,
             Err(err) => {
-                debug!(
-                    "AstralX {} WS unavailable ({}), retrying in {}s",
-                    instrument, err, backoff_secs
+                let err_str = err.to_string();
+                let is_auth = err_str.contains("401")
+                    || err_str.contains("403")
+                    || err_str.contains("Unauthorized");
+                store.record_feed_error(
+                    ExchangeId::Astralx,
+                    format!("{} WS: {}", instrument, err_str),
                 );
+                if is_auth {
+                    consecutive_auth_failures += 1;
+                    if consecutive_auth_failures == 1
+                        || consecutive_auth_failures.is_multiple_of(10)
+                    {
+                        warn!(
+                            exchange = "astralx",
+                            instrument = %instrument,
+                            error = %err_str,
+                            attempts = consecutive_auth_failures,
+                            "AstralX OpenAPI V10 行情网关鉴权拒绝（需配置 ASTRALX_API_KEY 或实盘账户密钥），60 秒后重试"
+                        );
+                    }
+                    backoff_secs = 60;
+                } else {
+                    consecutive_auth_failures = 0;
+                    warn!(
+                        exchange = "astralx",
+                        instrument = %instrument,
+                        error = %err_str,
+                        retry_secs = backoff_secs,
+                        "AstralX 行情 WebSocket 连接中断，准备自动重连"
+                    );
+                }
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
                     _ = shutdown.changed() => break,

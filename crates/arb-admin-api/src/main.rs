@@ -49,6 +49,10 @@ struct CliArgs {
     /// Disable reference market feed on Control-Plane
     #[arg(long, default_value_t = false)]
     no_reference_feed: bool,
+
+    /// One-shot cleanup of persisted demo accounts, demo strategies/rules, and simulated execution history
+    #[arg(long, default_value_t = false)]
+    purge_demo_data: bool,
 }
 
 #[tokio::main]
@@ -74,6 +78,17 @@ async fn main() -> Result<()> {
     })?;
 
     let engine = ArbitrageEngine::try_new_with_persistence(config_mgr.clone(), Some(&data_dir))?;
+    engine.observability.install_global_panic_hook();
+    if args.purge_demo_data {
+        let (acc_n, rule_n, inst_n) = engine.purge_demo_and_simulated_data()?;
+        info!(
+            removed_demo_accounts = acc_n,
+            removed_demo_rules = rule_n,
+            removed_demo_instances = inst_n,
+            "Completed purging demo/simulated data from persistence store"
+        );
+        return Ok(());
+    }
     // Control-Plane never places exchange orders itself — 100% of execution runs on registered `arb-worker` nodes!
     engine.set_paused(true);
 
@@ -122,24 +137,49 @@ async fn main() -> Result<()> {
         }
     });
 
-    // 后台非阻塞自动检测各交易所账户的服务器时区、推荐部署地区与时钟偏移（首次启动、执行节点上线后及周期性校准）
+    // 后台非阻塞自动检测各交易所账户的服务器时区、推荐部署地区与时钟偏移，并周期性同步实盘账户真实钱包余额
     let probe_engine = engine.clone();
     let mut probe_shutdown = shutdown_rx.clone();
     let probe_handle = tokio::spawn(async move {
         probe_engine.auto_detect_all_accounts().await;
+        probe_engine.sync_live_exchange_balances().await;
         tokio::select! {
             _ = probe_shutdown.changed() => return,
             _ = tokio::time::sleep(Duration::from_millis(3500)) => {
                 probe_engine.auto_detect_all_accounts().await;
+                probe_engine.sync_live_exchange_balances().await;
             }
         }
-        let mut ticker = tokio::time::interval(Duration::from_secs(120));
-        ticker.tick().await;
+        let mut balance_ticker = tokio::time::interval(Duration::from_secs(20));
+        balance_ticker.tick().await;
+        let mut tick_idx = 0u64;
         loop {
             tokio::select! {
                 _ = probe_shutdown.changed() => break,
+                _ = balance_ticker.tick() => {
+                    tick_idx += 1;
+                    if tick_idx.is_multiple_of(6) {
+                        probe_engine.auto_detect_all_accounts().await;
+                    }
+                    probe_engine.sync_live_exchange_balances().await;
+                }
+            }
+        }
+    });
+
+    // 后台 30 秒运行期全链路健康巡检看门狗：持续监控各所行情新鲜度、鉴权状态、工作节点存活与数据库连接，自动输出日志并发射去重告警
+    let diag_engine = engine.clone();
+    let mut diag_shutdown = shutdown_rx.clone();
+    let diag_handle = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(30));
+        ticker.tick().await;
+        let mut seq = 0u64;
+        loop {
+            tokio::select! {
+                _ = diag_shutdown.changed() => break,
                 _ = ticker.tick() => {
-                    probe_engine.auto_detect_all_accounts().await;
+                    seq += 1;
+                    diag_engine.run_health_watchdog_tick(seq);
                 }
             }
         }
@@ -163,6 +203,7 @@ async fn main() -> Result<()> {
     let _ = watchdog_handle.await;
     let _ = rcu_handle.await;
     let _ = probe_handle.await;
+    let _ = diag_handle.await;
     for h in feed_handles {
         let _ = h.await;
     }

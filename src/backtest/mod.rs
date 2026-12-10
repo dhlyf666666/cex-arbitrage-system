@@ -89,14 +89,15 @@ impl BacktestAndDecayLab {
             let sell_leg = &opp.legs[1];
 
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            let edge_50 = Self::measure_current_net_bps(
+            let Some(edge_50) = Self::measure_current_net_bps(
                 &store,
                 buy_leg.exchange,
                 sell_leg.exchange,
                 &buy_leg.symbol,
                 opp.estimated_fees_bps,
-            )
-            .unwrap_or(opp.net_edge_bps * dec!(0.78));
+            ) else {
+                return;
+            };
 
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             let edge_150 = Self::measure_current_net_bps(
@@ -106,7 +107,7 @@ impl BacktestAndDecayLab {
                 &buy_leg.symbol,
                 opp.estimated_fees_bps,
             )
-            .unwrap_or(edge_50 * dec!(0.65));
+            .unwrap_or(edge_50);
 
             let sample = AlphaDecaySample {
                 opportunity_id: opp.id,
@@ -155,7 +156,7 @@ impl BacktestAndDecayLab {
         if n == 0 {
             return AlphaDecaySummary {
                 total_samples: 0,
-                survival_rate_50ms_pct: dec!(100.0),
+                survival_rate_50ms_pct: Decimal::ZERO,
                 avg_initial_edge_bps: Decimal::ZERO,
                 avg_decay_50ms_bps: Decimal::ZERO,
                 recent_samples: Vec::new(),

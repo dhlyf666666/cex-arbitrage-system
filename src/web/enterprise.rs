@@ -464,7 +464,7 @@ pub async fn upsert_account(
             let bg_acc_id = acc.account_id.clone();
             tokio::spawn(async move {
                 let _ = bg_engine.probe_account_region(&bg_acc_id).await;
-                bg_engine.publish_rcu_snapshot();
+                bg_engine.sync_live_exchange_balances().await;
             });
             (
                 StatusCode::OK,
@@ -506,6 +506,10 @@ pub async fn delete_account(
     }
     let deleted = engine.account_registry.delete(&account_id);
     let _ = engine.reconcile_subscriptions();
+    let bg_engine = engine.clone();
+    tokio::spawn(async move {
+        bg_engine.sync_live_exchange_balances().await;
+    });
     engine.audit_store.record(
         sess.username,
         "accounts",
@@ -1433,6 +1437,29 @@ pub async fn prometheus_metrics(State(engine): State<ArbitrageEngine>) -> impl I
         )],
         engine.export_prometheus_metrics(),
     )
+}
+
+/// 公开健康自检接口（不暴露任何密钥或账号信息），便于外部探针、运维脚本或终端一键诊断运行异常。
+pub async fn get_runtime_diagnostics_public(
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    Json(engine.collect_runtime_diagnostics())
+}
+
+/// 管理端认证版全链路运行诊断报告接口，返回包含告警与组件建议的完整自检快照。
+pub async fn get_runtime_diagnostics_admin(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    if let Err(err) = resolve_request_session(&headers, &engine) {
+        return err.into_response();
+    }
+    Json(json!({
+        "ok": true,
+        "diagnostics": engine.collect_runtime_diagnostics(),
+        "alpha_decay": engine.backtest_lab.decay_summary(),
+    }))
+    .into_response()
 }
 
 // --- 11. v2.0 Cluster Sharding, Strategy Fault Sandbox & 500-Pair Stress Benchmark APIs ---

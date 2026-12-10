@@ -1458,4 +1458,29 @@ impl CloudSqlPool {
             }),
         }
     }
+
+    /// 清空模拟盘历史成交、对冲仓位、系统告警、审计流水与历史配置快照（保留 RBAC 登录账号表）。
+    pub fn clear_runtime_history(&self) -> Result<()> {
+        let stmts = [
+            "DELETE FROM executions",
+            "DELETE FROM hedged_positions",
+            "DELETE FROM system_alerts",
+            "DELETE FROM audit_logs",
+            "DELETE FROM config_versions",
+        ];
+        match &self.backend {
+            CloudDriverPool::Postgres(pool) => self.block_on(async {
+                for sql in stmts {
+                    sqlx::query(sql).execute(pool).await?;
+                }
+                Ok(())
+            }),
+            CloudDriverPool::Mysql(pool) => self.block_on(async {
+                for sql in stmts {
+                    sqlx::query(sql).execute(pool).await?;
+                }
+                Ok(())
+            }),
+        }
+    }
 }

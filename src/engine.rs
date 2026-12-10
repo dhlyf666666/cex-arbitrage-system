@@ -129,10 +129,49 @@ struct TelemetryInner {
     pnl_curve: VecDeque<PnlPoint>,
 }
 
+const SIGNAL_DEDUP_WINDOW_MS: i64 = 1_500;
+const SIGNAL_EDGE_JUMP_BPS: Decimal = dec!(0.5);
+const ALERT_DEDUP_COOLDOWN_MS: i64 = 600_000;
+const MIN_UPTIME_FOR_FEED_CHECK_SECS: i64 = 25;
+
+/// 运行期健康巡检发现的单项问题与修复建议。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticIssue {
+    pub code: String,
+    pub severity: String,
+    pub component: String,
+    pub summary: String,
+    pub recommendation: String,
+}
+
+/// 系统全链路实时自检报告，汇总行情流、执行节点、数据库持久化、系统性能与全类别系统错误健康度。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeDiagnosticsReport {
+    pub overall_status: String,
+    pub timestamp_ms: i64,
+    pub uptime_secs: i64,
+    pub feed_mode: String,
+    pub execution_mode: String,
+    pub online_workers: usize,
+    pub enabled_strategies: usize,
+    pub live_books_total: usize,
+    pub live_funding_total: usize,
+    pub db_driver: String,
+    pub db_connected: bool,
+    pub db_using_fallback: bool,
+    pub db_ping_ms: u64,
+    pub host_performance: crate::observability::HostPerformanceSnapshot,
+    pub pipeline_performance: crate::observability::PipelinePerformanceSnapshot,
+    pub error_summary: crate::observability::SystemErrorSummary,
+    pub venue_health: Vec<VenueHealthSnapshot>,
+    pub issues: Vec<DiagnosticIssue>,
+}
+
 #[derive(Clone)]
 pub struct ArbitrageEngine {
     pub config_mgr: ConfigManager,
     pub db: SqliteStore,
+    pub observability: crate::observability::SystemObservability,
     pub audit_store: AuditStore,
     pub alert_mgr: AlertManager,
     pub position_mgr: PositionManager,
@@ -160,6 +199,7 @@ pub struct ArbitrageEngine {
     started_at_ms: i64,
     telemetry: Arc<RwLock<TelemetryInner>>,
     shard_worker_handles: Arc<parking_lot::Mutex<Vec<AbortHandle>>>,
+    signal_dedup: Arc<parking_lot::Mutex<std::collections::HashMap<String, (i64, Decimal)>>>,
     exec_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -193,16 +233,25 @@ impl ArbitrageEngine {
         let initial_cfg = config_mgr.get();
         config_mgr.attach_store(db.clone());
 
-        let audit_store = AuditStore::new_with_db(db.clone());
+        let observability = crate::observability::SystemObservability::new();
+        let mut audit_store = AuditStore::new_with_db(db.clone());
+        audit_store.attach_observability(observability.clone());
         let alert_mgr = AlertManager::new(config_mgr.clone(), db.clone());
         let position_mgr = PositionManager::new(db.clone());
         let credential_vault = CredentialVault::from_env();
         let cipher = SecretCipher::from_env();
         let rbac = RbacManager::new_with_db(db.clone());
-        let account_registry = AccountRegistry::new_with_db(cipher, Some(db.clone()));
+        let account_registry = AccountRegistry::new_with_db_and_seed(
+            cipher,
+            Some(db.clone()),
+            initial_cfg.seed_demo_data,
+        );
         let catalog = InstrumentCatalog::new();
         let sub_governor = SubscriptionGovernor::default();
-        let rule_engine = RuleAndInstanceEngine::new_with_db(Some(db.clone()));
+        let rule_engine = RuleAndInstanceEngine::new_with_db_and_seed(
+            Some(db.clone()),
+            initial_cfg.seed_demo_data,
+        );
         let oms = OmsAccountingEngine::new();
         let treasury = TreasuryEngine::new();
         let backtest_lab = BacktestAndDecayLab::new();
@@ -221,9 +270,11 @@ impl ArbitrageEngine {
             &initial_cfg.paper,
             &initial_cfg.exchanges.enabled_exchanges(),
         );
-        // Seed working altcoin balances for ARB/USDT paper execution
-        for ex in initial_cfg.exchanges.enabled_exchanges() {
-            portfolio.set_spot_balance(ex, "ARB", dec!(3000));
+        // 仅在显式开启演示种子模式时注入 ARB/USDT 沙盒测试库存
+        if initial_cfg.seed_demo_data {
+            for ex in initial_cfg.exchanges.enabled_exchanges() {
+                portfolio.set_spot_balance(ex, "ARB", dec!(3000));
+            }
         }
 
         let paper_executor =
@@ -264,6 +315,7 @@ impl ArbitrageEngine {
         let engine = Self {
             config_mgr,
             db,
+            observability,
             audit_store,
             alert_mgr,
             position_mgr,
@@ -309,6 +361,7 @@ impl ArbitrageEngine {
                 pnl_curve: initial_curve,
             })),
             shard_worker_handles: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            signal_dedup: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
             exec_gate: Arc::new(tokio::sync::Mutex::new(())),
         };
 
@@ -491,19 +544,48 @@ impl ArbitrageEngine {
         self.telemetry.read().cumulative_pnl_usd
     }
 
-    pub fn ingest_remote_opportunity(&self, opp: ArbitrageOpportunity) {
+    /// 接收分布式工作节点推送的实时套利信号，执行路由窗口去重、记录结构化日志并启动 50ms 衰减追踪；返回是否为新有效信号。
+    pub fn ingest_remote_opportunity(&self, opp: ArbitrageOpportunity) -> bool {
+        let now_ms = Utc::now().timestamp_millis();
+        {
+            let mut dedup = self.signal_dedup.lock();
+            if let Some(&(prev_ms, prev_bps)) = dedup.get(&opp.route_key) {
+                let within_window = now_ms.saturating_sub(prev_ms) < SIGNAL_DEDUP_WINDOW_MS;
+                let no_edge_jump = (opp.net_edge_bps - prev_bps) < SIGNAL_EDGE_JUMP_BPS;
+                if within_window && no_edge_jump {
+                    return false;
+                }
+            }
+            dedup.insert(opp.route_key.clone(), (now_ms, opp.net_edge_bps));
+        }
+
         let mut guard = self.telemetry.write();
-        let duplicate = guard
+        if guard
             .recent_opportunities
             .iter()
-            .any(|prev| prev.id == opp.id);
-        if !duplicate {
-            guard.opportunities_detected += 1;
-            if guard.recent_opportunities.len() >= 35 {
-                guard.recent_opportunities.pop_back();
-            }
-            guard.recent_opportunities.push_front(opp);
+            .any(|prev| prev.id == opp.id)
+        {
+            return false;
         }
+        guard.opportunities_detected += 1;
+        if guard.recent_opportunities.len() >= 35 {
+            guard.recent_opportunities.pop_back();
+        }
+        guard.recent_opportunities.push_front(opp.clone());
+        drop(guard);
+
+        tracing::info!(
+            strategy = ?opp.strategy,
+            route = %opp.route_key,
+            net_edge_bps = %opp.net_edge_bps,
+            expected_profit_usd = %opp.expected_profit_usd,
+            "捕获有效实时套利机会"
+        );
+        if tokio::runtime::Handle::try_current().is_ok() {
+            self.backtest_lab
+                .spawn_post_signal_decay_probe(opp, self.store.clone());
+        }
+        true
     }
 
     pub async fn close_hedged_position(
@@ -644,7 +726,7 @@ impl ArbitrageEngine {
             .map(|s| s.panics_caught_total)
             .sum();
 
-        format!(
+        let mut out = format!(
             "# HELP arbitrage_net_pnl_usd Cumulative realized net PnL in USD\n\
              # TYPE arbitrage_net_pnl_usd gauge\n\
              arbitrage_net_pnl_usd {}\n\
@@ -701,7 +783,102 @@ impl ArbitrageEngine {
             panics_total,
             snap.cluster.wal_writer.flushed_records_total,
             snap.cluster.inverted_index_pruned_pct,
-        )
+        );
+        out.push_str("# HELP arbitrage_venue_live_books Active live orderbooks per exchange\n# TYPE arbitrage_venue_live_books gauge\n");
+        for vh in &snap.venue_health {
+            out.push_str(&format!(
+                "arbitrage_venue_live_books{{exchange=\"{}\",status=\"{}\"}} {}\n",
+                vh.exchange.as_str(),
+                vh.status,
+                vh.live_pairs_count
+            ));
+        }
+        self.append_perf_and_error_prometheus(&mut out, &snap, panics_total);
+        out
+    }
+
+    /// 向 Prometheus 导出缓冲区追加主机资源性能、HTTP 网关延迟及分类系统错误指标。
+    fn append_perf_and_error_prometheus(
+        &self,
+        out: &mut String,
+        snap: &DashboardStatePayload,
+        sandbox_panics: u64,
+    ) {
+        let host = self.observability.sample_host_performance();
+        let (http_reqs, http_avg_ms, http_max_ms, http_slow) =
+            self.observability.http_latency_stats();
+        let ws_disc: u64 = snap.venue_health.iter().map(|v| v.disconnect_count).sum();
+        let quarantined = snap
+            .cluster
+            .sandboxes
+            .iter()
+            .filter(|s| s.status == crate::types::SandboxStatus::QuarantinedPanic)
+            .count();
+        let errs = self.observability.error_summary(
+            sandbox_panics,
+            quarantined,
+            snap.cluster.wal_writer.dropped_overflow_total,
+            snap.stats.trades_rolled_back,
+            ws_disc,
+        );
+        out.push_str(&format!(
+            "# HELP arbitrage_host_cpu_load_1m 1-minute OS load average\n\
+             # TYPE arbitrage_host_cpu_load_1m gauge\n\
+             arbitrage_host_cpu_load_1m {}\n\
+             # HELP arbitrage_host_memory_used_pct Host physical memory utilization percent\n\
+             # TYPE arbitrage_host_memory_used_pct gauge\n\
+             arbitrage_host_memory_used_pct {}\n\
+             # HELP arbitrage_host_memory_available_mb Host available physical memory in MB\n\
+             # TYPE arbitrage_host_memory_available_mb gauge\n\
+             arbitrage_host_memory_available_mb {}\n\
+             # HELP arbitrage_host_swap_used_mb Host swap memory used in MB\n\
+             # TYPE arbitrage_host_swap_used_mb gauge\n\
+             arbitrage_host_swap_used_mb {}\n\
+             # HELP arbitrage_process_rss_mb Process resident set size in MB\n\
+             # TYPE arbitrage_process_rss_mb gauge\n\
+             arbitrage_process_rss_mb {}\n\
+             # HELP arbitrage_process_open_fds Open file descriptors count\n\
+             # TYPE arbitrage_process_open_fds gauge\n\
+             arbitrage_process_open_fds {}\n\
+             # HELP arbitrage_http_requests_total Total HTTP API requests processed\n\
+             # TYPE arbitrage_http_requests_total counter\n\
+             arbitrage_http_requests_total {}\n\
+             # HELP arbitrage_http_avg_latency_ms Average HTTP API latency in ms\n\
+             # TYPE arbitrage_http_avg_latency_ms gauge\n\
+             arbitrage_http_avg_latency_ms {}\n\
+             # HELP arbitrage_http_max_latency_ms Peak HTTP API latency in ms\n\
+             # TYPE arbitrage_http_max_latency_ms gauge\n\
+             arbitrage_http_max_latency_ms {}\n\
+             # HELP arbitrage_http_slow_requests_total HTTP API requests exceeding slow threshold\n\
+             # TYPE arbitrage_http_slow_requests_total counter\n\
+             arbitrage_http_slow_requests_total {}\n\
+             # HELP arbitrage_system_errors_total Categorized system runtime errors\n\
+             # TYPE arbitrage_system_errors_total counter\n\
+             arbitrage_system_errors_total{{category=\"runtime_panic\"}} {}\n\
+             arbitrage_system_errors_total{{category=\"sandbox_panic\"}} {}\n\
+             arbitrage_system_errors_total{{category=\"http_5xx\"}} {}\n\
+             arbitrage_system_errors_total{{category=\"database\"}} {}\n\
+             arbitrage_system_errors_total{{category=\"wal_drop\"}} {}\n\
+             arbitrage_system_errors_total{{category=\"execution\"}} {}\n\
+             arbitrage_system_errors_total{{category=\"ws_disconnect\"}} {}\n",
+            host.cpu_load_1m,
+            host.host_mem_used_pct,
+            host.host_mem_available_mb,
+            host.host_swap_used_mb,
+            host.process_rss_mb,
+            host.open_fds_count,
+            http_reqs,
+            http_avg_ms,
+            http_max_ms,
+            http_slow,
+            errs.runtime_panics_total,
+            errs.sandbox_panics_total,
+            errs.http_5xx_total,
+            errs.db_errors_total,
+            errs.wal_dropped_overflow_total,
+            errs.execution_errors_total,
+            errs.ws_disconnects_total,
+        ));
     }
 
     /// Pre-serializes a single shared `Arc<String>` JSON snapshot for all concurrent WebSocket UI tabs (RCU pattern).
@@ -1234,6 +1411,15 @@ impl ArbitrageEngine {
         if matches!(
             report.status,
             ExecutionStatus::RolledBack | ExecutionStatus::RollbackFailed
+        ) {
+            self.observability.record_execution_error(
+                &format!("{:?}", report.strategy),
+                format!("单腿执行异常回滚: {}", report.notes),
+            );
+        }
+        if matches!(
+            report.status,
+            ExecutionStatus::RolledBack | ExecutionStatus::RollbackFailed
         ) && sys_cfg.alerts.notify_on_rollback
         {
             self.alert_mgr.emit(
@@ -1307,7 +1493,7 @@ impl ArbitrageEngine {
             ((guard.cumulative_pnl_usd / guard.cumulative_expected_profit_usd) * dec!(100))
                 .round_dp(1)
         } else {
-            dec!(100.0)
+            Decimal::ZERO
         };
 
         let inventory_skew = InventoryRebalancer::analyze(
@@ -1422,5 +1608,749 @@ impl ArbitrageEngine {
             .map(|id| self.probe_account_region(id.as_str()));
         let _ = futures_util::future::join_all(tasks).await;
         self.publish_rcu_snapshot();
+    }
+
+    /// 同步所有已启用且配置了实盘/测试网密钥的交易所账户真实钱包余额；未配置有效账户的交易所余额在非演示模式下严格归零。
+    pub async fn sync_live_exchange_balances(&self) {
+        let cfg = self.config_mgr.get();
+        let accounts = self.account_registry.list();
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(4500))
+            .build()
+            .unwrap_or_default();
+
+        for ex in ExchangeId::ALL {
+            let live_accs: Vec<_> = accounts
+                .iter()
+                .filter(|a| {
+                    a.exchange == ex
+                        && a.enabled
+                        && a.environment != crate::accounts::AccountEnvironment::LocalPaper
+                        && a.has_api_credentials()
+                })
+                .collect();
+
+            if live_accs.is_empty() {
+                if !cfg.seed_demo_data {
+                    self.portfolio
+                        .replace_exchange_spot_balances(ex, std::collections::HashMap::new());
+                }
+                continue;
+            }
+
+            let mut merged = std::collections::HashMap::new();
+            let mut any_succeeded = false;
+            for acc in live_accs {
+                if let Some(acc_bal) = self.query_single_account_balances(&client, acc).await {
+                    any_succeeded = true;
+                    for (asset, qty) in acc_bal {
+                        *merged.entry(asset).or_insert(Decimal::ZERO) += qty;
+                    }
+                }
+            }
+            if any_succeeded {
+                self.portfolio.replace_exchange_spot_balances(ex, merged);
+            }
+        }
+        self.publish_rcu_snapshot();
+    }
+
+    /// 解密单个账户凭证并拉取该账户在对应交易所的真实资产余额。
+    async fn query_single_account_balances(
+        &self,
+        client: &reqwest::Client,
+        acc: &crate::accounts::ExchangeAccount,
+    ) -> Option<std::collections::HashMap<String, Decimal>> {
+        let (key, sec, pass) = self
+            .account_registry
+            .decrypt_credentials(&acc.account_id)
+            .ok()?;
+        let query = crate::execution::live::WalletBalanceQuery {
+            exchange: acc.exchange,
+            is_testnet: acc.environment == crate::accounts::AccountEnvironment::ExchangeTestnet,
+            api_key: &key,
+            api_secret: &sec,
+            passphrase: &pass,
+            clock_offset_ms: acc.clock_offset_ms,
+        };
+        match crate::execution::live::fetch_exchange_wallet_balances(client, &query).await {
+            Ok(bal) => Some(bal),
+            Err(err) => {
+                tracing::warn!(
+                    account_id = %acc.account_id,
+                    exchange = %acc.exchange,
+                    error = %err,
+                    "真实交易所钱包余额同步失败"
+                );
+                None
+            }
+        }
+    }
+
+    /// 清理持久化数据库与内存中的所有本地模拟盘演示账户、演示规则、演示策略及历史模拟成交/告警记录，仅保留已配置密钥的实盘/测试网账户与登录用户。
+    pub fn purge_demo_and_simulated_data(&self) -> anyhow::Result<(usize, usize, usize)> {
+        let mut removed_accounts = 0usize;
+        for acc in self.account_registry.list() {
+            let is_demo = acc.environment == crate::accounts::AccountEnvironment::LocalPaper
+                || !acc.has_api_credentials();
+            if is_demo && self.account_registry.delete(&acc.account_id) {
+                removed_accounts += 1;
+            }
+        }
+        let valid_ids: std::collections::HashSet<String> = self
+            .account_registry
+            .list()
+            .into_iter()
+            .map(|a| a.account_id)
+            .collect();
+        let (removed_rules, removed_instances) =
+            self.prune_orphaned_rules_and_instances(&valid_ids);
+
+        self.db.clear_runtime_history()?;
+        self.position_mgr.clear_all();
+        for ex in ExchangeId::ALL {
+            self.portfolio
+                .replace_exchange_spot_balances(ex, std::collections::HashMap::new());
+        }
+        if let Some(rt_path) = self.config_mgr.runtime_file_path() {
+            let _ = std::fs::remove_file(rt_path);
+        }
+        let _ = self.reconcile_subscriptions();
+        Ok((removed_accounts, removed_rules, removed_instances))
+    }
+
+    /// 移除引用了已清理演示账户的内置演示策略与空路由规则，保留绑定到有效实盘账户的规则与策略。
+    fn prune_orphaned_rules_and_instances(
+        &self,
+        valid_ids: &std::collections::HashSet<String>,
+    ) -> (usize, usize) {
+        const DEMO_INSTANCE_IDS: [&str; 5] = [
+            "inst-majors-bbo",
+            "inst-alt-maker-taker",
+            "inst-uta-funding-carry",
+            "inst-bn-graph-tri",
+            "inst-astralx-wick-sniper",
+        ];
+        let mut removed_instances = 0usize;
+        for mut inst in self.rule_engine.list_instances() {
+            inst.account_ids.retain(|id| valid_ids.contains(id));
+            inst.target_account_ids.retain(|id| valid_ids.contains(id));
+            if inst
+                .primary_account_id
+                .as_ref()
+                .is_some_and(|id| !valid_ids.contains(id))
+            {
+                inst.primary_account_id = None;
+            }
+            let is_seeded_demo = DEMO_INSTANCE_IDS.contains(&inst.instance_id.as_str());
+            let has_any_valid = !inst.account_ids.is_empty()
+                || inst.primary_account_id.is_some()
+                || !inst.target_account_ids.is_empty();
+            if is_seeded_demo || !has_any_valid {
+                if self.rule_engine.delete_instance(&inst.instance_id) {
+                    removed_instances += 1;
+                }
+            } else {
+                self.rule_engine.upsert_instance(inst);
+            }
+        }
+
+        let mut removed_rules = 0usize;
+        for mut rule in self.rule_engine.list_rules() {
+            rule.spot_account_ids.retain(|id| valid_ids.contains(id));
+            rule.perp_account_ids.retain(|id| valid_ids.contains(id));
+            if rule.spot_account_ids.is_empty() && rule.perp_account_ids.is_empty() {
+                if self.rule_engine.delete_rule(&rule.symbol) {
+                    removed_rules += 1;
+                }
+            } else {
+                self.rule_engine.upsert_rule(rule);
+            }
+        }
+        (removed_rules, removed_instances)
+    }
+
+    /// 汇总行情网关、执行节点集群、持久化存储、主机/链路系统性能与全类别系统错误的实时自检诊断报告。
+    pub fn collect_runtime_diagnostics(&self) -> RuntimeDiagnosticsReport {
+        let now_ms = Utc::now().timestamp_millis();
+        let uptime_secs = ((now_ms - self.started_at_ms) / 1000).max(0);
+        let cfg = self.config_mgr.get();
+        let enabled_ex = cfg.exchanges.enabled_exchanges();
+        let venue_health = self.store.venue_health(&enabled_ex);
+        let db_status = self.db.status_snapshot(&cfg.database);
+        let online_workers = self.fleet.online_worker_count();
+        let enabled_strategies = self
+            .rule_engine
+            .list_instances()
+            .iter()
+            .filter(|i| i.enabled)
+            .count();
+
+        let host_perf = self.observability.sample_host_performance();
+        let (pipe_perf, err_summary) =
+            self.build_pipeline_perf_and_errors(&cfg, &db_status, &venue_health);
+
+        let mut issues = Vec::new();
+        if uptime_secs >= MIN_UPTIME_FOR_FEED_CHECK_SECS {
+            self.inspect_venue_feed_issues(&venue_health, &mut issues);
+        }
+        self.inspect_cluster_and_storage_issues(
+            uptime_secs,
+            online_workers,
+            enabled_strategies,
+            &db_status,
+            &mut issues,
+        );
+        self.inspect_performance_issues(&host_perf, &pipe_perf, &mut issues);
+        self.inspect_system_error_issues(&err_summary, &mut issues);
+
+        let has_critical = issues.iter().any(|i| i.severity == "critical");
+        let overall_status = if has_critical {
+            "critical"
+        } else if !issues.is_empty() {
+            "degraded"
+        } else {
+            "healthy"
+        };
+
+        RuntimeDiagnosticsReport {
+            overall_status: overall_status.to_string(),
+            timestamp_ms: now_ms,
+            uptime_secs,
+            feed_mode: format!("{:?}", cfg.feed_mode).to_lowercase(),
+            execution_mode: format!("{:?}", cfg.execution_mode).to_lowercase(),
+            online_workers,
+            enabled_strategies,
+            live_books_total: self.store.all_books().len(),
+            live_funding_total: self.store.all_funding().len(),
+            db_driver: db_status.active_driver.as_str().to_string(),
+            db_connected: db_status.connected,
+            db_using_fallback: db_status.using_sqlite_fallback,
+            db_ping_ms: db_status.ping_ms,
+            host_performance: host_perf,
+            pipeline_performance: pipe_perf,
+            error_summary: err_summary,
+            venue_health,
+            issues,
+        }
+    }
+
+    /// 组装热路径分片、异步 WAL、数据库 RTT、交易所网络 RTT 与系统错误汇总快照。
+    fn build_pipeline_perf_and_errors(
+        &self,
+        cfg: &SystemConfig,
+        db_status: &crate::persistence::DatabaseStatusSnapshot,
+        venue_health: &[VenueHealthSnapshot],
+    ) -> (
+        crate::observability::PipelinePerformanceSnapshot,
+        crate::observability::SystemErrorSummary,
+    ) {
+        let cluster_snap = self
+            .fleet
+            .aggregated_cluster_runtime(self.cluster.snapshot());
+        let fleet_snap = self.fleet.snapshot(self);
+        let live_ex: std::collections::HashSet<ExchangeId> = venue_health
+            .iter()
+            .filter(|v| v.status == "LIVE_WS")
+            .map(|v| v.exchange)
+            .collect();
+        let max_ex_rtt = fleet_snap
+            .nodes
+            .iter()
+            .filter(|n| n.status == crate::types::WorkerNodeStatus::Online)
+            .flat_map(|n| n.venue_latencies.iter())
+            .filter(|p| live_ex.contains(&p.exchange))
+            .map(|p| p.rtt_ms)
+            .max()
+            .unwrap_or(0);
+        let (http_reqs, http_avg_ms, http_max_ms, http_slow) =
+            self.observability.http_latency_stats();
+
+        let pipe = crate::observability::PipelinePerformanceSnapshot {
+            strategy_p99_eval_us: cluster_snap
+                .sandboxes
+                .iter()
+                .map(|s| s.p99_eval_us)
+                .max()
+                .unwrap_or(0),
+            strategy_max_eval_us: cluster_snap
+                .sandboxes
+                .iter()
+                .map(|s| s.max_eval_us)
+                .max()
+                .unwrap_or(0),
+            strategy_sla_budget_us: cfg.cluster.strategy_sla_budget_us,
+            strategy_sla_breaches_total: cluster_snap
+                .sandboxes
+                .iter()
+                .map(|s| s.sla_breaches_total)
+                .sum(),
+            shard_pending_symbols: cluster_snap
+                .shards
+                .iter()
+                .map(|s| s.pending_dirty_symbols)
+                .sum(),
+            shard_conflated_ticks_total: cluster_snap
+                .shards
+                .iter()
+                .map(|s| s.conflated_ticks_total)
+                .sum(),
+            wal_pending_depth: cluster_snap.wal_writer.pending_queue_depth,
+            wal_queue_capacity: cluster_snap.wal_writer.queue_capacity,
+            wal_last_flush_us: cluster_snap.wal_writer.last_batch_flush_us,
+            db_ping_ms: db_status.ping_ms,
+            max_exchange_rtt_ms: max_ex_rtt,
+            http_requests_total: http_reqs,
+            http_avg_latency_ms: http_avg_ms,
+            http_max_latency_ms: http_max_ms,
+            http_slow_requests_total: http_slow,
+        };
+
+        let sandbox_panics: u64 = cluster_snap
+            .sandboxes
+            .iter()
+            .map(|s| s.panics_caught_total)
+            .sum();
+        let quarantined = cluster_snap
+            .sandboxes
+            .iter()
+            .filter(|s| s.status == crate::types::SandboxStatus::QuarantinedPanic)
+            .count();
+        let ws_disc: u64 = venue_health.iter().map(|v| v.disconnect_count).sum();
+        let rollbacks = self.telemetry.read().trades_rolled_back;
+        let errs = self.observability.error_summary(
+            sandbox_panics,
+            quarantined,
+            cluster_snap.wal_writer.dropped_overflow_total,
+            rollbacks,
+            ws_disc,
+        );
+        (pipe, errs)
+    }
+
+    /// 检查各已启用交易所的行情连接状态、鉴权错误及主体盘口大面积过期问题。
+    fn inspect_venue_feed_issues(
+        &self,
+        venue_health: &[VenueHealthSnapshot],
+        issues: &mut Vec<DiagnosticIssue>,
+    ) {
+        for vh in venue_health.iter().filter(|v| v.enabled) {
+            let ex_name = vh.exchange.to_string();
+            if vh.status == "AUTH_REQUIRED" {
+                issues.push(DiagnosticIssue {
+                    code: format!("feed_auth_{}", vh.exchange.as_str()),
+                    severity: "warning".to_string(),
+                    component: format!("market_feed:{}", vh.exchange.as_str()),
+                    summary: format!("{} 行情网关要求 API Key 鉴权 (HTTP 401/403)", ex_name),
+                    recommendation: format!(
+                        "若需参与 {} 套利，请在管理后台配置该所 API Key；未配置前系统已自动跳过该所盘口",
+                        ex_name
+                    ),
+                });
+            } else if vh.live_pairs_count == 0 {
+                let err_tail = vh.last_error.as_deref().unwrap_or("无实时盘口推送");
+                issues.push(DiagnosticIssue {
+                    code: format!("feed_down_{}", vh.exchange.as_str()),
+                    severity: "warning".to_string(),
+                    component: format!("market_feed:{}", vh.exchange.as_str()),
+                    summary: format!("{} 实时行情流未就绪 ({})", ex_name, err_tail),
+                    recommendation: format!(
+                        "检查新加坡节点到 {} WebSocket 网关连通性或防火墙策略",
+                        ex_name
+                    ),
+                });
+            } else if vh.status == "STALE_FEED"
+                || (vh.stale_pairs_count > 0 && vh.stale_pairs_count * 2 >= vh.live_pairs_count)
+            {
+                issues.push(DiagnosticIssue {
+                    code: format!("feed_stale_{}", vh.exchange.as_str()),
+                    severity: "warning".to_string(),
+                    component: format!("market_feed:{}", vh.exchange.as_str()),
+                    summary: format!(
+                        "{} 存在 {}/{} 个盘口超过 12 秒未刷新（策略层已自动屏蔽过期盘口防假信号）",
+                        ex_name, vh.stale_pairs_count, vh.live_pairs_count
+                    ),
+                    recommendation:
+                        "检查该交易所 WebSocket 推流是否卡顿或对应交叉币对流动性是否枯竭"
+                            .to_string(),
+                });
+            }
+        }
+    }
+
+    /// 检查工作节点在线状态、数据库连接降级与风控熔断异常。
+    fn inspect_cluster_and_storage_issues(
+        &self,
+        uptime_secs: i64,
+        online_workers: usize,
+        enabled_strategies: usize,
+        db_status: &crate::persistence::DatabaseStatusSnapshot,
+        issues: &mut Vec<DiagnosticIssue>,
+    ) {
+        if uptime_secs >= MIN_UPTIME_FOR_FEED_CHECK_SECS
+            && enabled_strategies > 0
+            && online_workers == 0
+            && self.config_mgr.get().cluster.node_role == crate::types::NodeRole::ControlPlane
+        {
+            issues.push(DiagnosticIssue {
+                code: "fleet_no_online_workers".to_string(),
+                severity: "critical".to_string(),
+                component: "worker_fleet".to_string(),
+                summary: format!(
+                    "当前已启用 {} 个策略，但在线 arb-worker 执行节点数为 0",
+                    enabled_strategies
+                ),
+                recommendation:
+                    "检查 arb-worker systemd 服务状态与 ARB_CLUSTER_SECRET 集群令牌一致性"
+                        .to_string(),
+            });
+        }
+        if db_status.using_sqlite_fallback {
+            issues.push(DiagnosticIssue {
+                code: "db_sqlite_fallback".to_string(),
+                severity: "critical".to_string(),
+                component: "database".to_string(),
+                summary: format!("云数据库连接异常，当前已降级至本地 SQLite ({})", db_status.status_note),
+                recommendation: "检查 ARB_DATABASE_URL / Aiven PostgreSQL 网络白名单与 TLS 证书状态".to_string(),
+            });
+        }
+        let rk = self
+            .risk_engine
+            .status_snapshot_with_store(Some(&self.store));
+        if rk.circuit_breaker_active {
+            issues.push(DiagnosticIssue {
+                code: "risk_circuit_breaker".to_string(),
+                severity: "critical".to_string(),
+                component: "risk_engine".to_string(),
+                summary: format!(
+                    "全局风控紧急熔断已激活 ({})",
+                    rk.circuit_breaker_reason
+                        .unwrap_or_else(|| "人工或自动触发".to_string())
+                ),
+                recommendation: "排查单腿失败或回撤原因后，在管理后台手动解除熔断".to_string(),
+            });
+        }
+        if !rk.stablecoin_peg_healthy {
+            issues.push(DiagnosticIssue {
+                code: "risk_stablecoin_depeg".to_string(),
+                severity: "critical".to_string(),
+                component: "risk_engine".to_string(),
+                summary: format!(
+                    "检测到稳定币汇率偏离告警 (USDC={}, FDUSD={})",
+                    rk.usdc_usdt_peg, rk.fdusd_usdt_peg
+                ),
+                recommendation: "核实稳定币市场脱锚风险，保护盾已自动拦截新开仓".to_string(),
+            });
+        }
+        self.inspect_worker_capability_skew(issues);
+    }
+
+    /// 检查在线执行节点所支持的交易所集合是否落后于当前已启用策略所配置的交易所列表，防止版本不一致时被静默裁剪。
+    fn inspect_worker_capability_skew(&self, issues: &mut Vec<DiagnosticIssue>) {
+        let active_exchanges: std::collections::BTreeSet<ExchangeId> = self
+            .rule_engine
+            .list_instances()
+            .into_iter()
+            .filter(|inst| inst.enabled)
+            .flat_map(|inst| {
+                inst.allowed_exchanges(Some(&self.account_registry))
+                    .into_iter()
+                    .chain(inst.target_exchanges(Some(&self.account_registry)))
+            })
+            .collect();
+        if active_exchanges.is_empty() {
+            return;
+        }
+        let fleet_snap = self.fleet.snapshot(self);
+        for node in fleet_snap
+            .nodes
+            .iter()
+            .filter(|n| n.status == crate::types::WorkerNodeStatus::Online)
+        {
+            for ex in [ExchangeId::Astralx, ExchangeId::Hotcoin] {
+                if active_exchanges.contains(&ex)
+                    && !node.venue_latencies.iter().any(|p| p.exchange == ex)
+                {
+                    issues.push(DiagnosticIssue {
+                        code: format!("worker_missing_exchange_{}_{}", node.node_id, ex.as_str()),
+                        severity: "warning".to_string(),
+                        component: format!("worker:{}", node.node_id),
+                        summary: format!(
+                            "执行节点 {} 尚未上报 {} 交易所能力，租约下发时该交易所已被兼容层裁剪",
+                            node.node_id,
+                            ex.display_name()
+                        ),
+                        recommendation: format!(
+                            "升级并重启 {} 节点的 arb-worker 二进制以启用 {} 实时行情与套利评估",
+                            node.node_id,
+                            ex.display_name()
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    /// 检查主机 CPU/内存/Swap/句柄压力及热路径分片、WAL 队列、数据库与交易所网络延迟退化问题。
+    fn inspect_performance_issues(
+        &self,
+        host: &crate::observability::HostPerformanceSnapshot,
+        pipe: &crate::observability::PipelinePerformanceSnapshot,
+        issues: &mut Vec<DiagnosticIssue>,
+    ) {
+        use crate::observability::{
+            HIGH_CPU_LOAD_PER_CORE_PCT, HIGH_EXCHANGE_RTT_THRESHOLD_MS, HIGH_MEMORY_USED_PCT,
+            HIGH_OPEN_FDS_THRESHOLD, HIGH_SWAP_USED_PCT, LOW_MEMORY_AVAILABLE_MB,
+            SLOW_DB_PING_THRESHOLD_MS, WAL_QUEUE_PRESSURE_PCT,
+        };
+        if host.cpu_load_per_core_pct >= HIGH_CPU_LOAD_PER_CORE_PCT {
+            issues.push(DiagnosticIssue {
+                code: "perf_high_cpu_load".to_string(),
+                severity: "warning".to_string(),
+                component: "system_perf:cpu".to_string(),
+                summary: format!(
+                    "主机 CPU 单核负载率偏高 ({:.1}%, 1m load={:.2})",
+                    host.cpu_load_per_core_pct, host.cpu_load_1m
+                ),
+                recommendation: "检查突发流量或考虑将 t4g.micro 升级至 t4g.small 以留足计算余量"
+                    .to_string(),
+            });
+        }
+        if host.host_mem_total_mb > 0
+            && (host.host_mem_used_pct >= HIGH_MEMORY_USED_PCT
+                || host.host_mem_available_mb <= LOW_MEMORY_AVAILABLE_MB)
+        {
+            issues.push(DiagnosticIssue {
+                code: "perf_high_memory_pressure".to_string(),
+                severity: "critical".to_string(),
+                component: "system_perf:memory".to_string(),
+                summary: format!(
+                    "主机可用物理内存紧张 (已用 {:.1}%, 剩余 {}MB, 进程 RSS={}MB)",
+                    host.host_mem_used_pct, host.host_mem_available_mb, host.process_rss_mb
+                ),
+                recommendation: "排查内存增长或扩容实例内存，防止触发 Linux OOM Killer".to_string(),
+            });
+        }
+        if host.host_swap_total_mb > 0 && host.host_swap_used_pct >= HIGH_SWAP_USED_PCT {
+            issues.push(DiagnosticIssue {
+                code: "perf_high_swap_usage".to_string(),
+                severity: "warning".to_string(),
+                component: "system_perf:swap".to_string(),
+                summary: format!(
+                    "主机 Swap 交换分区占用偏高 ({}MB / {:.1}%)",
+                    host.host_swap_used_mb, host.host_swap_used_pct
+                ),
+                recommendation: "高频套利对页交换延迟敏感，建议释放内存或升级实例内存规格"
+                    .to_string(),
+            });
+        }
+        if host.open_fds_count >= HIGH_OPEN_FDS_THRESHOLD {
+            issues.push(DiagnosticIssue {
+                code: "perf_fd_exhaustion_risk".to_string(),
+                severity: "warning".to_string(),
+                component: "system_perf:fds".to_string(),
+                summary: format!("进程打开的文件句柄数较高 ({})", host.open_fds_count),
+                recommendation: "检查连接泄漏或调高 systemd LimitNOFILE 上限".to_string(),
+            });
+        }
+        self.inspect_pipeline_latency_issues(
+            pipe,
+            WAL_QUEUE_PRESSURE_PCT,
+            SLOW_DB_PING_THRESHOLD_MS,
+            HIGH_EXCHANGE_RTT_THRESHOLD_MS,
+            issues,
+        );
+    }
+
+    fn inspect_pipeline_latency_issues(
+        &self,
+        pipe: &crate::observability::PipelinePerformanceSnapshot,
+        wal_pct_limit: f64,
+        db_ms_limit: u64,
+        rtt_ms_limit: u64,
+        issues: &mut Vec<DiagnosticIssue>,
+    ) {
+        if pipe.strategy_sla_breaches_total > 0 {
+            issues.push(DiagnosticIssue {
+                code: "perf_strategy_sla_breach".to_string(),
+                severity: "warning".to_string(),
+                component: "pipeline_perf:strategy".to_string(),
+                summary: format!(
+                    "策略评估出现 {} 次 SLA 超时 (峰值 {}µs > 预算 {}µs)",
+                    pipe.strategy_sla_breaches_total,
+                    pipe.strategy_max_eval_us,
+                    pipe.strategy_sla_budget_us
+                ),
+                recommendation: "增加 worker_shards 分片并发度或收窄单策略订阅币对数量".to_string(),
+            });
+        }
+        let wal_pct = if pipe.wal_queue_capacity > 0 {
+            (pipe.wal_pending_depth as f64 / pipe.wal_queue_capacity as f64) * 100.0
+        } else {
+            0.0
+        };
+        if wal_pct >= wal_pct_limit {
+            issues.push(DiagnosticIssue {
+                code: "perf_wal_backpressure".to_string(),
+                severity: "warning".to_string(),
+                component: "pipeline_perf:wal".to_string(),
+                summary: format!(
+                    "异步数据库 WAL 队列积压达 {:.1}% ({}/{})",
+                    wal_pct, pipe.wal_pending_depth, pipe.wal_queue_capacity
+                ),
+                recommendation: "检查云数据库写入吞吐与跨区网络延迟".to_string(),
+            });
+        }
+        if pipe.db_ping_ms >= db_ms_limit {
+            issues.push(DiagnosticIssue {
+                code: "perf_slow_database_rtt".to_string(),
+                severity: "warning".to_string(),
+                component: "pipeline_perf:database".to_string(),
+                summary: format!("云数据库探测延迟偏高 ({}ms)", pipe.db_ping_ms),
+                recommendation: "建议将云数据库实例迁移至与执行节点相同的亚太区域以降低持久化延迟"
+                    .to_string(),
+            });
+        }
+        if pipe.max_exchange_rtt_ms >= rtt_ms_limit {
+            issues.push(DiagnosticIssue {
+                code: "perf_high_exchange_rtt".to_string(),
+                severity: "warning".to_string(),
+                component: "pipeline_perf:exchange_rtt".to_string(),
+                summary: format!(
+                    "执行节点到活跃交易所最大网络 RTT 偏高 ({}ms)",
+                    pipe.max_exchange_rtt_ms
+                ),
+                recommendation: "建议将对应交易所策略亲和调度至东京/新加坡就近节点".to_string(),
+            });
+        }
+    }
+
+    /// 检查进程运行时崩溃、策略沙箱隔离崩溃、HTTP 5xx 错误、数据库写入异常及 WAL 溢出丢包。
+    fn inspect_system_error_issues(
+        &self,
+        errs: &crate::observability::SystemErrorSummary,
+        issues: &mut Vec<DiagnosticIssue>,
+    ) {
+        if errs.runtime_panics_total > 0 {
+            issues.push(DiagnosticIssue {
+                code: "err_runtime_panic".to_string(),
+                severity: "critical".to_string(),
+                component: "system_error:panic".to_string(),
+                summary: format!(
+                    "检测到 {} 次运行时线程或异步任务 Panic 崩溃",
+                    errs.runtime_panics_total
+                ),
+                recommendation: "立即查看 recent_errors 与 journalctl 错误堆栈定位崩溃代码位置"
+                    .to_string(),
+            });
+        }
+        if errs.quarantined_sandboxes_count > 0 {
+            issues.push(DiagnosticIssue {
+                code: "err_strategy_sandbox_quarantined".to_string(),
+                severity: "critical".to_string(),
+                component: "system_error:sandbox".to_string(),
+                summary: format!(
+                    "有 {} 个策略沙箱因异常崩溃被自动隔离停机 (累计捕获 {} 次)",
+                    errs.quarantined_sandboxes_count, errs.sandbox_panics_total
+                ),
+                recommendation: "检查策略异常详情后在集群管理页重置对应策略沙箱".to_string(),
+            });
+        }
+        if errs.http_5xx_total > 0 {
+            issues.push(DiagnosticIssue {
+                code: "err_http_5xx".to_string(),
+                severity: "warning".to_string(),
+                component: "system_error:http_api".to_string(),
+                summary: format!(
+                    "管理端 API 累计发生 {} 次 HTTP 5xx 服务端异常响应",
+                    errs.http_5xx_total
+                ),
+                recommendation: "查看 diagnostics.error_summary.recent_errors 中记录的出错接口路径"
+                    .to_string(),
+            });
+        }
+        if errs.db_errors_total > 0 || errs.wal_dropped_overflow_total > 0 {
+            issues.push(DiagnosticIssue {
+                code: "err_database_persistence".to_string(),
+                severity: "critical".to_string(),
+                component: "system_error:database".to_string(),
+                summary: format!(
+                    "数据库持久化出现异常 (SQL 错误={} 次, WAL 溢出丢弃={} 条)",
+                    errs.db_errors_total, errs.wal_dropped_overflow_total
+                ),
+                recommendation:
+                    "检查 Aiven PostgreSQL 连接数上限、磁盘配额及 recent_errors 错误明细"
+                        .to_string(),
+            });
+        }
+    }
+
+    /// 执行单次后台健康巡检：输出结构化运行脉冲日志，并将新发现的异常同步写入系统告警面板。
+    pub fn run_health_watchdog_tick(&self, tick_seq: u64) -> RuntimeDiagnosticsReport {
+        let report = self.collect_runtime_diagnostics();
+        let decay = self.backtest_lab.decay_summary();
+        let opps_total = self.telemetry.read().opportunities_detected;
+
+        if tick_seq.is_multiple_of(2) {
+            let live_venues = report
+                .venue_health
+                .iter()
+                .filter(|v| v.status == "LIVE_WS")
+                .count();
+            tracing::info!(
+                status = %report.overall_status,
+                live_venues = live_venues,
+                books = report.live_books_total,
+                funding = report.live_funding_total,
+                workers = report.online_workers,
+                worker_ticks = self.fleet.total_worker_ticks(),
+                opps_total = opps_total,
+                decay_50ms_pct = %decay.survival_rate_50ms_pct,
+                cpu_pct = report.host_performance.cpu_load_per_core_pct,
+                mem_pct = report.host_performance.host_mem_used_pct,
+                mem_avail_mb = report.host_performance.host_mem_available_mb,
+                swap_mb = report.host_performance.host_swap_used_mb,
+                rss_mb = report.host_performance.process_rss_mb,
+                fds = report.host_performance.open_fds_count,
+                db_ping_ms = report.db_ping_ms,
+                http_5xx = report.error_summary.http_5xx_total,
+                db_errs = report.error_summary.db_errors_total,
+                panics = report.error_summary.runtime_panics_total + report.error_summary.sandbox_panics_total,
+                issues = report.issues.len(),
+                "系统运行期全链路健康与性能巡检脉冲"
+            );
+        }
+
+        for issue in &report.issues {
+            if self
+                .observability
+                .should_log_issue(&issue.code, ALERT_DEDUP_COOLDOWN_MS)
+            {
+                tracing::warn!(
+                    code = %issue.code,
+                    severity = %issue.severity,
+                    component = %issue.component,
+                    summary = %issue.summary,
+                    "运行期健康巡检发现异常"
+                );
+            }
+            let sev = if issue.severity == "critical" {
+                AlertSeverity::Critical
+            } else {
+                AlertSeverity::Warning
+            };
+            self.alert_mgr.emit_deduped(
+                &issue.code,
+                ALERT_DEDUP_COOLDOWN_MS,
+                sev,
+                issue.component.clone(),
+                issue.summary.clone(),
+                issue.recommendation.clone(),
+            );
+        }
+        if !report.issues.is_empty() {
+            self.publish_rcu_snapshot();
+        }
+        report
     }
 }

@@ -977,6 +977,24 @@ impl RelationalStore {
             }
         }
     }
+
+    /// 清空模拟盘历史成交、对冲仓位、系统告警、审计流水与历史配置快照（保留 RBAC 登录账号表）。
+    pub fn clear_runtime_history(&self) -> Result<()> {
+        match self.clone_active() {
+            Ok(pool) => pool.clear_runtime_history(),
+            Err(sq) => {
+                let guard = sq.conn.lock();
+                guard.execute_batch(
+                    "DELETE FROM executions;
+                     DELETE FROM hedged_positions;
+                     DELETE FROM system_alerts;
+                     DELETE FROM audit_logs;
+                     DELETE FROM config_versions;",
+                )?;
+                Ok(())
+            }
+        }
+    }
 }
 
 fn sanitize_system_config(mut cfg: SystemConfig) -> SystemConfig {
@@ -1276,6 +1294,7 @@ pub struct AuditStore {
     entries: Arc<Mutex<VecDeque<AuditEntry>>>,
     db: RelationalStore,
     async_wal: Arc<RwLock<Option<arb_runtime::AsyncBatchWriter<WalPersistenceOp>>>>,
+    observability: Option<crate::observability::SystemObservability>,
 }
 
 impl Default for AuditStore {
@@ -1295,7 +1314,13 @@ impl AuditStore {
             entries: Arc::new(Mutex::new(loaded)),
             db,
             async_wal: Arc::new(RwLock::new(None)),
+            observability: None,
         }
+    }
+
+    /// 绑定系统错误追踪器，使异步 WAL 与数据库写入异常自动汇总进全链路错误监控。
+    pub fn attach_observability(&mut self, obs: crate::observability::SystemObservability) {
+        self.observability = Some(obs);
     }
 
     /// Launches the background write-behind WAL batcher (`spawn_blocking` batched SQL commits
@@ -1307,13 +1332,18 @@ impl AuditStore {
         flush_interval_ms: u64,
     ) -> arb_runtime::AsyncWalTelemetry {
         let db_bg = self.db.clone();
+        let obs_bg = self.observability.clone();
         let writer = arb_runtime::AsyncBatchWriter::spawn(
             capacity,
             max_batch_size,
             flush_interval_ms,
             move |batch| {
                 if let Err(err) = db_bg.insert_wal_batch(&batch) {
-                    warn!("Async WAL batch commit error: {}", err);
+                    if let Some(ref obs) = obs_bg {
+                        obs.record_db_error("wal_batch_commit", err.to_string());
+                    } else {
+                        warn!("Async WAL batch commit error: {}", err);
+                    }
                 }
             },
         );
@@ -1353,10 +1383,18 @@ impl AuditStore {
             if let Err(WalPersistenceOp::Audit(fallback)) =
                 writer.try_enqueue(WalPersistenceOp::Audit(entry.clone()))
             {
-                let _ = self.db.insert_audit(&fallback);
+                if let Err(err) = self.db.insert_audit(&fallback) {
+                    if let Some(ref obs) = self.observability {
+                        obs.record_db_error("insert_audit_fallback", err.to_string());
+                    }
+                }
             }
         } else if let Err(err) = self.db.insert_audit(&entry) {
-            warn!("Failed to persist audit log to database: {}", err);
+            if let Some(ref obs) = self.observability {
+                obs.record_db_error("insert_audit", err.to_string());
+            } else {
+                warn!("Failed to persist audit log to database: {}", err);
+            }
         }
 
         entry
@@ -1368,10 +1406,18 @@ impl AuditStore {
             if let Err(WalPersistenceOp::Execution(fallback)) =
                 writer.try_enqueue(WalPersistenceOp::Execution(Box::new(report.clone())))
             {
-                let _ = self.db.insert_execution(&fallback);
+                if let Err(err) = self.db.insert_execution(&fallback) {
+                    if let Some(ref obs) = self.observability {
+                        obs.record_db_error("insert_execution_fallback", err.to_string());
+                    }
+                }
             }
         } else if let Err(err) = self.db.insert_execution(report) {
-            warn!("Failed to persist execution to database: {}", err);
+            if let Some(ref obs) = self.observability {
+                obs.record_db_error("insert_execution", err.to_string());
+            } else {
+                warn!("Failed to persist execution to database: {}", err);
+            }
         }
     }
 
