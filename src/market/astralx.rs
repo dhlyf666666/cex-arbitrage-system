@@ -144,11 +144,9 @@ pub fn parse_astralx_ws_frame(
             bids.sort_by_key(|x| std::cmp::Reverse(x.price));
             asks.sort_by_key(|x| x.price);
 
-            // Guard against crossed book if a gateway ever inverted `a`/`b` labels
-            if bids[0].price > asks[0].price {
-                std::mem::swap(&mut bids, &mut asks);
-                bids.sort_by_key(|x| std::cmp::Reverse(x.price));
-                asks.sort_by_key(|x| x.price);
+            // 撮合瞬态出现买一 >= 卖一交叉帧时直接丢弃该帧，严禁翻转买卖盘
+            if bids[0].price >= asks[0].price {
+                return None;
             }
 
             bids.truncate(20);
