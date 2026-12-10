@@ -21,6 +21,7 @@
 | Document | English | 简体中文 |
 |----------|---------|---------|
 | **README Overview** | [README.md](./README.md) | [README.zh-CN.md](./README.zh-CN.md) |
+| **Low-Latency Rust Systems & Engineering Internals Deep-Dive (Lock-Free / Shards / Fencing)** | [docs/en/engineering-internals.md](./docs/en/engineering-internals.md) | [docs/zh-CN/engineering-internals.md](./docs/zh-CN/engineering-internals.md) |
 | **End-to-End Execution Flow & 6-Model Quant Calculation Guide (Worked Dollar Examples)** | [docs/en/calculation-and-flow.md](./docs/en/calculation-and-flow.md) | [docs/zh-CN/calculation-and-flow.md](./docs/zh-CN/calculation-and-flow.md) |
 | **v4.0 5-Service Isolation, PBKDF2 RBAC & Distributed Fleet Architecture** | [docs/en/architecture.md](./docs/en/architecture.md) | [docs/zh-CN/architecture.md](./docs/zh-CN/architecture.md) |
 | **Admin Console & Read-Only Observation Desk Guide** | [docs/en/admin-guide.md](./docs/en/admin-guide.md) | [docs/zh-CN/admin-guide.md](./docs/zh-CN/admin-guide.md) |
