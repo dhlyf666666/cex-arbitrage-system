@@ -23,16 +23,25 @@ if [[ -f "$PID_FILE" ]]; then
     "$CORE_DIR/scripts/stop-cluster.sh" || true
 fi
 
-# Auto-clone any missing sibling repository so multi-repo local setup works out-of-the-box
+# Auto-clone or fast-forward update sibling repositories so all 5 repos stay synchronized
 ensure_sibling_repo() {
     local dir="$1"
     local repo_name="$2"
     if [[ ! -d "$dir" ]]; then
         echo "[ArbitrageOS Multi-Repo] Cloning sibling repository dhlyf666666/${repo_name} -> ${dir} ..."
         git clone "https://github.com/dhlyf666666/${repo_name}.git" "$dir"
+    elif [[ -d "$dir/.git" && "${ARB_SKIP_AUTO_PULL:-0}" != "1" ]]; then
+        if [[ -z "$(git -C "$dir" status --porcelain 2>/dev/null || true)" ]]; then
+            echo "[ArbitrageOS Multi-Repo] Syncing latest origin/main for ${repo_name} (${dir}) ..."
+            git -C "$dir" pull --ff-only origin main || echo "[WARN] Auto-pull skipped for ${repo_name} (offline or diverged)"
+        fi
+    fi
+    if [[ -d "$dir/.git" ]]; then
+        echo "[ArbitrageOS Multi-Repo] ${repo_name} @ $(git -C "$dir" rev-parse --short HEAD 2>/dev/null || echo 'unknown')"
     fi
 }
 
+echo "[ArbitrageOS Multi-Repo] cex-arbitrage-system @ $(git -C "$CORE_DIR" rev-parse --short HEAD 2>/dev/null || echo 'unknown')"
 ensure_sibling_repo "$WORKER_DIR" "cex-arbitrage-worker"
 ensure_sibling_repo "$DESK_API_DIR" "cex-arbitrage-desk-api"
 ensure_sibling_repo "$ADMIN_WEB_DIR" "cex-arbitrage-admin-web"
