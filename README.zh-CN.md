@@ -21,6 +21,7 @@
 | 文档模块 | 简体中文 | English |
 |----------|---------|---------|
 | **项目总览 (README)** | [README.zh-CN.md](./README.zh-CN.md) | [README.md](./README.md) |
+| **全链路运行流程与 6 大模型核心量化计算详解（通俗手算版）** | [docs/zh-CN/calculation-and-flow.md](./docs/zh-CN/calculation-and-flow.md) | [docs/en/calculation-and-flow.md](./docs/en/calculation-and-flow.md) |
 | **v4.0 五服务物理隔离架构、PBKDF2 权限体系与防脑裂节点调度** | [docs/zh-CN/architecture.md](./docs/zh-CN/architecture.md) | [docs/en/architecture.md](./docs/en/architecture.md) |
 | **系统管理后台与只读观测端操作指南** | [docs/zh-CN/admin-guide.md](./docs/zh-CN/admin-guide.md) | [docs/en/admin-guide.md](./docs/en/admin-guide.md) |
 | **REST、分布式节点调度、WebSocket 与 Prometheus 接口参考** | [docs/zh-CN/api-reference.md](./docs/zh-CN/api-reference.md) | [docs/en/api-reference.md](./docs/en/api-reference.md) |

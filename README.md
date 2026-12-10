@@ -21,6 +21,7 @@
 | Document | English | 简体中文 |
 |----------|---------|---------|
 | **README Overview** | [README.md](./README.md) | [README.zh-CN.md](./README.zh-CN.md) |
+| **End-to-End Execution Flow & 6-Model Quant Calculation Guide (Worked Dollar Examples)** | [docs/en/calculation-and-flow.md](./docs/en/calculation-and-flow.md) | [docs/zh-CN/calculation-and-flow.md](./docs/zh-CN/calculation-and-flow.md) |
 | **v4.0 5-Service Isolation, PBKDF2 RBAC & Distributed Fleet Architecture** | [docs/en/architecture.md](./docs/en/architecture.md) | [docs/zh-CN/architecture.md](./docs/zh-CN/architecture.md) |
 | **Admin Console & Read-Only Observation Desk Guide** | [docs/en/admin-guide.md](./docs/en/admin-guide.md) | [docs/zh-CN/admin-guide.md](./docs/zh-CN/admin-guide.md) |
 | **REST, Fleet Scheduler, WebSocket & Prometheus API** | [docs/en/api-reference.md](./docs/en/api-reference.md) | [docs/zh-CN/api-reference.md](./docs/zh-CN/api-reference.md) |
