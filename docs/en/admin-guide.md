@@ -11,7 +11,7 @@ ArbitrageOS v4.0 separates operational mutation privileges from read-only monito
 | Category | Sub-Menu | Purpose |
 | :--- | :--- | :--- |
 | **Quick Start** | **Setup Guide** | 3-step onboarding checklist (`Accounts -> Trading Pairs -> Strategies`) + 1-click preset templates. |
-| **Exchanges & Market Data** | **Exchange Accounts** | Modal editor for Binance/OKX/Bybit subaccounts, Paper/Testnet/Mainnet mode, UTA margin mode, fee schedules, BNB/OKB discount toggle, and live RTT/clock diagnostics. |
+| **Exchanges & Market Data** | **Exchange Accounts** | Modal editor for Binance/OKX/Bybit/AstralX (OpenAPI V10) subaccounts, Paper/Testnet/Mainnet mode, UTA margin mode, fee schedules, BNB/OKB discount toggle, and live RTT/clock diagnostics. |
 | | **Market Depth Settings** | Visual cards to pick `1-Level BBO`, `5-Level L2`, `20-Level L2`, or `50-Level Incremental`, with auto shard pooling and dynamic leased-symbol subscription pruning. |
 | | **Coin Precision & Wallets** | 1-click live sync of exchange `TickSize`/`LotSize`, contract multipliers, and deposit/withdraw maintenance switches. |
 | **Arbitrage Rules & Strategies** | **Trading Pairs Rules** | Toggle switches to enable/disable pairs + modal editor with **account checkboxes**, depth selector, and live `bps -> % -> USD profit per \$1,000` helper. |
