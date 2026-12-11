@@ -301,9 +301,16 @@ impl FundingRateTick {
         self.funding_rate * dec!(10000)
     }
 
-    /// Standard 3 funding intervals per day * 365 days, expressed as percentage (e.g. 32.85%).
+    /// 按默认 8 小时结算周期（每日 3 次）折算年化资金费率百分比。
     pub fn annualized_yield_pct(&self) -> Decimal {
-        self.funding_rate * dec!(3) * dec!(365) * dec!(100)
+        self.annualized_yield_pct_for_interval(8)
+    }
+
+    /// 按真实动态结算周期小时数（如 1h、2h、4h、8h）折算年化资金费率百分比。
+    pub fn annualized_yield_pct_for_interval(&self, interval_hours: u32) -> Decimal {
+        let clamped_hours = interval_hours.clamp(1, 24);
+        let cycles_per_day = Decimal::from(24) / Decimal::from(clamped_hours);
+        self.funding_rate * cycles_per_day * dec!(365) * dec!(100)
     }
 }
 

@@ -35,11 +35,23 @@ impl fmt::Display for Side {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// 订单执行类型：支持市价吃单、带滑点保护的立即成交否则撤销限价单，以及仅挂单做市的 Post-Only 限价单。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OrderType {
+    #[default]
     Market,
     IocLimit,
+    PostOnly,
+}
+
+/// 被动做市挂单在交易所撮合引擎中的实时成交进度快照。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MakerOrderProgress {
+    pub exchange_order_id: String,
+    pub filled_qty: Decimal,
+    pub avg_fill_price: Decimal,
+    pub is_terminal: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

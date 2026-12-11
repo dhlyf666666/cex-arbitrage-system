@@ -248,7 +248,7 @@ async fn fetch_binance_spot_specs(http: &Client) -> Result<Vec<InstrumentSpec>> 
     Ok(out)
 }
 
-/// 拉取 Binance `fapi/v1/exchangeInfo` 全部 `TRADING` 状态 U 本位永续合约精度。
+/// 拉取 Binance `fapi/v1/exchangeInfo` 与 `fapi/v1/fundingInfo` 全部 `TRADING` 状态 U 本位永续合约精度及动态费率结算周期。
 async fn fetch_binance_perp_specs(http: &Client) -> Result<Vec<InstrumentSpec>> {
     let info: BinanceExchangeInfoResp = http
         .get("https://fapi.binance.com/fapi/v1/exchangeInfo")
@@ -257,6 +257,23 @@ async fn fetch_binance_perp_specs(http: &Client) -> Result<Vec<InstrumentSpec>> 
         .error_for_status()?
         .json()
         .await?;
+    let mut hours_map: HashMap<String, u32> = HashMap::new();
+    if let Ok(resp) = http
+        .get("https://fapi.binance.com/fapi/v1/fundingInfo")
+        .send()
+        .await
+    {
+        if let Ok(Value::Array(items)) = resp.json::<Value>().await {
+            for item in items {
+                if let (Some(sym), Some(hrs)) = (
+                    item["symbol"].as_str(),
+                    item["fundingIntervalHours"].as_u64(),
+                ) {
+                    hours_map.insert(sym.to_uppercase(), (hrs as u32).clamp(1, 24));
+                }
+            }
+        }
+    }
     let mut out = Vec::new();
     for row in info.symbols {
         if row.status != "TRADING"
@@ -269,6 +286,10 @@ async fn fetch_binance_perp_specs(http: &Client) -> Result<Vec<InstrumentSpec>> 
         let (tick, step, min_q, min_not) = extract_binance_filters(&row.filters);
         let base = row.base_asset.to_uppercase();
         let quote = row.quote_asset.to_uppercase();
+        let f_hours = hours_map
+            .get(&format!("{}{}", base, quote))
+            .copied()
+            .unwrap_or(8);
         out.push(InstrumentSpec {
             exchange: ExchangeId::Binance,
             symbol: format!("{}/{}", base, quote),
@@ -280,7 +301,7 @@ async fn fetch_binance_perp_specs(http: &Client) -> Result<Vec<InstrumentSpec>> 
             min_qty: min_q,
             min_notional_usd: min_not,
             contract_multiplier: dec!(1),
-            funding_interval_hours: 8,
+            funding_interval_hours: f_hours,
             deposit_enabled: true,
             withdraw_enabled: true,
             quote_deposit_enabled: true,
