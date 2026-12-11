@@ -10,12 +10,15 @@ use base64::Engine;
 use chrono::Utc;
 use hmac::{Hmac, Mac};
 use parking_lot::RwLock;
+use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::persistence::SqliteStore;
+
+pub mod totp;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -32,7 +35,17 @@ const LOGIN_MAX_FAILED_ATTEMPTS: u32 = 5;
 const LOGIN_LOCKOUT_MS: i64 = 60_000;
 const SESSION_TTL_MS: i64 = 86_400_000; // 24 hours
 const EPHEMERAL_WS_TICKET_TTL_MS: i64 = 30_000; // 30 seconds
+const TOTP_CHALLENGE_TTL_MS: i64 = 300_000; // 5 minutes
+const TOTP_CHALLENGES_CAP: usize = 2_048;
+const TOTP_ISSUER_NAME: &str = "ArbitrageOS";
 const DEFAULT_DEV_MASTER_KEY: &str = "arbitrage-os-default-local-dev-master-key-v1";
+
+/// 使用操作系统密码学安全随机源（`OsRng`）填充敏感随机字节；底层熵源不可用时直接返回错误，严禁降级为弱伪随机数。
+fn fill_csprng_bytes(buf: &mut [u8]) -> Result<()> {
+    OsRng
+        .try_fill_bytes(buf)
+        .map_err(|e| anyhow!("OS CSPRNG entropy source unavailable: {}", e))
+}
 
 /// AES-256-GCM 交易所密钥静态认证加密器，支持 HKDF-SHA256 `enc:v2:` 密钥派生并向下兼容既有 `enc:v1:` 密文解密。
 #[derive(Clone)]
@@ -112,7 +125,7 @@ impl SecretCipher {
         let key = Key::<Aes256Gcm>::from_slice(key_ref);
         let cipher = Aes256Gcm::new(key);
         let mut nonce_bytes = [0u8; 12];
-        rand::thread_rng().fill_bytes(&mut nonce_bytes);
+        fill_csprng_bytes(&mut nonce_bytes)?;
         let nonce = Nonce::from_slice(&nonce_bytes);
         let ciphertext = cipher
             .encrypt(nonce, plaintext.as_bytes())
@@ -320,10 +333,10 @@ fn derive_salted_hash(username: &str, password: &str, salt: &[u8], rounds: u32) 
     acc
 }
 
-/// 生成带随机 128-bit 盐值的高轮次 HMAC-SHA256 密码哈希（`pbkdf:v3:<rounds>:<salt_hex>:<hash_hex>`）。
+/// 生成带操作系统 CSPRNG 随机 128-bit 盐值的高轮次 HMAC-SHA256 密码哈希（`pbkdf:v3:<rounds>:<salt_hex>:<hash_hex>`）。
 pub fn hash_password(username: &str, password: &str) -> String {
     let mut salt = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut salt);
+    fill_csprng_bytes(&mut salt).expect("OS CSPRNG must be available for password salting");
     let derived = derive_salted_hash(username, password, &salt, PBKDF_V3_ROUNDS);
     format!(
         "pbkdf:v3:{}:{}:{}",
@@ -404,9 +417,14 @@ impl UserRole {
     pub fn can_mutate_anything(&self) -> bool {
         !matches!(self, UserRole::Viewer)
     }
+
+    /// 判断登录管理台时是否强制要求通过 Google Authenticator (TOTP) 认证：除只读观测员外，其余角色一律强制开启。
+    pub fn requires_admin_totp(&self) -> bool {
+        !matches!(self, UserRole::Viewer)
+    }
 }
 
-/// Internal persisted RBAC user record stored in SQLite `rbac_users`.
+/// 持久化于关系型数据库 `rbac_users` 表的内部账号记录（TOTP 种子经 AES-256-GCM 静态加密存储）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RbacUser {
     pub username: String,
@@ -417,9 +435,15 @@ pub struct RbacUser {
     pub created_at_ms: i64,
     #[serde(default)]
     pub last_login_ms: Option<i64>,
+    #[serde(default)]
+    pub totp_secret_enc: String,
+    #[serde(default)]
+    pub totp_enabled: bool,
+    #[serde(default)]
+    pub totp_last_used_step: Option<i64>,
 }
 
-/// Public sanitized user representation returned by REST APIs (never contains `password_hash`).
+/// 对外 REST 接口返回的脱敏账号视图（绝不包含密码哈希或 TOTP 密钥密文/明文）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RbacUserPublic {
     pub username: String,
@@ -430,6 +454,10 @@ pub struct RbacUserPublic {
     pub enabled: bool,
     pub created_at_ms: i64,
     pub last_login_ms: Option<i64>,
+    #[serde(default)]
+    pub totp_required: bool,
+    #[serde(default)]
+    pub totp_enabled: bool,
 }
 
 impl From<&RbacUser> for RbacUserPublic {
@@ -443,6 +471,8 @@ impl From<&RbacUser> for RbacUserPublic {
             enabled: u.enabled,
             created_at_ms: u.created_at_ms,
             last_login_ms: u.last_login_ms,
+            totp_required: u.role.requires_admin_totp(),
+            totp_enabled: u.totp_enabled,
         }
     }
 }
@@ -457,6 +487,36 @@ pub struct UserSession {
     pub portal: String,
     pub created_at_ms: i64,
     pub expires_at_ms: i64,
+    #[serde(default)]
+    pub totp_verified: bool,
+}
+
+/// 内存中暂存的待完成 Google Authenticator 二步验证挑战上下文（仅存最少定位字段，绝不保存原始令牌或密钥）。
+#[derive(Debug, Clone)]
+struct PendingTotpChallenge {
+    username: String,
+    client_scope: String,
+    expires_at_ms: i64,
+}
+
+/// 管理台账号密码首步校验结果：已启用或需首次绑定 Google Authenticator 时绝不提前签发正式会话。
+#[derive(Debug, Clone)]
+pub enum AdminLoginOutcome {
+    Authenticated(UserSession),
+    TotpSetupRequired {
+        challenge_token: String,
+        username: String,
+        display_name: String,
+        role: UserRole,
+        secret_base32: String,
+        otpauth_uri: String,
+    },
+    TotpVerifyRequired {
+        challenge_token: String,
+        username: String,
+        display_name: String,
+        role: UserRole,
+    },
 }
 
 /// Sanitized active session summary for `SuperAdmin` session audit & forced revocation (never exposes raw Bearer token).
@@ -490,8 +550,10 @@ pub struct RbacManager {
     users: Arc<RwLock<HashMap<String, RbacUser>>>,
     sessions: Arc<RwLock<HashMap<String, UserSession>>>,
     ws_tickets: Arc<RwLock<HashMap<String, (UserSession, i64)>>>,
+    totp_challenges: Arc<RwLock<HashMap<String, PendingTotpChallenge>>>,
     failed_attempts: Arc<RwLock<HashMap<String, (u32, i64)>>>,
     session_hmac_key: [u8; 32],
+    cipher: SecretCipher,
     db: Option<SqliteStore>,
 }
 
@@ -544,6 +606,9 @@ impl RbacManager {
                     enabled: true,
                     created_at_ms: now,
                     last_login_ms: None,
+                    totp_secret_enc: String::new(),
+                    totp_enabled: false,
+                    totp_last_used_step: None,
                 },
                 RbacUser {
                     username: "risk".to_string(),
@@ -553,6 +618,9 @@ impl RbacManager {
                     enabled: true,
                     created_at_ms: now,
                     last_login_ms: None,
+                    totp_secret_enc: String::new(),
+                    totp_enabled: false,
+                    totp_last_used_step: None,
                 },
                 RbacUser {
                     username: "trader".to_string(),
@@ -562,6 +630,9 @@ impl RbacManager {
                     enabled: true,
                     created_at_ms: now,
                     last_login_ms: None,
+                    totp_secret_enc: String::new(),
+                    totp_enabled: false,
+                    totp_last_used_step: None,
                 },
                 RbacUser {
                     username: "auditor".to_string(),
@@ -571,6 +642,9 @@ impl RbacManager {
                     enabled: true,
                     created_at_ms: now,
                     last_login_ms: None,
+                    totp_secret_enc: String::new(),
+                    totp_enabled: false,
+                    totp_last_used_step: None,
                 },
             ];
 
@@ -585,14 +659,17 @@ impl RbacManager {
         }
 
         let mut session_hmac_key = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut session_hmac_key);
+        fill_csprng_bytes(&mut session_hmac_key)
+            .expect("OS CSPRNG must be available for session HMAC key");
 
         Self {
             users: Arc::new(RwLock::new(users)),
             sessions: Arc::new(RwLock::new(HashMap::new())),
             ws_tickets: Arc::new(RwLock::new(HashMap::new())),
+            totp_challenges: Arc::new(RwLock::new(HashMap::new())),
             failed_attempts: Arc::new(RwLock::new(HashMap::new())),
             session_hmac_key,
+            cipher: SecretCipher::from_env(),
             db,
         }
     }
@@ -604,6 +681,15 @@ impl RbacManager {
         mac.update(b"arb_session_token:");
         mac.update(raw_token.trim().as_bytes());
         format!("shmac:{}", hex::encode(mac.finalize().into_bytes()))
+    }
+
+    /// 计算 Google Authenticator 二步验证挑战令牌的域隔离不可逆 `HMAC-SHA-256` 存储键。
+    fn hash_totp_challenge_key(&self, raw_challenge: &str) -> String {
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(&self.session_hmac_key)
+            .expect("HMAC accepts 32-byte key");
+        mac.update(b"arb_totp_challenge:");
+        mac.update(raw_challenge.trim().as_bytes());
+        format!("gahmac:{}", hex::encode(mac.finalize().into_bytes()))
     }
 
     /// 生产启动加固：自动禁用仍保留出厂默认弱口令的演示子账号（`risk`、`trader`、`auditor`），防止未改密子账号暴露。
@@ -650,10 +736,303 @@ impl RbacManager {
         }
     }
 
-    fn generate_session_token() -> String {
+    fn generate_session_token() -> Result<String> {
         let mut entropy = [0u8; 16];
-        rand::thread_rng().fill_bytes(&mut entropy);
-        format!("sess-{}-{}", Uuid::new_v4(), hex::encode(entropy))
+        fill_csprng_bytes(&mut entropy)?;
+        Ok(format!("sess-{}-{}", Uuid::new_v4(), hex::encode(entropy)))
+    }
+
+    fn normalize_client_scope(client_scope: &str) -> &str {
+        let trimmed = client_scope.trim();
+        if trimmed.is_empty() {
+            "local"
+        } else {
+            trimmed
+        }
+    }
+
+    /// 检查 `(客户端来源作用域, 用户名)` 是否处于连续输错防爆破锁定期。
+    fn check_lockout(&self, attempt_key: &str, now_ms: i64) -> Result<()> {
+        let attempts = self.failed_attempts.read();
+        if let Some((count, locked_until_ms)) = attempts.get(attempt_key) {
+            if *count >= LOGIN_MAX_FAILED_ATTEMPTS && now_ms < *locked_until_ms {
+                let remain_sec = ((*locked_until_ms - now_ms) / 1000).max(1);
+                anyhow::bail!(
+                    "Account temporarily locked after {} failed login attempts; retry in {}s",
+                    count,
+                    remain_sec
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// 校验账号启用状态、PBKDF 加盐密码哈希与目标门户访问权限，失败时记录防爆破计数。
+    fn verify_password_and_portal(
+        &self,
+        username: &str,
+        password: &str,
+        portal: &str,
+        client_scope: &str,
+        now_ms: i64,
+    ) -> Result<(String, String, RbacUser)> {
+        let key = username.trim().to_lowercase();
+        if key.is_empty() {
+            anyhow::bail!("Username is required");
+        }
+        let scope = Self::normalize_client_scope(client_scope);
+        let attempt_key = format!("{}|{}", scope, key);
+        self.check_lockout(&attempt_key, now_ms)?;
+
+        let Some(user) = self.users.read().get(&key).cloned() else {
+            self.record_failed_attempt(&attempt_key, now_ms);
+            anyhow::bail!("Invalid username or password");
+        };
+        if !user.enabled {
+            anyhow::bail!(
+                "Account '{}' has been disabled by administrator",
+                user.username
+            );
+        }
+        if !verify_password(&key, password, &user.password_hash) {
+            self.record_failed_attempt(&attempt_key, now_ms);
+            anyhow::bail!("Invalid username or password");
+        }
+        if portal == "admin" && !user.role.can_access_admin_portal() {
+            anyhow::bail!(
+                "Access Denied: Account '{}' holds Viewer (Observation-Only) permission and cannot sign into the Admin Console",
+                user.username
+            );
+        }
+        Ok((key, attempt_key, user))
+    }
+
+    /// 为已通过认证的账号签发服务端 `HMAC-SHA-256` 摘要索引会话，并擦除内存结构中的原始令牌。
+    fn create_and_store_session(
+        &self,
+        user: &RbacUser,
+        portal: &str,
+        totp_verified: bool,
+        now_ms: i64,
+    ) -> Result<UserSession> {
+        let raw_token = Self::generate_session_token()?;
+        let hmac_key = self.hash_session_key(&raw_token);
+        let client_session = UserSession {
+            session_id: format!("sid-{}", &Uuid::new_v4().to_string()[..12]),
+            token: raw_token,
+            username: user.username.clone(),
+            display_name: user.display_name.clone(),
+            role: user.role,
+            portal: portal.to_string(),
+            created_at_ms: now_ms,
+            expires_at_ms: now_ms + SESSION_TTL_MS,
+            totp_verified,
+        };
+        let mut stored_session = client_session.clone();
+        stored_session.token = String::new();
+        self.sessions.write().insert(hmac_key, stored_session);
+        Ok(client_session)
+    }
+
+    /// 读取或初始化尚未确认绑定的 TOTP Base32 种子（加密落盘但保持 `totp_enabled = false`，避免刷新页面导致刚扫的二维码失效）。
+    fn ensure_unconfirmed_totp_secret(&self, user: &mut RbacUser) -> Result<String> {
+        if !user.totp_secret_enc.is_empty() {
+            if let Ok(existing) = self.cipher.decrypt(&user.totp_secret_enc) {
+                if !existing.trim().is_empty() {
+                    return Ok(existing);
+                }
+            }
+        }
+        let secret_base32 = totp::generate_totp_secret_base32()?;
+        user.totp_secret_enc = self.cipher.encrypt(&secret_base32)?;
+        user.totp_enabled = false;
+        user.totp_last_used_step = None;
+        self.users
+            .write()
+            .insert(user.username.clone(), user.clone());
+        self.persist_user(user);
+        Ok(secret_base32)
+    }
+
+    /// 签发有效期 5 分钟的 Google Authenticator 二步验证挑战令牌（仅以 `HMAC-SHA-256` 摘要键入缓存）。
+    fn issue_totp_challenge(&self, username: &str, client_scope: &str, now_ms: i64) -> Result<String> {
+        let mut entropy = [0u8; 24];
+        fill_csprng_bytes(&mut entropy)?;
+        let raw_challenge = format!("ga-chg-{}-{}", Uuid::new_v4(), hex::encode(entropy));
+        let hmac_key = self.hash_totp_challenge_key(&raw_challenge);
+        let mut guard = self.totp_challenges.write();
+        if guard.len() >= TOTP_CHALLENGES_CAP {
+            guard.retain(|_, c| c.expires_at_ms > now_ms);
+        }
+        guard.insert(
+            hmac_key,
+            PendingTotpChallenge {
+                username: username.to_string(),
+                client_scope: client_scope.to_string(),
+                expires_at_ms: now_ms + TOTP_CHALLENGE_TTL_MS,
+            },
+        );
+        Ok(raw_challenge)
+    }
+
+    /// 校验用户提交的 6 位 Google Authenticator 动态码、推进防重放时间步并正式激活绑定与签发管理台会话。
+    fn verify_and_commit_admin_totp(
+        &self,
+        username_key: &str,
+        attempt_key: &str,
+        totp_code: &str,
+        now_ms: i64,
+    ) -> Result<UserSession> {
+        let Some(mut user) = self.users.read().get(username_key).cloned() else {
+            self.record_failed_attempt(attempt_key, now_ms);
+            anyhow::bail!("Account not found");
+        };
+        if !user.enabled || !user.role.can_access_admin_portal() {
+            anyhow::bail!("Account is disabled or unauthorized for Admin Console");
+        }
+        if user.totp_secret_enc.is_empty() {
+            anyhow::bail!("Google Authenticator secret is not initialized; please sign in again");
+        }
+        let secret_base32 = self.cipher.decrypt(&user.totp_secret_enc)?;
+        let unix_secs = now_ms.div_euclid(1_000);
+        let Some(matched_step) =
+            totp::verify_totp_code(&secret_base32, totp_code, unix_secs, user.totp_last_used_step)?
+        else {
+            self.record_failed_attempt(attempt_key, now_ms);
+            anyhow::bail!("Invalid or expired 6-digit Google Authenticator code");
+        };
+
+        self.failed_attempts.write().remove(attempt_key);
+        user.totp_enabled = true;
+        user.totp_last_used_step = Some(matched_step);
+        user.last_login_ms = Some(now_ms);
+        self.users
+            .write()
+            .insert(username_key.to_string(), user.clone());
+        self.persist_user(&user);
+        self.create_and_store_session(&user, "admin", true, now_ms)
+    }
+
+    /// 管理台登录首步认证：校验密码与角色隔离后，对除观测员外的所有账号强制执行 Google Authenticator 首次绑定或动态口令验证。
+    pub fn authenticate_admin_login(
+        &self,
+        username: &str,
+        password: &str,
+        totp_code: Option<&str>,
+        client_scope: &str,
+    ) -> Result<AdminLoginOutcome> {
+        let now_ms = Utc::now().timestamp_millis();
+        let scope = Self::normalize_client_scope(client_scope);
+        let (key, attempt_key, mut user) =
+            self.verify_password_and_portal(username, password, "admin", scope, now_ms)?;
+
+        if !user.role.requires_admin_totp() {
+            self.failed_attempts.write().remove(&attempt_key);
+            user.last_login_ms = Some(now_ms);
+            self.users.write().insert(key, user.clone());
+            self.persist_user(&user);
+            let sess = self.create_and_store_session(&user, "admin", true, now_ms)?;
+            return Ok(AdminLoginOutcome::Authenticated(sess));
+        }
+
+        if !user.totp_enabled {
+            let secret_base32 = self.ensure_unconfirmed_totp_secret(&mut user)?;
+            let challenge_token = self.issue_totp_challenge(&key, scope, now_ms)?;
+            let otpauth_uri =
+                totp::build_otpauth_uri(TOTP_ISSUER_NAME, &user.username, &secret_base32);
+            self.failed_attempts.write().remove(&attempt_key);
+            return Ok(AdminLoginOutcome::TotpSetupRequired {
+                challenge_token,
+                username: user.username,
+                display_name: user.display_name,
+                role: user.role,
+                secret_base32,
+                otpauth_uri,
+            });
+        }
+
+        if let Some(inline_code) = totp_code.map(str::trim).filter(|c| !c.is_empty()) {
+            let sess =
+                self.verify_and_commit_admin_totp(&key, &attempt_key, inline_code, now_ms)?;
+            return Ok(AdminLoginOutcome::Authenticated(sess));
+        }
+
+        self.failed_attempts.write().remove(&attempt_key);
+        let challenge_token = self.issue_totp_challenge(&key, scope, now_ms)?;
+        Ok(AdminLoginOutcome::TotpVerifyRequired {
+            challenge_token,
+            username: user.username,
+            display_name: user.display_name,
+            role: user.role,
+        })
+    }
+
+    /// 管理台登录第二步认证：凭首步签发的挑战令牌与 6 位 Google Authenticator 动态码完成首次绑定或二次校验并签发会话。
+    pub fn complete_admin_totp_challenge(
+        &self,
+        raw_challenge_token: &str,
+        totp_code: &str,
+        client_scope: &str,
+    ) -> Result<UserSession> {
+        let trimmed = raw_challenge_token.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("Missing 2FA challenge token");
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        let scope = Self::normalize_client_scope(client_scope);
+        let hmac_key = self.hash_totp_challenge_key(trimmed);
+
+        let challenge = {
+            let guard = self.totp_challenges.read();
+            guard.get(&hmac_key).cloned()
+        };
+        let Some(chg) = challenge else {
+            anyhow::bail!("2FA verification session expired or invalid; please sign in again");
+        };
+        if now_ms >= chg.expires_at_ms {
+            self.totp_challenges.write().remove(&hmac_key);
+            anyhow::bail!("2FA verification session expired; please sign in again");
+        }
+        if chg.client_scope != scope {
+            anyhow::bail!("2FA verification client IP changed; please sign in again");
+        }
+
+        let attempt_key = format!("{}|{}", scope, chg.username);
+        self.check_lockout(&attempt_key, now_ms)?;
+
+        match self.verify_and_commit_admin_totp(&chg.username, &attempt_key, totp_code, now_ms) {
+            Ok(session) => {
+                self.totp_challenges.write().remove(&hmac_key);
+                Ok(session)
+            }
+            Err(err) => {
+                if self.check_lockout(&attempt_key, now_ms).is_err() {
+                    self.totp_challenges.write().remove(&hmac_key);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// 超级管理员重置指定账号的 Google Authenticator 绑定状态并立即吊销该账号全部在线会话，使其下次登录重新扫码绑定。
+    pub fn admin_reset_user_totp(&self, target_username: &str) -> Result<RbacUserPublic> {
+        let key = target_username.trim().to_lowercase();
+        let mut guard = self.users.write();
+        let Some(user) = guard.get_mut(&key) else {
+            anyhow::bail!("Target user '{}' not found", target_username);
+        };
+        user.totp_secret_enc.clear();
+        user.totp_enabled = false;
+        user.totp_last_used_step = None;
+        let cloned = user.clone();
+        drop(guard);
+
+        self.persist_user(&cloned);
+        self.totp_challenges
+            .write()
+            .retain(|_, c| c.username != key);
+        self.revoke_all_sessions_for_user(&key);
+        Ok(RbacUserPublic::from(&cloned))
     }
 
     pub fn login(&self, username: &str, password: &str) -> Result<UserSession> {
@@ -672,7 +1051,7 @@ impl RbacManager {
         self.login_for_portal_with_client(username, password, portal, "local")
     }
 
-    /// 按 `(客户端来源作用域, 用户名)` 组合维度执行防爆破限流、校验门户权限，并以 HMAC-SHA256 摘要入库会话（不在服务端保存原始 Token）。
+    /// 按 `(客户端来源作用域, 用户名)` 组合维度执行防爆破限流、校验门户权限，并以 HMAC-SHA256 摘要入库会话（供独立观测台内部 RPC 与进程内测试引导使用）。
     pub fn login_for_portal_with_client(
         &self,
         username: &str,
@@ -680,85 +1059,14 @@ impl RbacManager {
         portal: &str,
         client_scope: &str,
     ) -> Result<UserSession> {
-        let key = username.trim().to_lowercase();
-        if key.is_empty() {
-            anyhow::bail!("Username is required");
-        }
-        let scope = if client_scope.trim().is_empty() {
-            "local"
-        } else {
-            client_scope.trim()
-        };
-        let attempt_key = format!("{}|{}", scope, key);
         let now = Utc::now().timestamp_millis();
-
-        // 1. Check scoped brute-force lockout window (prevents external attacker from globally locking out real admin IP)
-        {
-            let attempts = self.failed_attempts.read();
-            if let Some((count, locked_until_ms)) = attempts.get(&attempt_key) {
-                if *count >= LOGIN_MAX_FAILED_ATTEMPTS && now < *locked_until_ms {
-                    let remain_sec = ((*locked_until_ms - now) / 1000).max(1);
-                    anyhow::bail!(
-                        "Account temporarily locked after {} failed login attempts; retry in {}s",
-                        count,
-                        remain_sec
-                    );
-                }
-            }
-        }
-
-        // 2. Verify account existence, enabled flag, and salted PBKDF hash
-        let user_snapshot = {
-            let guard = self.users.read();
-            guard.get(&key).cloned()
-        };
-
-        let Some(mut user) = user_snapshot else {
-            self.record_failed_attempt(&attempt_key, now);
-            anyhow::bail!("Invalid username or password");
-        };
-
-        if !user.enabled {
-            anyhow::bail!(
-                "Account '{}' has been disabled by administrator",
-                user.username
-            );
-        }
-
-        if !verify_password(&key, password, &user.password_hash) {
-            self.record_failed_attempt(&attempt_key, now);
-            anyhow::bail!("Invalid username or password");
-        }
-
-        // 3. Enforce strict portal separation (`Viewer` cannot enter Admin Console!)
-        if portal == "admin" && !user.role.can_access_admin_portal() {
-            anyhow::bail!(
-                "Access Denied: Account '{}' holds Viewer (Observation-Only) permission and cannot sign into the Admin Console",
-                user.username
-            );
-        }
-
+        let (key, attempt_key, mut user) =
+            self.verify_password_and_portal(username, password, portal, client_scope, now)?;
         self.failed_attempts.write().remove(&attempt_key);
         user.last_login_ms = Some(now);
-        self.users.write().insert(key.clone(), user.clone());
+        self.users.write().insert(key, user.clone());
         self.persist_user(&user);
-
-        let raw_token = Self::generate_session_token();
-        let hmac_key = self.hash_session_key(&raw_token);
-        let client_session = UserSession {
-            session_id: format!("sid-{}", &Uuid::new_v4().to_string()[..12]),
-            token: raw_token,
-            username: user.username,
-            display_name: user.display_name,
-            role: user.role,
-            portal: portal.to_string(),
-            created_at_ms: now,
-            expires_at_ms: now + SESSION_TTL_MS,
-        };
-        let mut stored_session = client_session.clone();
-        stored_session.token = String::new();
-        self.sessions.write().insert(hmac_key, stored_session);
-        Ok(client_session)
+        self.create_and_store_session(&user, portal, true, now)
     }
 
     /// Verifies credentials without creating a local session (used by standalone `arb-desk-api` via internal RPC).
@@ -797,7 +1105,7 @@ impl RbacManager {
     /// 签发有效期 30 秒、单次消费即销毁的 WebSocket / 文件导出临时票据，避免在 URL 查询串暴露长效会话 Token。
     pub fn issue_ephemeral_ticket(&self, session: &UserSession) -> String {
         let mut entropy = [0u8; 16];
-        rand::thread_rng().fill_bytes(&mut entropy);
+        fill_csprng_bytes(&mut entropy).expect("OS CSPRNG must be available for WS ticket");
         let raw_ticket = format!("ws-tkt-{}-{}", Uuid::new_v4(), hex::encode(entropy));
         let hmac_key = self.hash_session_key(&raw_ticket);
         let now = Utc::now().timestamp_millis();
@@ -822,7 +1130,13 @@ impl RbacManager {
             return None;
         }
         let user = self.users.read().get(&sess.username).cloned()?;
-        if !user.enabled || (sess.portal == "admin" && !user.role.can_access_admin_portal()) {
+        if !user.enabled {
+            return None;
+        }
+        if sess.portal == "admin"
+            && (!user.role.can_access_admin_portal()
+                || (user.role.requires_admin_totp() && !sess.totp_verified))
+        {
             return None;
         }
         sess.role = user.role;
@@ -853,7 +1167,10 @@ impl RbacManager {
             self.sessions.write().remove(&hmac_key);
             return None;
         }
-        if sess.portal == "admin" && !user.role.can_access_admin_portal() {
+        if sess.portal == "admin"
+            && (!user.role.can_access_admin_portal()
+                || (user.role.requires_admin_totp() && !sess.totp_verified))
+        {
             self.sessions.write().remove(&hmac_key);
             return None;
         }
@@ -948,16 +1265,23 @@ impl RbacManager {
             );
         }
 
-        let created_at_ms = guard
-            .get(&key)
+        let existing_user = guard.get(&key).cloned();
+        let created_at_ms = existing_user
+            .as_ref()
             .map(|u| u.created_at_ms)
             .unwrap_or_else(|| Utc::now().timestamp_millis());
-        let last_login_ms = guard.get(&key).and_then(|u| u.last_login_ms);
+        let last_login_ms = existing_user.as_ref().and_then(|u| u.last_login_ms);
+        let totp_secret_enc = existing_user
+            .as_ref()
+            .map(|u| u.totp_secret_enc.clone())
+            .unwrap_or_default();
+        let totp_enabled = existing_user.as_ref().is_some_and(|u| u.totp_enabled);
+        let totp_last_used_step = existing_user.as_ref().and_then(|u| u.totp_last_used_step);
 
         let pwd_hash = match password.filter(|p| !p.trim().is_empty()) {
             Some(p) => hash_password(&key, p.trim()),
-            None => guard
-                .get(&key)
+            None => existing_user
+                .as_ref()
                 .map(|u| u.password_hash.clone())
                 .ok_or_else(|| anyhow!("Password required"))?,
         };
@@ -974,6 +1298,9 @@ impl RbacManager {
             enabled,
             created_at_ms,
             last_login_ms,
+            totp_secret_enc,
+            totp_enabled,
+            totp_last_used_step,
         };
         guard.insert(key.clone(), user.clone());
         drop(guard);

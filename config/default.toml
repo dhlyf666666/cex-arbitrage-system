@@ -17,7 +17,7 @@ symbols = [
 [server]
 host = "0.0.0.0"
 port = 8080
-ws_push_interval_ms = 250
+ws_push_interval_ms = 1500
 
 [database]
 # 数据库连接完全由环境变量决定（如 ARB_DB_DRIVER / ARB_DB_HOST / ARB_DB_PORT / ARB_DB_USER / ARB_DB_PASSWORD / ARB_DB_NAME 或 ARB_DATABASE_URL）；未配置任何数据库环境变量时自动退化为本地 SQLite WAL (data/arbitrage.db)
@@ -154,7 +154,7 @@ wal_queue_capacity = 8192
 wal_batch_size = 64
 wal_flush_interval_ms = 40
 strategy_sla_budget_us = 8000
-rcu_books_cap = 64
+rcu_books_cap = 32
 
 [risk]
 max_order_notional_usd = "5000"

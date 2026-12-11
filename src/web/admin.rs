@@ -65,6 +65,7 @@ pub fn resolve_token_session(
                 portal: "admin".to_string(),
                 created_at_ms: now,
                 expires_at_ms: now + 86_400_000,
+                totp_verified: true,
             });
         }
     }

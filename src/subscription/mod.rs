@@ -280,4 +280,15 @@ impl SubscriptionGovernor {
             active_topics: topics,
         }
     }
+
+    /// 构建供高频 WebSocket 广播与跨服务遥测同步使用的精简订阅摘要：保留全部汇总指标与每分片前 4 条频道预览，剥离全量重复的 `active_topics` 明细（管理端明细按需走 REST `/api/admin/subscriptions`）。
+    pub fn compact_ws_snapshot(&self) -> SubscriptionPlanSnapshot {
+        const COMPACT_SHARD_TOPIC_PREVIEW_CAP: usize = 4;
+        let mut snap = self.snapshot();
+        snap.active_topics.clear();
+        for shard in &mut snap.shards {
+            shard.topics.truncate(COMPACT_SHARD_TOPIC_PREVIEW_CAP);
+        }
+        snap
+    }
 }

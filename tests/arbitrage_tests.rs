@@ -59,6 +59,13 @@ async fn login_bearer(
     username: &str,
     password: &str,
 ) -> String {
+    use cex_arbitrage_system::security::totp::{generate_totp_code_for_step, TOTP_STEP_SECS};
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static TEST_TOTP_SECRETS: OnceLock<Mutex<HashMap<String, (String, i64)>>> = OnceLock::new();
+    let cache = TEST_TOTP_SECRETS.get_or_init(|| Mutex::new(HashMap::new()));
+
     let res = app
         .clone()
         .oneshot(
@@ -82,6 +89,57 @@ async fn login_bearer(
     );
     let bytes = to_bytes(res.into_body(), 32768).await.unwrap();
     let body: Value = serde_json::from_slice(&bytes).unwrap();
+    if body["totp_required"].as_bool() == Some(true) {
+        let challenge_token = body["challenge_token"].as_str().expect("challenge_token");
+        let now_step = Utc::now().timestamp().div_euclid(TOTP_STEP_SECS);
+        let (secret_b32, step_to_use) = {
+            let mut guard = cache.lock().unwrap();
+            if let Some(fresh_sec) = body["secret_base32"].as_str() {
+                guard.insert(username.to_lowercase(), (fresh_sec.to_string(), now_step));
+                (fresh_sec.to_string(), now_step)
+            } else {
+                let entry = guard
+                    .get_mut(&username.to_lowercase())
+                    .expect("cached TOTP secret for previously bound test user");
+                let next_step = if entry.1 >= now_step {
+                    now_step + 1
+                } else {
+                    now_step
+                };
+                entry.1 = next_step;
+                (entry.0.clone(), next_step)
+            }
+        };
+        let otp_code = generate_totp_code_for_step(&secret_b32, step_to_use).expect("totp code");
+        let verify_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/totp/verify")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "challenge_token": challenge_token,
+                            "totp_code": otp_code
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            verify_res.status(),
+            StatusCode::OK,
+            "Expected TOTP verify 200 OK for {}",
+            username
+        );
+        let v_bytes = to_bytes(verify_res.into_body(), 32768).await.unwrap();
+        let v_body: Value = serde_json::from_slice(&v_bytes).unwrap();
+        let tok = v_body["session"]["token"].as_str().expect("session token");
+        return format!("Bearer {}", tok);
+    }
     let tok = body["session"]["token"].as_str().expect("session token");
     format!("Bearer {}", tok)
 }
@@ -5849,4 +5907,256 @@ async fn test_exchange_credential_verify_guards_and_http_endpoint() {
         .as_str()
         .unwrap_or("")
         .contains("Passphrase"));
+}
+
+#[test]
+fn test_rfc6238_totp_vectors_base32_and_anti_replay() {
+    use cex_arbitrage_system::security::totp::{
+        base32_decode_flexible, base32_encode_nopad, generate_totp_code_for_step,
+        generate_totp_secret_base32, verify_totp_code, TOTP_STEP_SECS,
+    };
+
+    // RFC 6238 Appendix B standard 20-byte ASCII seed "12345678901234567890"
+    let raw_seed = b"12345678901234567890";
+    let b32 = base32_encode_nopad(raw_seed);
+    assert_eq!(b32, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+    assert_eq!(base32_decode_flexible(&b32).unwrap(), raw_seed);
+
+    // 59s -> step 1 -> 94287082 mod 10^6 = 287082
+    assert_eq!(generate_totp_code_for_step(&b32, 1).unwrap(), "287082");
+    // 1111111109s -> step 37037036 -> 07081804 mod 10^6 = 081804
+    assert_eq!(
+        generate_totp_code_for_step(&b32, 1_111_111_109 / TOTP_STEP_SECS).unwrap(),
+        "081804"
+    );
+    // 1234567890s -> step 41152263 -> 89005924 mod 10^6 = 005924
+    assert_eq!(
+        generate_totp_code_for_step(&b32, 1_234_567_890 / TOTP_STEP_SECS).unwrap(),
+        "005924"
+    );
+
+    // Verify +/-1 step tolerance and strict anti-replay on the matched step
+    let step_now = 1_700_000_000i64 / TOTP_STEP_SECS;
+    let code_prev = generate_totp_code_for_step(&b32, step_now - 1).unwrap();
+    let matched = verify_totp_code(&b32, &code_prev, 1_700_000_000, None)
+        .unwrap()
+        .expect("should accept -1 step within +/-30s tolerance");
+    assert_eq!(matched, step_now - 1);
+
+    // Replaying exact same step or an older step MUST return None
+    assert!(verify_totp_code(&b32, &code_prev, 1_700_000_000, Some(matched))
+        .unwrap()
+        .is_none());
+
+    // CSPRNG secret generator yields 32-char Base32 (160-bit) secrets
+    let s1 = generate_totp_secret_base32().unwrap();
+    let s2 = generate_totp_secret_base32().unwrap();
+    assert_eq!(s1.len(), 32);
+    assert_ne!(s1, s2);
+}
+
+#[tokio::test]
+async fn test_admin_mandatory_ga_2fa_viewer_exemption_reset_and_ws_compaction() {
+    use cex_arbitrage_system::alerts::AlertSeverity;
+    use cex_arbitrage_system::security::totp::{generate_totp_code_for_step, TOTP_STEP_SECS};
+    use cex_arbitrage_system::security::UserRole;
+    use cex_arbitrage_system::subscription::{DepthTier, PushSpeed, SubscriptionTopic};
+    use std::collections::BTreeSet;
+
+    let engine = ArbitrageEngine::new(SystemConfig::paper_sandbox_default());
+    let app = build_router(engine.clone());
+
+    // 1. Viewer (`只读观测员`) is exempt from GA (`requires_admin_totp() == false`),
+    //    authenticates into Observation Desk (`desk`) without GA, and stays 403 on Admin Console.
+    assert!(!UserRole::Viewer.requires_admin_totp());
+    assert!(UserRole::SuperAdmin.requires_admin_totp());
+    assert!(UserRole::RiskOfficer.requires_admin_totp());
+    assert!(UserRole::QuantOperator.requires_admin_totp());
+
+    let viewer_desk = engine
+        .rbac
+        .verify_credentials_for_portal("auditor", "auditor123", "desk")
+        .expect("viewer desk auth without GA");
+    assert_eq!(viewer_desk.role, UserRole::Viewer);
+    assert!(!viewer_desk.totp_required);
+
+    // 2. Non-Viewer (`trader`, QuantOperator) logging into Admin Console gets `totp_required: true, setup_required: true`
+    //    and NO `session` token before completing Google Authenticator binding!
+    let step1_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "username": "trader", "password": "trader123" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(step1_res.status(), StatusCode::OK);
+    let step1_json: Value =
+        serde_json::from_slice(&to_bytes(step1_res.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    assert_eq!(step1_json["totp_required"], true);
+    assert_eq!(step1_json["setup_required"], true);
+    assert!(step1_json.get("session").is_none());
+    let chg1 = step1_json["challenge_token"].as_str().unwrap().to_string();
+    let trader_secret = step1_json["secret_base32"].as_str().unwrap().to_string();
+    assert!(step1_json["otpauth_uri"]
+        .as_str()
+        .unwrap()
+        .starts_with("otpauth://totp/ArbitrageOS:trader?secret="));
+
+    // Wrong 6-digit code MUST fail with 401
+    let bad_verify = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/totp/verify")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "challenge_token": chg1, "totp_code": "000000" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_verify.status(), StatusCode::UNAUTHORIZED);
+
+    // Valid 6-digit RFC 6238 code binds GA & issues authenticated session
+    let now_step = Utc::now().timestamp().div_euclid(TOTP_STEP_SECS);
+    let code_s0 = generate_totp_code_for_step(&trader_secret, now_step).unwrap();
+    let ok_verify = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/totp/verify")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "challenge_token": chg1, "totp_code": code_s0 }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_verify.status(), StatusCode::OK);
+    let ok_json: Value =
+        serde_json::from_slice(&to_bytes(ok_verify.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    let trader_token = ok_json["session"]["token"].as_str().unwrap().to_string();
+
+    // 3. Subsequent login for `trader` returns `setup_required: false` (no secret leaked!) and rejects replayed TOTP code
+    let step1_again = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "username": "trader", "password": "trader123" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let again_json: Value =
+        serde_json::from_slice(&to_bytes(step1_again.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    assert_eq!(again_json["totp_required"], true);
+    assert_eq!(again_json["setup_required"], false);
+    assert!(again_json.get("secret_base32").is_none());
+    let chg2 = again_json["challenge_token"].as_str().unwrap();
+
+    let replay_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/totp/verify")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "challenge_token": chg2, "totp_code": code_s0 }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay_res.status(), StatusCode::UNAUTHORIZED);
+
+    // 4. SuperAdmin resets `trader`'s GA -> revokes `trader_token` and forces fresh QR setup
+    let admin_bearer = login_bearer(&app, "/api/auth/login", "admin", "admin123").await;
+    let rst_ga_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/users/trader/reset-totp")
+                .header("authorization", &admin_bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rst_ga_res.status(), StatusCode::OK);
+
+    let revoked_check = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/state")
+                .header("authorization", format!("Bearer {}", trader_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoked_check.status(), StatusCode::UNAUTHORIZED);
+
+    // 5. Verify compact WS snapshot trims redundant subscriptions/books/alerts payload while REST keeps full topics
+    let mut desired = BTreeSet::new();
+    for idx in 0..90 {
+        desired.insert(SubscriptionTopic::new(
+            ExchangeId::Binance,
+            format!("COIN{}/USDT", idx),
+            InstrumentType::Perp,
+            DepthTier::L2Top20,
+            PushSpeed::Ms100,
+        ));
+    }
+    engine.sub_governor.reconcile_desired_topics(desired, 120);
+    for idx in 0..45 {
+        let levels: Vec<(Decimal, Decimal)> = (0..20)
+            .map(|lvl| (Decimal::from(100 + lvl), dec!(1.5)))
+            .collect();
+        engine.store.update_book(make_book(
+            ExchangeId::Binance,
+            &format!("COIN{}/USDT", idx),
+            InstrumentType::Perp,
+            levels.clone(),
+            levels,
+            1_700_000_000_000,
+        ));
+        engine.alert_mgr.emit(
+            AlertSeverity::Info,
+            "test",
+            format!("Alert #{}", idx),
+            "payload",
+        );
+    }
+
+    let snap = engine.dashboard_snapshot();
+    assert!(snap.books.len() <= 32);
+    assert!(snap.books.iter().all(|b| b.bids.len() <= 5 && b.asks.len() <= 5));
+    assert!(snap.alerts.len() <= 30);
+    assert!(snap.subscriptions.active_topics.is_empty());
+    assert_eq!(snap.subscriptions.active_topics_count, 90);
+    assert!(snap.subscriptions.shards.iter().all(|s| s.topics.len() <= 4));
+    assert_eq!(engine.sub_governor.snapshot().active_topics.len(), 90);
 }

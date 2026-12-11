@@ -16,7 +16,7 @@ use crate::risk::MasterRiskCeiling;
 use crate::rules::{
     InstanceLifecycleStage, RuleAndInstanceEngine, StrategyInstance, SymbolRoutingRule,
 };
-use crate::security::UserRole;
+use crate::security::{AdminLoginOutcome, UserRole, UserSession};
 use crate::subscription::SubscriptionGovernorConfig;
 use crate::types::{ExchangeId, InstrumentType};
 use crate::web::admin::{
@@ -54,6 +54,48 @@ fn extract_client_ip_scope(headers: &HeaderMap) -> String {
 pub struct LoginRequest {
     pub username: String,
     pub password: String,
+    #[serde(default)]
+    pub totp_code: Option<String>,
+}
+
+/// 统一组装管理台完成双重认证后的登录响应并写入安全审计日志。
+fn finalize_admin_authenticated_response(
+    engine: &ArbitrageEngine,
+    session: UserSession,
+    audit_action: &'static str,
+) -> axum::response::Response {
+    engine.audit_store.record(
+        session.username.clone(),
+        "security",
+        audit_action,
+        format!(
+            "Authenticated into Admin Console with 2FA (role={:?}, session={})",
+            session.role, session.session_id
+        ),
+        engine.config_mgr.version(),
+    );
+    let perms = build_role_permissions_json(session.role);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "totp_required": false,
+            "session": session,
+            "permissions": perms
+        })),
+    )
+        .into_response()
+}
+
+/// 将登录与 Google Authenticator 校验错误映射为标准 HTTP 状态码。
+fn map_auth_error_status(msg: &str) -> StatusCode {
+    if msg.contains("Access Denied") {
+        StatusCode::FORBIDDEN
+    } else if msg.contains("temporarily locked") {
+        StatusCode::TOO_MANY_REQUESTS
+    } else {
+        StatusCode::UNAUTHORIZED
+    }
 }
 
 pub async fn api_login(
@@ -62,34 +104,55 @@ pub async fn api_login(
     Json(req): Json<LoginRequest>,
 ) -> impl IntoResponse {
     let client_scope = extract_client_ip_scope(&headers);
-    match engine.rbac.login_for_portal_with_client(
+    match engine.rbac.authenticate_admin_login(
         &req.username,
         &req.password,
-        "admin",
+        req.totp_code.as_deref(),
         &client_scope,
     ) {
-        Ok(session) => {
-            engine.audit_store.record(
-                session.username.clone(),
-                "security",
-                "admin_login",
-                format!(
-                    "Authenticated into Admin Console (role={:?}, session={})",
-                    session.role, session.session_id
-                ),
-                engine.config_mgr.version(),
-            );
-            let perms = build_role_permissions_json(session.role);
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "ok": true,
-                    "session": session,
-                    "permissions": perms
-                })),
-            )
-                .into_response()
+        Ok(AdminLoginOutcome::Authenticated(session)) => {
+            finalize_admin_authenticated_response(&engine, session, "admin_login")
         }
+        Ok(AdminLoginOutcome::TotpSetupRequired {
+            challenge_token,
+            username,
+            display_name,
+            role,
+            secret_base32,
+            otpauth_uri,
+        }) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "totp_required": true,
+                "setup_required": true,
+                "challenge_token": challenge_token,
+                "username": username,
+                "display_name": display_name,
+                "role": role,
+                "secret_base32": secret_base32,
+                "otpauth_uri": otpauth_uri
+            })),
+        )
+            .into_response(),
+        Ok(AdminLoginOutcome::TotpVerifyRequired {
+            challenge_token,
+            username,
+            display_name,
+            role,
+        }) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "totp_required": true,
+                "setup_required": false,
+                "challenge_token": challenge_token,
+                "username": username,
+                "display_name": display_name,
+                "role": role
+            })),
+        )
+            .into_response(),
         Err(err) => {
             let msg = err.to_string();
             engine.audit_store.record(
@@ -99,14 +162,51 @@ pub async fn api_login(
                 format!("Rejected Admin Console login attempt: {}", msg),
                 engine.config_mgr.version(),
             );
-            let code = if msg.contains("Access Denied") {
-                StatusCode::FORBIDDEN
-            } else if msg.contains("temporarily locked") {
-                StatusCode::TOO_MANY_REQUESTS
-            } else {
-                StatusCode::UNAUTHORIZED
-            };
-            (code, Json(json!({ "ok": false, "error": msg }))).into_response()
+            (
+                map_auth_error_status(&msg),
+                Json(json!({ "ok": false, "error": msg })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// 管理台 Google Authenticator 二步认证确认请求体。
+#[derive(Debug, Deserialize)]
+pub struct VerifyTotpChallengeRequest {
+    pub challenge_token: String,
+    pub totp_code: String,
+}
+
+/// 校验 Google Authenticator 6 位动态口令（首次扫码绑定激活或日常二次认证）并在通过后签发管理台正式会话。
+pub async fn api_verify_totp_challenge(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<VerifyTotpChallengeRequest>,
+) -> impl IntoResponse {
+    let client_scope = extract_client_ip_scope(&headers);
+    match engine.rbac.complete_admin_totp_challenge(
+        &req.challenge_token,
+        &req.totp_code,
+        &client_scope,
+    ) {
+        Ok(session) => {
+            finalize_admin_authenticated_response(&engine, session, "admin_totp_verified")
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            engine.audit_store.record(
+                "totp_challenge".to_string(),
+                "security",
+                "admin_totp_failed",
+                format!("Rejected Google Authenticator code: {}", msg),
+                engine.config_mgr.version(),
+            );
+            (
+                map_auth_error_status(&msg),
+                Json(json!({ "ok": false, "error": msg })),
+            )
+                .into_response()
         }
     }
 }
@@ -374,6 +474,48 @@ pub async fn admin_reset_user_password(
                 Json(json!({
                     "ok": true,
                     "message": format!("Password reset for '{}'", target_username),
+                    "sessions": engine.rbac.list_active_sessions()
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// 超级管理员重置指定账号的 Google Authenticator 绑定状态并立即踢下线该账号全部活跃会话。
+pub async fn admin_reset_user_totp(
+    headers: HeaderMap,
+    Path(target_username): Path<String>,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    let sess = match require_super_admin_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    match engine.rbac.admin_reset_user_totp(&target_username) {
+        Ok(user) => {
+            engine.audit_store.record(
+                sess.username,
+                "security",
+                "reset_user_totp",
+                format!(
+                    "Reset Google Authenticator 2FA binding & revoked active sessions for '{}'",
+                    target_username
+                ),
+                engine.config_mgr.version(),
+            );
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "message": format!("Google Authenticator reset for '{}'", target_username),
+                    "user": user,
+                    "users": engine.rbac.list_users(),
                     "sessions": engine.rbac.list_active_sessions()
                 })),
             )

@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -480,6 +480,7 @@ pub struct ArbitrageEngine {
     shard_worker_handles: Arc<parking_lot::Mutex<Vec<AbortHandle>>>,
     signal_dedup: Arc<parking_lot::Mutex<std::collections::HashMap<String, (i64, Decimal)>>>,
     exec_gate: Arc<tokio::sync::Mutex<()>>,
+    last_rcu_publish_ms: Arc<AtomicI64>,
 }
 
 impl ArbitrageEngine {
@@ -667,6 +668,7 @@ impl ArbitrageEngine {
             shard_worker_handles: Arc::new(parking_lot::Mutex::new(Vec::new())),
             signal_dedup: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
             exec_gate: Arc::new(tokio::sync::Mutex::new(())),
+            last_rcu_publish_ms: Arc::new(AtomicI64::new(0)),
         };
 
         engine.sync_registry_credentials_to_vault();
@@ -1359,8 +1361,10 @@ impl ArbitrageEngine {
         ));
     }
 
-    /// Pre-serializes a single shared `Arc<String>` JSON snapshot for all concurrent WebSocket UI tabs (RCU pattern).
+    /// 预序列化单个共享 `Arc<String>` JSON 快照供所有并发 WebSocket 标签页零锁复用（RCU 模式），并记录最近发布时间戳。
     pub fn publish_rcu_snapshot(&self) {
+        let now_ms = Utc::now().timestamp_millis();
+        self.last_rcu_publish_ms.store(now_ms, Ordering::Relaxed);
         let total_books = self.store.all_books().len();
         let snap = self.dashboard_snapshot();
         if let Ok(json_frame) = serde_json::to_string(&snap) {
@@ -1368,6 +1372,11 @@ impl ArbitrageEngine {
                 .rcu_broadcaster
                 .publish_frame(json_frame, total_books);
         }
+    }
+
+    /// 返回最近一次发布 RCU 快照帧的毫秒级时间戳，用于定时循环防抖与新连接新鲜度校验。
+    pub fn last_rcu_publish_ms(&self) -> i64 {
+        self.last_rcu_publish_ms.load(Ordering::Relaxed)
     }
 
     /// Spawns (or hot-restarts on shard resize) the `N` consistent-hash partitioned strategy shard worker tasks.
@@ -1411,7 +1420,7 @@ impl ArbitrageEngine {
         let engine = self.clone();
         tokio::spawn(async move {
             let mut rx = engine.store.subscribe();
-            let ws_ms = engine.config_mgr.get().server.ws_push_interval_ms.max(150);
+            let ws_ms = engine.config_mgr.get().server.ws_push_interval_ms.max(500);
             let mut rcu_timer = tokio::time::interval(Duration::from_millis(ws_ms));
             let mut mtm_timer = tokio::time::interval(Duration::from_secs(1));
             let mut funding_timer = tokio::time::interval(Duration::from_secs(45));
@@ -1452,7 +1461,15 @@ impl ArbitrageEngine {
                         }
                     }
                     _ = rcu_timer.tick() => {
-                        engine.publish_rcu_snapshot();
+                        const RCU_TIMER_COALESCE_WINDOW_MS: i64 = 900;
+                        if engine.cluster.rcu_broadcaster.subscriber_count() > 0 {
+                            let elapsed_ms = Utc::now()
+                                .timestamp_millis()
+                                .saturating_sub(engine.last_rcu_publish_ms());
+                            if elapsed_ms >= RCU_TIMER_COALESCE_WINDOW_MS {
+                                engine.publish_rcu_snapshot();
+                            }
+                        }
                     }
                     _ = mtm_timer.tick() => {
                         let auto_exit_ids = engine.position_mgr.mark_to_market(
@@ -2047,8 +2064,36 @@ impl ArbitrageEngine {
             enabled_exchanges: enabled_exchanges.clone(),
         };
 
+        const WS_SNAPSHOT_BOOKS_CAP: usize = 32;
+        const WS_SNAPSHOT_BOOK_DEPTH_CAP: usize = 5;
+        const WS_SNAPSHOT_ALERTS_CAP: usize = 30;
+        const WS_SNAPSHOT_OPPORTUNITIES_CAP: usize = 30;
+        const WS_SNAPSHOT_EXECUTIONS_CAP: usize = 30;
+        const WS_SNAPSHOT_PNL_CURVE_CAP: usize = 80;
+
+        let books_cap = self
+            .cluster
+            .rcu_broadcaster
+            .serialized_books_cap()
+            .min(WS_SNAPSHOT_BOOKS_CAP);
         let mut capped_books = self.store.all_books();
-        capped_books.truncate(self.cluster.rcu_broadcaster.serialized_books_cap());
+        capped_books.truncate(books_cap);
+        for book in &mut capped_books {
+            book.bids.truncate(WS_SNAPSHOT_BOOK_DEPTH_CAP);
+            book.asks.truncate(WS_SNAPSHOT_BOOK_DEPTH_CAP);
+        }
+
+        let mut capped_alerts = self.alert_mgr.recent_alerts();
+        capped_alerts.truncate(WS_SNAPSHOT_ALERTS_CAP);
+        let mut capped_opps = tel.recent_opportunities;
+        capped_opps.truncate(WS_SNAPSHOT_OPPORTUNITIES_CAP);
+        let mut capped_execs = tel.recent_executions;
+        capped_execs.truncate(WS_SNAPSHOT_EXECUTIONS_CAP);
+        let mut capped_pnl_curve = tel.pnl_curve;
+        if capped_pnl_curve.len() > WS_SNAPSHOT_PNL_CURVE_CAP {
+            let drain_count = capped_pnl_curve.len() - WS_SNAPSHOT_PNL_CURVE_CAP;
+            capped_pnl_curve.drain(0..drain_count);
+        }
 
         DashboardStatePayload {
             stats,
@@ -2058,18 +2103,18 @@ impl ArbitrageEngine {
             venue_health: self.store.venue_health(&enabled_exchanges),
             inventory_skew,
             positions: self.position_mgr.all_positions(),
-            alerts: self.alert_mgr.recent_alerts(),
+            alerts: capped_alerts,
             books: capped_books,
             funding: self.store.all_funding(),
             wallets: self.portfolio.snapshot_wallets(&self.store),
-            recent_opportunities: tel.recent_opportunities,
+            recent_opportunities: capped_opps,
             algorithm_stats: tel.algorithm_stats,
-            recent_executions: tel.recent_executions,
-            pnl_curve: tel.pnl_curve,
+            recent_executions: capped_execs,
+            pnl_curve: capped_pnl_curve,
             accounts: self.account_registry.list(),
             rules: self.rule_engine.list_rules(),
             instances: self.rule_engine.list_instances(),
-            subscriptions: self.sub_governor.snapshot(),
+            subscriptions: self.sub_governor.compact_ws_snapshot(),
             waterfall: self.oms.waterfall_snapshot(),
             dust: self.oms.list_dust(&self.store),
             treasury: self.treasury.snapshot(&self.portfolio, &self.store),

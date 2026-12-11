@@ -152,6 +152,10 @@ pub fn build_router(engine: ArbitrageEngine) -> Router {
         .route("/api/auth/status", get(admin::api_auth_status))
         .route("/api/auth/me", get(admin::api_auth_status))
         .route("/api/auth/login", post(enterprise::api_login))
+        .route(
+            "/api/auth/totp/verify",
+            post(enterprise::api_verify_totp_challenge),
+        )
         .route("/api/auth/logout", post(enterprise::api_logout))
         .route("/api/auth/ws-ticket", post(enterprise::issue_ws_ticket))
         .route(
@@ -169,6 +173,10 @@ pub fn build_router(engine: ArbitrageEngine) -> Router {
         .route(
             "/api/admin/users/:username/reset-password",
             post(enterprise::admin_reset_user_password),
+        )
+        .route(
+            "/api/admin/users/:username/reset-totp",
+            post(enterprise::admin_reset_user_totp),
         )
         .route("/api/admin/sessions", get(enterprise::list_active_sessions))
         .route(
@@ -777,7 +785,10 @@ async fn ws_handler(
 async fn stream_dashboard_ws(mut socket: WebSocket, engine: ArbitrageEngine) {
     let mut rcu_sub = engine.cluster.rcu_broadcaster.subscribe();
     let initial = engine.cluster.rcu_broadcaster.latest_cached_json();
-    if initial.is_empty() {
+    let frame_age_ms = chrono::Utc::now()
+        .timestamp_millis()
+        .saturating_sub(engine.last_rcu_publish_ms());
+    if initial.is_empty() || frame_age_ms > 1_500 {
         engine.publish_rcu_snapshot();
     }
     let first_frame = engine.cluster.rcu_broadcaster.latest_cached_json();

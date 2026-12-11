@@ -413,7 +413,7 @@ impl Default for ClusterRuntimeConfig {
             wal_batch_size: 64,
             wal_flush_interval_ms: 40,
             strategy_sla_budget_us: 8000,
-            rcu_books_cap: 64,
+            rcu_books_cap: 32,
         }
     }
 }
@@ -811,6 +811,22 @@ impl SystemConfig {
                 cfg.seed_demo_data = false;
                 cfg.paper = PaperConfig::zero();
             }
+        }
+
+        // 自动升级存量 runtime_config.toml 中旧版高频大包默认值（250ms -> 1500ms，64 盘口 -> 32 盘口）
+        const LEGACY_WS_PUSH_INTERVAL_MS: u64 = 250;
+        const DEFAULT_WS_PUSH_INTERVAL_MS: u64 = 1_500;
+        const MIN_WS_PUSH_INTERVAL_MS: u64 = 500;
+        const LEGACY_RCU_BOOKS_CAP: usize = 64;
+        const DEFAULT_RCU_BOOKS_CAP: usize = 32;
+        if cfg.server.ws_push_interval_ms == LEGACY_WS_PUSH_INTERVAL_MS {
+            cfg.server.ws_push_interval_ms = DEFAULT_WS_PUSH_INTERVAL_MS;
+        } else {
+            cfg.server.ws_push_interval_ms =
+                cfg.server.ws_push_interval_ms.max(MIN_WS_PUSH_INTERVAL_MS);
+        }
+        if cfg.cluster.rcu_books_cap == LEGACY_RCU_BOOKS_CAP {
+            cfg.cluster.rcu_books_cap = DEFAULT_RCU_BOOKS_CAP;
         }
 
         // 数据库连接完全由环境变量决定（未配置数据库相关环境变量时自动退化为本地 SQLite），忽略 TOML 快照中的历史残留字段

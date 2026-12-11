@@ -176,7 +176,7 @@ pub struct RcuSnapshotBroadcaster {
 
 impl Default for RcuSnapshotBroadcaster {
     fn default() -> Self {
-        Self::new(48)
+        Self::new(32)
     }
 }
 
@@ -199,13 +199,22 @@ impl RcuSnapshotBroadcaster {
         self.serialized_books_cap
     }
 
+    /// 发布预序列化快照帧；若帧内容与上一帧完全一致则跳过广播唤醒，避免无状态变更时的冗余 WebSocket 流量。
     pub fn publish_frame(&self, json_frame: String, total_books_count: usize) {
         let bytes = json_frame.len();
         self.last_payload_bytes.store(bytes, Ordering::Relaxed);
         self.total_books_in_store
             .store(total_books_count, Ordering::Relaxed);
+        if self.rx.borrow().as_str() == json_frame.as_str() {
+            return;
+        }
         self.frames_published.fetch_add(1, Ordering::Relaxed);
         let _ = self.tx.send(Arc::new(json_frame));
+    }
+
+    /// 返回当前活跃的 WebSocket 订阅客户端数量，用于零订阅时休眠后台快照序列化。
+    pub fn subscriber_count(&self) -> usize {
+        self.active_subscribers.load(Ordering::Relaxed)
     }
 
     pub fn latest_cached_json(&self) -> Arc<String> {
