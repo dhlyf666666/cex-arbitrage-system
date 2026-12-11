@@ -2308,16 +2308,29 @@ impl ArbitrageEngine {
         rtt_ms_limit: u64,
         issues: &mut Vec<DiagnosticIssue>,
     ) {
-        if pipe.strategy_sla_breaches_total > 0 {
+        let active_sla_degraded = self
+            .fleet
+            .aggregated_cluster_runtime(self.cluster.snapshot())
+            .sandboxes
+            .iter()
+            .any(|s| {
+                matches!(
+                    s.status,
+                    crate::types::SandboxStatus::ThrottledSla
+                        | crate::types::SandboxStatus::QuarantinedLatencySla
+                )
+            });
+        if active_sla_degraded || pipe.strategy_p99_eval_us > pipe.strategy_sla_budget_us {
             issues.push(DiagnosticIssue {
                 code: "perf_strategy_sla_breach".to_string(),
                 severity: "warning".to_string(),
                 component: "pipeline_perf:strategy".to_string(),
                 summary: format!(
-                    "策略评估出现 {} 次 SLA 超时 (峰值 {}µs > 预算 {}µs)",
+                    "策略评估实时延迟超出 SLA 预算 (当前 P99 {}µs > 预算 {}µs，累计超时 {} 次 / 历史峰值 {}µs)",
+                    pipe.strategy_p99_eval_us,
+                    pipe.strategy_sla_budget_us,
                     pipe.strategy_sla_breaches_total,
                     pipe.strategy_max_eval_us,
-                    pipe.strategy_sla_budget_us
                 ),
                 recommendation: "增加 worker_shards 分片并发度或收窄单策略订阅币对数量".to_string(),
             });

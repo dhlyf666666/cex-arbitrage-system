@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::alerts::AlertSeverity;
 use crate::config::{
     AlertsConfig, ExchangesConfig, ExecutionMode, FeedMode, PaperConfig, RiskConfig,
     StrategiesConfig, SystemConfig,
@@ -469,18 +468,53 @@ pub async fn ack_all_alerts(
 pub async fn send_test_alert(
     headers: HeaderMap,
     State(engine): State<ArbitrageEngine>,
+    inline_payload: Option<Json<AlertsConfig>>,
 ) -> impl IntoResponse {
-    if let Err(err) = require_mutation_session(&headers, &engine) {
-        return err.into_response();
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+
+    let target_cfg = match inline_payload {
+        Some(Json(mut draft)) => {
+            draft.enabled = true;
+            let _ = engine.config_mgr.update_with_note(
+                true,
+                &sess.username,
+                "Saved alert channels during connectivity verification",
+                |cfg| {
+                    cfg.alerts = draft.clone();
+                    Ok(())
+                },
+            );
+            draft
+        }
+        None => engine.config_mgr.get().alerts,
+    };
+
+    match engine
+        .alert_mgr
+        .verify_channels_and_emit_test(&target_cfg)
+        .await
+    {
+        Ok(channels) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "channels": channels,
+                "message": format!("测试通知已成功送达：{}", channels.join(" / "))
+            })),
+        )
+            .into_response(),
+        Err(err_msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": err_msg
+            })),
+        )
+            .into_response(),
     }
-    engine.alert_mgr.emit(
-        AlertSeverity::Info,
-        "test",
-        "Webhook & Alert Center Connectivity Test",
-        "Operator triggered manual alert verification from Admin Console.",
-    );
-    Json(json!({ "ok": true, "message": "Test alert emitted & dispatched to configured webhooks" }))
-        .into_response()
 }
 
 pub async fn close_position_handler(
