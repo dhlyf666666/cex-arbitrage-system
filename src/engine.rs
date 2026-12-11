@@ -304,6 +304,14 @@ impl ArbitrageEngine {
             recent_execs.push_back(e);
         }
 
+        let persisted_opps = db.load_recent_opportunities(35).unwrap_or_default();
+        let persisted_opp_total = db.count_opportunities().unwrap_or(0);
+        let mut recent_opps = VecDeque::with_capacity(40);
+        for opp in persisted_opps {
+            recent_opps.push_back(opp);
+        }
+        let initial_opps_detected = persisted_opp_total.max(recent_opps.len() as u64);
+
         let now_ms = Utc::now().timestamp_millis();
         let mut initial_curve = VecDeque::with_capacity(200);
         initial_curve.push_back(PnlPoint {
@@ -342,7 +350,7 @@ impl ArbitrageEngine {
             worker_lease_mode: Arc::new(AtomicBool::new(false)),
             started_at_ms: now_ms,
             telemetry: Arc::new(RwLock::new(TelemetryInner {
-                opportunities_detected: 0,
+                opportunities_detected: initial_opps_detected,
                 trades_filled: 0,
                 trades_rolled_back: 0,
                 winning_trades: 0,
@@ -356,7 +364,7 @@ impl ArbitrageEngine {
                 peak_protected_nav_usd: Decimal::ZERO,
                 last_latency_us: 0,
                 total_latency_us: 0,
-                recent_opportunities: VecDeque::with_capacity(40),
+                recent_opportunities: recent_opps,
                 recent_executions: recent_execs,
                 pnl_curve: initial_curve,
             })),
@@ -712,6 +720,8 @@ impl ArbitrageEngine {
         guard.recent_opportunities.push_front(opp.clone());
         drop(guard);
 
+        self.audit_store.persist_opportunity(&opp);
+
         tracing::info!(
             strategy = ?opp.strategy,
             route = %opp.route_key,
@@ -800,6 +810,7 @@ impl ArbitrageEngine {
 
     pub fn clear_telemetry_history(&self) {
         self.oms.reset();
+        let _ = self.db.clear_opportunities();
         let mut guard = self.telemetry.write();
         guard.opportunities_detected = 0;
         guard.trades_filled = 0;
@@ -1291,6 +1302,7 @@ impl ArbitrageEngine {
             return;
         }
 
+        let mut newly_logged: Vec<ArbitrageOpportunity> = Vec::new();
         {
             let mut guard = self.telemetry.write();
             for opp in opportunities.iter().take(3) {
@@ -1303,8 +1315,12 @@ impl ArbitrageEngine {
                         guard.recent_opportunities.pop_back();
                     }
                     guard.recent_opportunities.push_front(opp.clone());
+                    newly_logged.push(opp.clone());
                 }
             }
+        }
+        for opp in &newly_logged {
+            self.audit_store.persist_opportunity(opp);
         }
 
         if self.is_paused() {
@@ -2074,6 +2090,15 @@ impl ArbitrageEngine {
     ) {
         for vh in venue_health.iter().filter(|v| v.enabled) {
             let ex_name = vh.exchange.to_string();
+            if vh.exchange == ExchangeId::Astralx
+                && vh.live_pairs_count == 0
+                && vh.last_error.is_none()
+                && self
+                    .fleet
+                    .has_online_worker_for_exchange(ExchangeId::Astralx)
+            {
+                continue;
+            }
             if vh.status == "AUTH_REQUIRED" {
                 issues.push(DiagnosticIssue {
                     code: format!("feed_auth_{}", vh.exchange.as_str()),

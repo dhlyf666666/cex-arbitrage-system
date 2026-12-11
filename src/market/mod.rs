@@ -16,14 +16,15 @@ use tracing::info;
 use crate::catalog::InstrumentCatalog;
 use crate::config::{FeedMode, SystemConfig};
 use crate::execution::live::CredentialVault;
+use crate::fleet::ClusterFleetCoordinator;
 use crate::market::astralx::AstralxFeedDeps;
 use crate::market::simulator::{run_market_simulator, SimulationController};
 use crate::market::store::MarketStore;
 use crate::persistence::ConfigManager;
 use crate::rules::RuleAndInstanceEngine;
-use crate::types::{ExchangeId, InstrumentType};
+use crate::types::{ExchangeId, InstrumentType, NodeRole};
 
-/// 行情源管理器启动上下文（收敛配置、行情存储、目录与规则引擎引用，满足方法入参 `<= 5` 规范）。
+/// 行情源管理器启动上下文（收敛配置、行情存储、目录、规则与集群协调器引用）。
 #[derive(Clone)]
 pub struct MarketFeedContext {
     pub config_mgr: ConfigManager,
@@ -32,6 +33,7 @@ pub struct MarketFeedContext {
     pub vault: Option<CredentialVault>,
     pub catalog: Option<InstrumentCatalog>,
     pub rule_engine: Option<RuleAndInstanceEngine>,
+    pub fleet: Option<ClusterFleetCoordinator>,
 }
 
 /// 合并系统配置默认币对与后台已启用的套利币对规则列表，作为实时订阅目标全集。
@@ -186,6 +188,8 @@ fn launch_ws_generation(
             store: ctx.store.clone(),
             vault: ctx.vault.clone(),
             catalog: ctx.catalog.clone(),
+            fleet: ctx.fleet.clone(),
+            is_control_plane: cfg.cluster.node_role == NodeRole::ControlPlane,
         };
         if !spot_s.is_empty() {
             handles.push(tokio::spawn(astralx::run_astralx_feed(

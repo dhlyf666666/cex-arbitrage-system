@@ -79,6 +79,51 @@ async fn main() -> Result<()> {
 
     let engine = ArbitrageEngine::try_new_with_persistence(config_mgr.clone(), Some(&data_dir))?;
     engine.observability.install_global_panic_hook();
+
+    let strict_secrets = std::env::var("ARB_STRICT_SECRETS")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if strict_secrets {
+        if !engine.account_registry.is_using_custom_master_key() {
+            anyhow::bail!(
+                "ARB_STRICT_SECRETS=true: ARB_MASTER_KEY must be explicitly configured with a strong non-default secret"
+            );
+        }
+        if engine.fleet.is_using_default_cluster_secret() {
+            anyhow::bail!(
+                "ARB_STRICT_SECRETS=true: ARB_CLUSTER_SECRET must be explicitly configured with a strong non-default secret"
+            );
+        }
+    } else {
+        if !engine.account_registry.is_using_custom_master_key() {
+            tracing::warn!(
+                "Security Notice: ARB_MASTER_KEY is using the local dev fallback — set ARB_MASTER_KEY in production .env"
+            );
+        }
+        if engine.fleet.is_using_default_cluster_secret() {
+            tracing::warn!(
+                "Security Notice: ARB_CLUSTER_SECRET is using the local dev fallback — set ARB_CLUSTER_SECRET in production .env"
+            );
+        }
+    }
+
+    let keep_demo_users = std::env::var("ARB_SEED_DEMO_USERS")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if !keep_demo_users {
+        let disabled_demo_users = engine.rbac.disable_unmodified_demo_subaccounts();
+        if disabled_demo_users > 0 {
+            info!(
+                disabled_demo_users = disabled_demo_users,
+                "Automatically disabled unmodified default-password demo sub-accounts (risk/trader/auditor)"
+            );
+        }
+    }
+    if engine.rbac.is_default_admin_password_active() {
+        tracing::warn!(
+            "Security Notice: SuperAdmin account 'admin' still uses the initial password — change it immediately in Admin Console!"
+        );
+    }
     if args.purge_demo_data {
         let (acc_n, rule_n, inst_n) = engine.purge_demo_and_simulated_data()?;
         info!(
@@ -108,6 +153,7 @@ async fn main() -> Result<()> {
                 vault: Some(engine.credential_vault.clone()),
                 catalog: Some(engine.catalog.clone()),
                 rule_engine: Some(engine.rule_engine.clone()),
+                fleet: Some(engine.fleet.clone()),
             },
             &shutdown_rx,
         )
@@ -165,6 +211,13 @@ async fn main() -> Result<()> {
                     tick_idx += 1;
                     if tick_idx.is_multiple_of(6) {
                         probe_engine.auto_detect_all_accounts().await;
+                    }
+                    if tick_idx.is_multiple_of(1080) {
+                        let db_maint = probe_engine.db.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            db_maint.maintain_opportunity_retention()
+                        })
+                        .await;
                     }
                     probe_engine.sync_live_exchange_balances().await;
                 }

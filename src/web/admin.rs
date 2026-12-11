@@ -52,11 +52,13 @@ pub fn resolve_token_session(
     engine: &ArbitrageEngine,
 ) -> Result<UserSession, (StatusCode, Json<serde_json::Value>)> {
     if let Some(expected_static) = expected_static_service_token() {
-        if provided_token == Some(expected_static.as_str()) {
+        if provided_token
+            .is_some_and(|tok| crate::security::constant_time_eq_str(tok, &expected_static))
+        {
             let now = chrono::Utc::now().timestamp_millis();
             return Ok(UserSession {
                 session_id: "sid-service-token".to_string(),
-                token: expected_static,
+                token: String::new(),
                 username: "service_automation".to_string(),
                 display_name: "Automation Service Token".to_string(),
                 role: UserRole::SuperAdmin,
@@ -102,6 +104,37 @@ pub fn require_mutation_session(
         ));
     }
     Ok(sess)
+}
+
+/// 校验调用方必须持有 `SuperAdmin`（系统超级管理员）会话权限，防止普通交易员或风控员越权修改网关/Webhook/用户体系。
+pub fn require_super_admin_session(
+    headers: &HeaderMap,
+    engine: &ArbitrageEngine,
+) -> Result<UserSession, (StatusCode, Json<serde_json::Value>)> {
+    let sess = require_mutation_session(headers, engine)?;
+    if !sess.role.can_manage_accounts_and_users() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "error": "RBAC Denied: only SuperAdmin may modify gateway endpoints, alert webhooks, or system accounts"
+            })),
+        ));
+    }
+    Ok(sess)
+}
+
+/// 当请求体中的告警渠道地址或机器人 Token 含前端回显的 `****` 掩码时，自动合并保留已存储的真实凭据。
+fn merge_alerts_masked_secrets(incoming: &mut AlertsConfig, existing: &AlertsConfig) {
+    if incoming.feishu_webhook_url.contains("****") {
+        incoming.feishu_webhook_url = existing.feishu_webhook_url.clone();
+    }
+    if incoming.slack_webhook_url.contains("****") {
+        incoming.slack_webhook_url = existing.slack_webhook_url.clone();
+    }
+    if incoming.telegram_bot_token.contains("****") {
+        incoming.telegram_bot_token = existing.telegram_bot_token.clone();
+    }
 }
 
 pub fn build_role_permissions_json(role: UserRole) -> serde_json::Value {
@@ -267,7 +300,7 @@ pub async fn update_exchanges_config(
     State(engine): State<ArbitrageEngine>,
     Json(payload): Json<UpdateExchangesPayload>,
 ) -> impl IntoResponse {
-    let sess = match require_mutation_session(&headers, &engine) {
+    let sess = match require_super_admin_session(&headers, &engine) {
         Ok(s) => s,
         Err(err) => return err.into_response(),
     };
@@ -416,17 +449,24 @@ pub async fn update_risk_config(
 pub async fn update_alerts_config(
     headers: HeaderMap,
     State(engine): State<ArbitrageEngine>,
-    Json(payload): Json<AlertsConfig>,
+    Json(mut payload): Json<AlertsConfig>,
 ) -> impl IntoResponse {
-    let sess = match require_mutation_session(&headers, &engine) {
+    let sess = match require_super_admin_session(&headers, &engine) {
         Ok(s) => s,
         Err(err) => return err.into_response(),
     };
+    let existing = engine.config_mgr.get().alerts;
+    merge_alerts_masked_secrets(&mut payload, &existing);
 
-    match engine.config_mgr.update_with(true, |cfg| {
-        cfg.alerts = payload;
-        Ok(())
-    }) {
+    match engine.config_mgr.update_with_note(
+        true,
+        &sess.username,
+        "Updated alert notification channels",
+        |cfg| {
+            cfg.alerts = payload;
+            Ok(())
+        },
+    ) {
         Ok((ver, updated)) => {
             engine.audit_store.record(
                 sess.username,
@@ -470,15 +510,17 @@ pub async fn send_test_alert(
     State(engine): State<ArbitrageEngine>,
     inline_payload: Option<Json<AlertsConfig>>,
 ) -> impl IntoResponse {
-    let sess = match require_mutation_session(&headers, &engine) {
+    let sess = match require_super_admin_session(&headers, &engine) {
         Ok(s) => s,
         Err(err) => return err.into_response(),
     };
 
+    let existing = engine.config_mgr.get().alerts;
     let target_cfg = match inline_payload {
         Some(Json(mut draft)) => {
+            merge_alerts_masked_secrets(&mut draft, &existing);
             draft.enabled = true;
-            let _ = engine.config_mgr.update_with_note(
+            if let Err(err) = engine.config_mgr.update_with_note(
                 true,
                 &sess.username,
                 "Saved alert channels during connectivity verification",
@@ -486,10 +528,16 @@ pub async fn send_test_alert(
                     cfg.alerts = draft.clone();
                     Ok(())
                 },
-            );
+            ) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": err.to_string() })),
+                )
+                    .into_response();
+            }
             draft
         }
-        None => engine.config_mgr.get().alerts,
+        None => existing,
     };
 
     match engine
@@ -966,11 +1014,18 @@ pub async fn clear_telemetry(
         .into_response()
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct ExportTicketQuery {
+    pub ticket: Option<String>,
+}
+
 pub async fn export_executions_csv(
     headers: HeaderMap,
+    Query(q): Query<ExportTicketQuery>,
     State(engine): State<ArbitrageEngine>,
 ) -> impl IntoResponse {
-    if let Err(err) = resolve_request_session(&headers, &engine) {
+    let tok = q.ticket.or_else(|| extract_provided_token(&headers));
+    if let Err(err) = resolve_token_session(tok.as_deref(), &engine) {
         return err.into_response();
     }
     let csv = engine.export_executions_csv();

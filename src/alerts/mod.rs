@@ -288,6 +288,8 @@ fn format_alert_message(alert: &SystemAlert) -> String {
 }
 
 async fn deliver_feishu_webhook(client: &Client, url: &str, text: &str) -> Result<(), String> {
+    crate::security::validate_webhook_url(url, "feishu")
+        .map_err(|e| format!("飞书 Webhook 安全校验未通过: {}", e))?;
     let resp = client
         .post(url)
         .json(&json!({
@@ -320,6 +322,8 @@ async fn deliver_feishu_webhook(client: &Client, url: &str, text: &str) -> Resul
 }
 
 async fn deliver_slack_webhook(client: &Client, url: &str, text: &str) -> Result<(), String> {
+    crate::security::validate_webhook_url(url, "slack")
+        .map_err(|e| format!("Slack Webhook 安全校验未通过: {}", e))?;
     let resp = client
         .post(url)
         .json(&json!({ "text": text }))

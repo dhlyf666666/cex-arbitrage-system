@@ -21,7 +21,7 @@ use crate::alerts::SystemAlert;
 use crate::config::{mask_database_url, DatabaseConfig, DatabaseDriver, SystemConfig};
 use crate::persistence::cloud_sql::{CloudSqlPool, DatabaseTableCounts};
 use crate::positions::HedgedPosition;
-use crate::types::ExecutionReport;
+use crate::types::{ArbitrageOpportunity, ExecutionReport};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditEntry {
@@ -172,6 +172,16 @@ impl LocalSqliteBackend {
                 updated_at_ms INTEGER NOT NULL,
                 payload_json TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS detected_opportunities (
+                opportunity_id TEXT PRIMARY KEY,
+                detected_at_ms INTEGER NOT NULL,
+                strategy TEXT NOT NULL,
+                route_key TEXT NOT NULL,
+                net_edge_bps TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_opp_ts ON detected_opportunities(detected_at_ms DESC);
             ",
         )?;
         Ok(())
@@ -205,6 +215,7 @@ impl LocalSqliteBackend {
             config_versions: count_of("config_versions"),
             executions: count_of("executions"),
             audit_logs: count_of("audit_logs"),
+            opportunities: count_of("detected_opportunities"),
         })
     }
 }
@@ -550,6 +561,22 @@ impl RelationalStore {
                                         entry.timestamp_ms,
                                         entry.category,
                                         entry.config_version as i64,
+                                        json_str
+                                    ],
+                                );
+                            }
+                        }
+                        WalPersistenceOp::Opportunity(opp) => {
+                            if let Ok(json_str) = serde_json::to_string(opp) {
+                                let _ = tx.execute(
+                                    "INSERT OR REPLACE INTO detected_opportunities (opportunity_id, detected_at_ms, strategy, route_key, net_edge_bps, payload_json)
+                                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                                    params![
+                                        opp.id.to_string(),
+                                        opp.detected_at_ms,
+                                        format!("{:?}", opp.strategy).to_lowercase(),
+                                        opp.route_key,
+                                        opp.net_edge_bps.to_string(),
                                         json_str
                                     ],
                                 );
@@ -1020,7 +1047,95 @@ impl RelationalStore {
         }
     }
 
-    /// 清空模拟盘历史成交、对冲仓位、系统告警、审计流水与历史配置快照（保留 RBAC 登录账号表）。
+    /// 持久化单条捕获的套利机会记录（支持 PostgreSQL / MySQL / SQLite）。
+    pub fn insert_opportunity(&self, opp: &ArbitrageOpportunity) -> Result<()> {
+        match self.clone_active() {
+            Ok(pool) => pool.insert_opportunity(opp),
+            Err(sq) => {
+                let json_str = serde_json::to_string(opp)?;
+                let guard = sq.conn.lock();
+                guard.execute(
+                    "INSERT OR REPLACE INTO detected_opportunities (opportunity_id, detected_at_ms, strategy, route_key, net_edge_bps, payload_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        opp.id.to_string(),
+                        opp.detected_at_ms,
+                        format!("{:?}", opp.strategy).to_lowercase(),
+                        opp.route_key,
+                        opp.net_edge_bps.to_string(),
+                        json_str,
+                    ],
+                )?;
+                Ok(())
+            }
+        }
+    }
+
+    /// 按检测时间倒序读取最近持久化的套利机会列表，用于进程重启后恢复实时监控快照。
+    pub fn load_recent_opportunities(&self, limit: usize) -> Result<Vec<ArbitrageOpportunity>> {
+        match self.clone_active() {
+            Ok(pool) => pool.load_recent_opportunities(limit),
+            Err(sq) => {
+                let guard = sq.conn.lock();
+                let mut stmt = guard.prepare(
+                    "SELECT payload_json FROM detected_opportunities ORDER BY detected_at_ms DESC LIMIT ?1",
+                )?;
+                let rows = stmt.query_map(params![limit as i64], |r| r.get::<_, String>(0))?;
+                Ok(rows
+                    .flatten()
+                    .filter_map(|s| serde_json::from_str::<ArbitrageOpportunity>(&s).ok())
+                    .collect())
+            }
+        }
+    }
+
+    /// 统计数据库中已持久化的套利机会累计条数。
+    pub fn count_opportunities(&self) -> Result<u64> {
+        match self.clone_active() {
+            Ok(pool) => pool.count_opportunities(),
+            Err(sq) => {
+                let guard = sq.conn.lock();
+                let total: i64 = guard
+                    .query_row("SELECT COUNT(*) FROM detected_opportunities", [], |r| {
+                        r.get(0)
+                    })
+                    .unwrap_or(0);
+                Ok(total.max(0) as u64)
+            }
+        }
+    }
+
+    /// 执行套利机会保留期维护：PostgreSQL 滚动预建新日分区并直接 `DROP` 14 天前旧分区，SQLite/MySQL 清理超期行。
+    pub fn maintain_opportunity_retention(&self) -> Result<usize> {
+        match self.clone_active() {
+            Ok(pool) => pool.maintain_opportunity_retention(),
+            Err(sq) => {
+                let cutoff_ms = Utc::now().timestamp_millis()
+                    - crate::persistence::cloud_sql::OPPORTUNITY_RETENTION_DAYS
+                        * crate::persistence::cloud_sql::MS_PER_UTC_DAY;
+                let guard = sq.conn.lock();
+                let removed = guard.execute(
+                    "DELETE FROM detected_opportunities WHERE detected_at_ms < ?1",
+                    params![cutoff_ms],
+                )?;
+                Ok(removed)
+            }
+        }
+    }
+
+    /// 清空已持久化的套利机会记录表。
+    pub fn clear_opportunities(&self) -> Result<()> {
+        match self.clone_active() {
+            Ok(pool) => pool.clear_opportunities(),
+            Err(sq) => {
+                let guard = sq.conn.lock();
+                guard.execute("DELETE FROM detected_opportunities", [])?;
+                Ok(())
+            }
+        }
+    }
+
+    /// 清空模拟盘历史成交、对冲仓位、套利机会、系统告警、审计流水与历史配置快照（保留 RBAC 登录账号表）。
     pub fn clear_runtime_history(&self) -> Result<()> {
         match self.clone_active() {
             Ok(pool) => pool.clear_runtime_history(),
@@ -1028,6 +1143,7 @@ impl RelationalStore {
                 let guard = sq.conn.lock();
                 guard.execute_batch(
                     "DELETE FROM executions;
+                     DELETE FROM detected_opportunities;
                      DELETE FROM hedged_positions;
                      DELETE FROM system_alerts;
                      DELETE FROM audit_logs;
@@ -1041,7 +1157,26 @@ impl RelationalStore {
 
 fn sanitize_system_config(mut cfg: SystemConfig) -> SystemConfig {
     cfg.database.url = cfg.database.masked_url();
+    cfg.alerts.feishu_webhook_url =
+        crate::security::mask_webhook_or_token(&cfg.alerts.feishu_webhook_url);
+    cfg.alerts.slack_webhook_url =
+        crate::security::mask_webhook_or_token(&cfg.alerts.slack_webhook_url);
+    cfg.alerts.telegram_bot_token =
+        crate::security::mask_webhook_or_token(&cfg.alerts.telegram_bot_token);
     cfg
+}
+
+/// 在从已脱敏的历史 TOML 快照回滚或导入时，若快照中的告警凭据为掩码占位符，则保留当前内存真实凭据。
+fn preserve_masked_alert_secrets(target: &mut SystemConfig, current: &SystemConfig) {
+    if target.alerts.feishu_webhook_url.contains("****") {
+        target.alerts.feishu_webhook_url = current.alerts.feishu_webhook_url.clone();
+    }
+    if target.alerts.slack_webhook_url.contains("****") {
+        target.alerts.slack_webhook_url = current.alerts.slack_webhook_url.clone();
+    }
+    if target.alerts.telegram_bot_token.contains("****") {
+        target.alerts.telegram_bot_token = current.alerts.telegram_bot_token.clone();
+    }
 }
 
 fn sanitized_toml_snapshot(cfg: &SystemConfig) -> String {
@@ -1194,6 +1329,20 @@ impl ConfigManager {
         {
             anyhow::bail!("strategy target_notional_usd values must be > 0");
         }
+        for ep in [
+            &cfg.exchanges.binance,
+            &cfg.exchanges.okx,
+            &cfg.exchanges.bybit,
+            &cfg.exchanges.astralx,
+            &cfg.exchanges.hotcoin,
+        ] {
+            crate::security::validate_outbound_exchange_url(&ep.spot_rest_url, false)?;
+            crate::security::validate_outbound_exchange_url(&ep.perp_rest_url, false)?;
+            crate::security::validate_outbound_exchange_url(&ep.spot_ws_url, true)?;
+            crate::security::validate_outbound_exchange_url(&ep.perp_ws_url, true)?;
+        }
+        crate::security::validate_webhook_url(&cfg.alerts.feishu_webhook_url, "feishu")?;
+        crate::security::validate_webhook_url(&cfg.alerts.slack_webhook_url, "slack")?;
         Ok(())
     }
 
@@ -1269,8 +1418,12 @@ impl ConfigManager {
 
         let mut parsed: SystemConfig =
             toml::from_str(&target_toml).context("failed to parse historical TOML snapshot")?;
-        // 数据库配置始终锁定为启动时由环境变量决定的配置，禁止随业务参数回滚变动
-        parsed.database = self.config.read().database.clone();
+        // 数据库配置始终锁定为启动时由环境变量决定的配置，且回滚不覆盖已脱敏的告警机器人密钥
+        {
+            let current = self.config.read();
+            parsed.database = current.database.clone();
+            preserve_masked_alert_secrets(&mut parsed, &current);
+        }
         Self::validate(&parsed)?;
 
         let next_ver = {
@@ -1294,8 +1447,12 @@ impl ConfigManager {
     pub fn import_toml(&self, raw_toml: &str, persist: bool) -> Result<(u64, SystemConfig)> {
         let mut parsed: SystemConfig =
             toml::from_str(raw_toml).context("invalid TOML configuration syntax")?;
-        // 数据库配置始终由进程环境变量控制，忽略导入 TOML 中的 database 字段
-        parsed.database = self.config.read().database.clone();
+        // 数据库配置始终由进程环境变量控制，且导入脱敏 TOML 时自动保留原告警密钥
+        {
+            let current = self.config.read();
+            parsed.database = current.database.clone();
+            preserve_masked_alert_secrets(&mut parsed, &current);
+        }
         Self::validate(&parsed)?;
         let next_ver = {
             let mut guard = self.config.write();
@@ -1321,7 +1478,13 @@ impl ConfigManager {
         disk_copy.database = DatabaseConfig::default();
         let encoded = toml::to_string_pretty(&disk_copy)?;
         fs::write(path, encoded)
-            .with_context(|| format!("failed to persist runtime config to {}", path.display()))
+            .with_context(|| format!("failed to persist runtime config to {}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
     }
 }
 
@@ -1329,6 +1492,7 @@ impl ConfigManager {
 pub enum WalPersistenceOp {
     Execution(Box<ExecutionReport>),
     Audit(AuditEntry),
+    Opportunity(Box<ArbitrageOpportunity>),
 }
 
 #[derive(Clone)]
@@ -1459,6 +1623,28 @@ impl AuditStore {
                 obs.record_db_error("insert_execution", err.to_string());
             } else {
                 warn!("Failed to persist execution to database: {}", err);
+            }
+        }
+    }
+
+    /// 将新捕获的去重套利机会入队异步 WAL 批量持久化；若后台 WAL 未启动或队列满则同步降级落盘。
+    pub fn persist_opportunity(&self, opp: &ArbitrageOpportunity) {
+        let writer_opt = self.async_wal.read().clone();
+        if let Some(writer) = writer_opt {
+            if let Err(WalPersistenceOp::Opportunity(fallback)) =
+                writer.try_enqueue(WalPersistenceOp::Opportunity(Box::new(opp.clone())))
+            {
+                if let Err(err) = self.db.insert_opportunity(&fallback) {
+                    if let Some(ref obs) = self.observability {
+                        obs.record_db_error("insert_opportunity_fallback", err.to_string());
+                    }
+                }
+            }
+        } else if let Err(err) = self.db.insert_opportunity(opp) {
+            if let Some(ref obs) = self.observability {
+                obs.record_db_error("insert_opportunity", err.to_string());
+            } else {
+                warn!("Failed to persist opportunity to database: {}", err);
             }
         }
     }

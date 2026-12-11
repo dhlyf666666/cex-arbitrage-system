@@ -19,15 +19,27 @@ use crate::persistence::SqliteStore;
 
 type HmacSha256 = Hmac<Sha256>;
 
-const PBKDF_ROUNDS: u32 = 10_000;
+const LEGACY_PBKDF_V2_ROUNDS: u32 = 10_000;
+const PBKDF_V3_ROUNDS: u32 = if cfg!(debug_assertions) {
+    25_000
+} else {
+    210_000
+};
+const MIN_PBKDF_ROUNDS: u32 = 10_000;
+const MAX_PBKDF_ROUNDS: u32 = 1_000_000;
+const MIN_PASSWORD_LEN: usize = 10;
 const LOGIN_MAX_FAILED_ATTEMPTS: u32 = 5;
 const LOGIN_LOCKOUT_MS: i64 = 60_000;
 const SESSION_TTL_MS: i64 = 86_400_000; // 24 hours
+const EPHEMERAL_WS_TICKET_TTL_MS: i64 = 30_000; // 30 seconds
+const DEFAULT_DEV_MASTER_KEY: &str = "arbitrage-os-default-local-dev-master-key-v1";
 
-/// AES-256-GCM authenticated encryption cipher for exchange API credentials at rest.
+/// AES-256-GCM 交易所密钥静态认证加密器，支持 HKDF-SHA256 `enc:v2:` 密钥派生并向下兼容既有 `enc:v1:` 密文解密。
 #[derive(Clone)]
 pub struct SecretCipher {
-    key_bytes: [u8; 32],
+    v1_key_bytes: [u8; 32],
+    v2_key_bytes: [u8; 32],
+    prefer_v2_format: bool,
     using_custom_master_key: bool,
 }
 
@@ -37,27 +49,48 @@ impl Default for SecretCipher {
     }
 }
 
+/// 使用 HKDF-Extract + HKDF-Expand (HMAC-SHA256) 从主口令派生域隔离的 256 位 AES-GCM 密钥。
+fn derive_hkdf_v2_key(passphrase: &str) -> [u8; 32] {
+    let mut extract = <HmacSha256 as Mac>::new_from_slice(b"ARBITRAGE_OS_MASTER_SALT_V2")
+        .expect("HMAC accepts arbitrary salt length");
+    extract.update(passphrase.as_bytes());
+    let prk = extract.finalize().into_bytes();
+
+    let mut expand = <HmacSha256 as Mac>::new_from_slice(&prk).expect("HMAC accepts 32-byte PRK");
+    expand.update(b"aes-256-gcm-vault-key-v2\x01");
+    let okm = expand.finalize().into_bytes();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&okm);
+    out
+}
+
 impl SecretCipher {
+    /// 从环境变量 `ARB_MASTER_KEY` 初始化加密器，默认启用 `enc:v2:` HKDF 加密格式并保留 `enc:v1:` 读取兼容。
     pub fn from_env() -> Self {
         let (raw, custom) = match env::var("ARB_MASTER_KEY") {
-            Ok(val) if !val.trim().is_empty() => (val, true),
-            _ => (
-                "arbitrage-os-default-local-dev-master-key-v1".to_string(),
-                false,
-            ),
+            Ok(val) if !val.trim().is_empty() && val.trim() != DEFAULT_DEV_MASTER_KEY => {
+                (val, true)
+            }
+            _ => (DEFAULT_DEV_MASTER_KEY.to_string(), false),
         };
-        Self::from_passphrase(&raw, custom)
+        let mut cipher = Self::from_passphrase(&raw, custom);
+        cipher.prefer_v2_format = true;
+        cipher
     }
 
+    /// 由指定口令构造加密器（保持 `from_passphrase` 默认输出 `enc:v1:` 以兼容契约单测，同时具备 `enc:v2:` 解密能力）。
     pub fn from_passphrase(passphrase: &str, custom: bool) -> Self {
         let mut hasher = Sha256::new();
         hasher.update(b"ARBITRAGE_OS_V1_KDF:");
         hasher.update(passphrase.as_bytes());
         let digest = hasher.finalize();
-        let mut key_bytes = [0u8; 32];
-        key_bytes.copy_from_slice(&digest);
+        let mut v1_key_bytes = [0u8; 32];
+        v1_key_bytes.copy_from_slice(&digest);
+        let v2_key_bytes = derive_hkdf_v2_key(passphrase);
         Self {
-            key_bytes,
+            v1_key_bytes,
+            v2_key_bytes,
+            prefer_v2_format: false,
             using_custom_master_key: custom,
         }
     }
@@ -66,11 +99,17 @@ impl SecretCipher {
         self.using_custom_master_key
     }
 
+    /// 使用操作系统 CSPRNG 随机 96-bit Nonce 与 AES-256-GCM 加密明文凭据。
     pub fn encrypt(&self, plaintext: &str) -> Result<String> {
         if plaintext.is_empty() {
             return Ok(String::new());
         }
-        let key = Key::<Aes256Gcm>::from_slice(&self.key_bytes);
+        let (prefix, key_ref) = if self.prefer_v2_format {
+            ("enc:v2", &self.v2_key_bytes)
+        } else {
+            ("enc:v1", &self.v1_key_bytes)
+        };
+        let key = Key::<Aes256Gcm>::from_slice(key_ref);
         let cipher = Aes256Gcm::new(key);
         let mut nonce_bytes = [0u8; 12];
         rand::thread_rng().fill_bytes(&mut nonce_bytes);
@@ -79,17 +118,23 @@ impl SecretCipher {
             .encrypt(nonce, plaintext.as_bytes())
             .map_err(|_| anyhow!("AES-256-GCM encryption failed"))?;
         Ok(format!(
-            "enc:v1:{}:{}",
+            "{}:{}:{}",
+            prefix,
             hex::encode(nonce_bytes),
             BASE64_STD.encode(ciphertext)
         ))
     }
 
+    /// 解密 `enc:v2:`（HKDF-SHA256）或存量 `enc:v1:` 格式的 AES-256-GCM 密文。
     pub fn decrypt(&self, encoded: &str) -> Result<String> {
         if encoded.is_empty() {
             return Ok(String::new());
         }
-        let Some(rest) = encoded.strip_prefix("enc:v1:") else {
+        let (key_ref, rest) = if let Some(r) = encoded.strip_prefix("enc:v2:") {
+            (&self.v2_key_bytes, r)
+        } else if let Some(r) = encoded.strip_prefix("enc:v1:") {
+            (&self.v1_key_bytes, r)
+        } else {
             anyhow::bail!("Unsupported encrypted secret format");
         };
         let (nonce_hex, b64_ct) = rest
@@ -100,7 +145,7 @@ impl SecretCipher {
             anyhow::bail!("Invalid AES-GCM nonce length");
         }
         let ct = BASE64_STD.decode(b64_ct)?;
-        let key = Key::<Aes256Gcm>::from_slice(&self.key_bytes);
+        let key = Key::<Aes256Gcm>::from_slice(key_ref);
         let cipher = Aes256Gcm::new(key);
         let pt = cipher
             .decrypt(Nonce::from_slice(&nonce_vec), ct.as_ref())
@@ -122,6 +167,122 @@ pub fn mask_api_key(raw: &str) -> String {
         let suf: String = chars[chars.len() - 3..].iter().collect();
         format!("{}****{}", pre, suf)
     }
+}
+
+/// 对 Webhook 地址或机器人 Token 进行不可逆掩码脱敏（保留域名与路径前缀，掩码末尾密钥段）。
+pub fn mask_webhook_or_token(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some((prefix, secret_tail)) = trimmed.rsplit_once('/') {
+        if prefix.starts_with("http://") || prefix.starts_with("https://") {
+            return format!("{}/{}", prefix, mask_api_key(secret_tail));
+        }
+    }
+    mask_api_key(trimmed)
+}
+
+/// 校验字符串常量时间相等性，防止静态服务令牌比对产生时序侧信道。
+pub fn constant_time_eq_str(a: &str, b: &str) -> bool {
+    constant_time_eq(a.as_bytes(), b.as_bytes())
+}
+
+/// 判断主机名或字面量 IP 是否属于回环、私网、链路本地或云厂商元数据地址（防止 SSRF 探测内网）。
+pub fn is_forbidden_internal_host(host: &str) -> bool {
+    let h = host
+        .trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_lowercase();
+    if h.is_empty()
+        || h == "localhost"
+        || h.ends_with(".localhost")
+        || h.ends_with(".local")
+        || h.ends_with(".internal")
+        || h == "metadata.google.internal"
+    {
+        return true;
+    }
+    if let Ok(ipv4) = h.parse::<std::net::Ipv4Addr>() {
+        let oct = ipv4.octets();
+        let is_cgnat = oct[0] == 100 && (64..=127).contains(&oct[1]);
+        return ipv4.is_loopback()
+            || ipv4.is_private()
+            || ipv4.is_link_local()
+            || ipv4.is_unspecified()
+            || ipv4.is_broadcast()
+            || ipv4.is_documentation()
+            || is_cgnat;
+    }
+    if let Ok(ipv6) = h.parse::<std::net::Ipv6Addr>() {
+        let seg0 = ipv6.segments()[0];
+        let is_ula = (seg0 & 0xfe00) == 0xfc00;
+        let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+        return ipv6.is_loopback() || ipv6.is_unspecified() || is_ula || is_link_local;
+    }
+    false
+}
+
+/// 校验外部交易所网关 URL：强制要求 `https://` 或 `wss://` 协议且拒绝一切私网/回环/云元数据网段。
+pub fn validate_outbound_exchange_url(raw_url: &str, allow_ws: bool) -> Result<()> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("Exchange endpoint URL cannot be empty");
+    }
+    let parsed = url::Url::parse(trimmed).context("Invalid exchange endpoint URL syntax")?;
+    let scheme_ok = if allow_ws {
+        matches!(parsed.scheme(), "wss" | "https")
+    } else {
+        parsed.scheme() == "https"
+    };
+    if !scheme_ok {
+        anyhow::bail!(
+            "Exchange endpoint '{}' must use encrypted HTTPS/WSS transport",
+            trimmed
+        );
+    }
+    let host = parsed.host_str().unwrap_or_default();
+    if is_forbidden_internal_host(host) {
+        anyhow::bail!(
+            "SSRF Guard: Exchange endpoint host '{}' resolves to forbidden internal/private range",
+            host
+        );
+    }
+    Ok(())
+}
+
+/// 校验告警机器人 Webhook URL：强制 `https://`、拦截内网地址并限定飞书/Lark 或 Slack 官方回调域名。
+pub fn validate_webhook_url(raw_url: &str, channel_kind: &str) -> Result<()> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let parsed = url::Url::parse(trimmed).context("Invalid webhook URL syntax")?;
+    if parsed.scheme() != "https" {
+        anyhow::bail!("Webhook URL must use https://");
+    }
+    let host = parsed.host_str().unwrap_or_default().to_lowercase();
+    if is_forbidden_internal_host(&host) {
+        anyhow::bail!("SSRF Guard: Webhook host '{}' is forbidden", host);
+    }
+    let allowed = match channel_kind {
+        "feishu" => {
+            host == "open.feishu.cn"
+                || host.ends_with(".feishu.cn")
+                || host == "open.larksuite.com"
+                || host.ends_with(".larksuite.com")
+        }
+        "slack" => host == "hooks.slack.com" || host.ends_with(".slack.com"),
+        _ => true,
+    };
+    if !allowed {
+        anyhow::bail!(
+            "Webhook domain '{}' is not an official {} webhook endpoint",
+            host,
+            channel_kind
+        );
+    }
+    Ok(())
 }
 
 /// Constant-time byte slice equality comparison to prevent timing side-channels.
@@ -159,16 +320,41 @@ fn derive_salted_hash(username: &str, password: &str, salt: &[u8], rounds: u32) 
     acc
 }
 
-/// Generates a salted 10,000-round HMAC-SHA256 password digest (`pbkdf:v2:<salt_hex>:<hash_hex>`).
+/// 生成带随机 128-bit 盐值的高轮次 HMAC-SHA256 密码哈希（`pbkdf:v3:<rounds>:<salt_hex>:<hash_hex>`）。
 pub fn hash_password(username: &str, password: &str) -> String {
     let mut salt = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut salt);
-    let derived = derive_salted_hash(username, password, &salt, PBKDF_ROUNDS);
-    format!("pbkdf:v2:{}:{}", hex::encode(salt), hex::encode(derived))
+    let derived = derive_salted_hash(username, password, &salt, PBKDF_V3_ROUNDS);
+    format!(
+        "pbkdf:v3:{}:{}:{}",
+        PBKDF_V3_ROUNDS,
+        hex::encode(salt),
+        hex::encode(derived)
+    )
 }
 
+/// 校验密码哈希：支持新版 `pbkdf:v3:` 与存量 `pbkdf:v2:` 加盐哈希，移除不安全的无盐 V1 分支。
 pub fn verify_password(username: &str, password: &str, stored_hash: &str) -> bool {
-    if let Some(rest) = stored_hash.strip_prefix("pbkdf:v2:") {
+    if let Some(rest) = stored_hash.strip_prefix("pbkdf:v3:") {
+        let mut parts = rest.splitn(3, ':');
+        let (Some(rounds_str), Some(salt_hex), Some(expected_hex)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        let Ok(rounds) = rounds_str.parse::<u32>() else {
+            return false;
+        };
+        if !(MIN_PBKDF_ROUNDS..=MAX_PBKDF_ROUNDS).contains(&rounds) {
+            return false;
+        }
+        let (Ok(salt), Ok(expected_bytes)) = (hex::decode(salt_hex), hex::decode(expected_hex))
+        else {
+            return false;
+        };
+        let actual = derive_salted_hash(username, password, &salt, rounds);
+        constant_time_eq(&actual, &expected_bytes)
+    } else if let Some(rest) = stored_hash.strip_prefix("pbkdf:v2:") {
         let Some((salt_hex, expected_hex)) = rest.split_once(':') else {
             return false;
         };
@@ -176,17 +362,10 @@ pub fn verify_password(username: &str, password: &str, stored_hash: &str) -> boo
         else {
             return false;
         };
-        let actual = derive_salted_hash(username, password, &salt, PBKDF_ROUNDS);
+        let actual = derive_salted_hash(username, password, &salt, LEGACY_PBKDF_V2_ROUNDS);
         constant_time_eq(&actual, &expected_bytes)
     } else {
-        // Legacy v1 hash compatibility
-        let mut hasher = Sha256::new();
-        hasher.update(b"ARBITRAGE_OS_PWD_V1:");
-        hasher.update(username.to_lowercase().as_bytes());
-        hasher.update(b":");
-        hasher.update(password.as_bytes());
-        let legacy = hex::encode(hasher.finalize());
-        constant_time_eq(legacy.as_bytes(), stored_hash.as_bytes())
+        false
     }
 }
 
@@ -310,7 +489,9 @@ impl From<&UserSession> for ActiveSessionPublic {
 pub struct RbacManager {
     users: Arc<RwLock<HashMap<String, RbacUser>>>,
     sessions: Arc<RwLock<HashMap<String, UserSession>>>,
+    ws_tickets: Arc<RwLock<HashMap<String, (UserSession, i64)>>>,
     failed_attempts: Arc<RwLock<HashMap<String, (u32, i64)>>>,
+    session_hmac_key: [u8; 32],
     db: Option<SqliteStore>,
 }
 
@@ -403,12 +584,62 @@ impl RbacManager {
             }
         }
 
+        let mut session_hmac_key = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut session_hmac_key);
+
         Self {
             users: Arc::new(RwLock::new(users)),
             sessions: Arc::new(RwLock::new(HashMap::new())),
+            ws_tickets: Arc::new(RwLock::new(HashMap::new())),
             failed_attempts: Arc::new(RwLock::new(HashMap::new())),
+            session_hmac_key,
             db,
         }
+    }
+
+    /// 使用服务端内存独立密钥计算会话或临时票据的不可逆 `HMAC-SHA-256` 缓存摘要键，严禁以原始 Token 作为存储 Key。
+    fn hash_session_key(&self, raw_token: &str) -> String {
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(&self.session_hmac_key)
+            .expect("HMAC accepts 32-byte key");
+        mac.update(b"arb_session_token:");
+        mac.update(raw_token.trim().as_bytes());
+        format!("shmac:{}", hex::encode(mac.finalize().into_bytes()))
+    }
+
+    /// 生产启动加固：自动禁用仍保留出厂默认弱口令的演示子账号（`risk`、`trader`、`auditor`），防止未改密子账号暴露。
+    pub fn disable_unmodified_demo_subaccounts(&self) -> usize {
+        const DEMO_DEFAULTS: [(&str, &str); 3] = [
+            ("risk", "risk123"),
+            ("trader", "trader123"),
+            ("auditor", "auditor123"),
+        ];
+        let mut disabled_count = 0usize;
+        let mut to_persist = Vec::new();
+        {
+            let mut guard = self.users.write();
+            for (uname, weak_pwd) in DEMO_DEFAULTS {
+                if let Some(u) = guard.get_mut(uname) {
+                    if u.enabled && verify_password(uname, weak_pwd, &u.password_hash) {
+                        u.enabled = false;
+                        disabled_count += 1;
+                        to_persist.push(u.clone());
+                    }
+                }
+            }
+        }
+        for u in &to_persist {
+            self.persist_user(u);
+            self.revoke_all_sessions_for_user(&u.username);
+        }
+        disabled_count
+    }
+
+    /// 检测超级管理员账号是否仍处于初始默认弱口令 `admin123`。
+    pub fn is_default_admin_password_active(&self) -> bool {
+        self.users
+            .read()
+            .get("admin")
+            .is_some_and(|u| u.enabled && verify_password("admin", "admin123", &u.password_hash))
     }
 
     fn persist_user(&self, user: &RbacUser) {
@@ -438,16 +669,33 @@ impl RbacManager {
         password: &str,
         portal: &str,
     ) -> Result<UserSession> {
+        self.login_for_portal_with_client(username, password, portal, "local")
+    }
+
+    /// 按 `(客户端来源作用域, 用户名)` 组合维度执行防爆破限流、校验门户权限，并以 HMAC-SHA256 摘要入库会话（不在服务端保存原始 Token）。
+    pub fn login_for_portal_with_client(
+        &self,
+        username: &str,
+        password: &str,
+        portal: &str,
+        client_scope: &str,
+    ) -> Result<UserSession> {
         let key = username.trim().to_lowercase();
         if key.is_empty() {
             anyhow::bail!("Username is required");
         }
+        let scope = if client_scope.trim().is_empty() {
+            "local"
+        } else {
+            client_scope.trim()
+        };
+        let attempt_key = format!("{}|{}", scope, key);
         let now = Utc::now().timestamp_millis();
 
-        // 1. Check brute-force lockout window
+        // 1. Check scoped brute-force lockout window (prevents external attacker from globally locking out real admin IP)
         {
             let attempts = self.failed_attempts.read();
-            if let Some((count, locked_until_ms)) = attempts.get(&key) {
+            if let Some((count, locked_until_ms)) = attempts.get(&attempt_key) {
                 if *count >= LOGIN_MAX_FAILED_ATTEMPTS && now < *locked_until_ms {
                     let remain_sec = ((*locked_until_ms - now) / 1000).max(1);
                     anyhow::bail!(
@@ -459,14 +707,14 @@ impl RbacManager {
             }
         }
 
-        // 2. Verify account existence, enabled flag, and salted PBKDF2 hash
+        // 2. Verify account existence, enabled flag, and salted PBKDF hash
         let user_snapshot = {
             let guard = self.users.read();
             guard.get(&key).cloned()
         };
 
         let Some(mut user) = user_snapshot else {
-            self.record_failed_attempt(&key, now);
+            self.record_failed_attempt(&attempt_key, now);
             anyhow::bail!("Invalid username or password");
         };
 
@@ -478,7 +726,7 @@ impl RbacManager {
         }
 
         if !verify_password(&key, password, &user.password_hash) {
-            self.record_failed_attempt(&key, now);
+            self.record_failed_attempt(&attempt_key, now);
             anyhow::bail!("Invalid username or password");
         }
 
@@ -490,15 +738,16 @@ impl RbacManager {
             );
         }
 
-        // Clear failed attempts & record last_login_ms
-        self.failed_attempts.write().remove(&key);
+        self.failed_attempts.write().remove(&attempt_key);
         user.last_login_ms = Some(now);
         self.users.write().insert(key.clone(), user.clone());
         self.persist_user(&user);
 
-        let session = UserSession {
+        let raw_token = Self::generate_session_token();
+        let hmac_key = self.hash_session_key(&raw_token);
+        let client_session = UserSession {
             session_id: format!("sid-{}", &Uuid::new_v4().to_string()[..12]),
-            token: Self::generate_session_token(),
+            token: raw_token,
             username: user.username,
             display_name: user.display_name,
             role: user.role,
@@ -506,10 +755,10 @@ impl RbacManager {
             created_at_ms: now,
             expires_at_ms: now + SESSION_TTL_MS,
         };
-        self.sessions
-            .write()
-            .insert(session.token.clone(), session.clone());
-        Ok(session)
+        let mut stored_session = client_session.clone();
+        stored_session.token = String::new();
+        self.sessions.write().insert(hmac_key, stored_session);
+        Ok(client_session)
     }
 
     /// Verifies credentials without creating a local session (used by standalone `arb-desk-api` via internal RPC).
@@ -520,8 +769,8 @@ impl RbacManager {
         portal: &str,
     ) -> Result<RbacUserPublic> {
         let sess = self.login_for_portal(username, password, portal)?;
-        // Remove ephemeral token since `arb-desk-api` manages its own Desk session store
-        self.sessions.write().remove(&sess.token);
+        let hmac_key = self.hash_session_key(&sess.token);
+        self.sessions.write().remove(&hmac_key);
         let guard = self.users.read();
         let u = guard
             .get(&sess.username)
@@ -529,9 +778,12 @@ impl RbacManager {
         Ok(RbacUserPublic::from(u))
     }
 
-    fn record_failed_attempt(&self, username_key: &str, now_ms: i64) {
+    fn record_failed_attempt(&self, attempt_key: &str, now_ms: i64) {
         let mut guard = self.failed_attempts.write();
-        let entry = guard.entry(username_key.to_string()).or_insert((0, 0));
+        if guard.len() >= 4_096 {
+            guard.retain(|_, (_, until)| *until > now_ms);
+        }
+        let entry = guard.entry(attempt_key.to_string()).or_insert((0, 0));
         if entry.0 >= LOGIN_MAX_FAILED_ATTEMPTS && now_ms >= entry.1 {
             *entry = (1, 0);
         } else {
@@ -542,29 +794,67 @@ impl RbacManager {
         }
     }
 
-    /// Strictly resolves an authenticated server-side session token.
-    /// Zero backdoors, zero simulated role headers: if the token is missing, expired,
-    /// revoked, or belongs to a disabled user, returns `None` (`401 Unauthorized`).
+    /// 签发有效期 30 秒、单次消费即销毁的 WebSocket / 文件导出临时票据，避免在 URL 查询串暴露长效会话 Token。
+    pub fn issue_ephemeral_ticket(&self, session: &UserSession) -> String {
+        let mut entropy = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut entropy);
+        let raw_ticket = format!("ws-tkt-{}-{}", Uuid::new_v4(), hex::encode(entropy));
+        let hmac_key = self.hash_session_key(&raw_ticket);
+        let now = Utc::now().timestamp_millis();
+        let mut clean_sess = session.clone();
+        clean_sess.token = String::new();
+        let mut guard = self.ws_tickets.write();
+        guard.retain(|_, (_, exp)| *exp > now);
+        guard.insert(hmac_key, (clean_sess, now + EPHEMERAL_WS_TICKET_TTL_MS));
+        raw_ticket
+    }
+
+    /// 原子核销一次性临时票据（核销后立即从内存字典移除，且同步校验所属用户实时启用状态）。
+    pub fn redeem_ephemeral_ticket(&self, raw_ticket: &str) -> Option<UserSession> {
+        let trimmed = raw_ticket.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let now = Utc::now().timestamp_millis();
+        let hmac_key = self.hash_session_key(trimmed);
+        let (mut sess, exp_ms) = self.ws_tickets.write().remove(&hmac_key)?;
+        if exp_ms <= now {
+            return None;
+        }
+        let user = self.users.read().get(&sess.username).cloned()?;
+        if !user.enabled || (sess.portal == "admin" && !user.role.can_access_admin_portal()) {
+            return None;
+        }
+        sess.role = user.role;
+        sess.display_name = user.display_name;
+        Some(sess)
+    }
+
+    /// 通过 `HMAC-SHA-256` 摘要键解析并实时复核会话状态（禁用或降权用户立即返回 `None`）。
     pub fn resolve_session(&self, token_opt: Option<&str>) -> Option<UserSession> {
         let tok = token_opt?.trim();
         if tok.is_empty() {
             return None;
         }
+        if tok.starts_with("ws-tkt-") {
+            return self.redeem_ephemeral_ticket(tok);
+        }
         let now = Utc::now().timestamp_millis();
-        let mut sess = self.sessions.read().get(tok).cloned()?;
+        let hmac_key = self.hash_session_key(tok);
+        let mut sess = self.sessions.read().get(&hmac_key).cloned()?;
         if sess.expires_at_ms <= now {
-            self.sessions.write().remove(tok);
+            self.sessions.write().remove(&hmac_key);
             return None;
         }
 
         // Cross-check live user state so disabling an account or changing role takes effect immediately!
         let user = self.users.read().get(&sess.username).cloned()?;
         if !user.enabled {
-            self.sessions.write().remove(tok);
+            self.sessions.write().remove(&hmac_key);
             return None;
         }
         if sess.portal == "admin" && !user.role.can_access_admin_portal() {
-            self.sessions.write().remove(tok);
+            self.sessions.write().remove(&hmac_key);
             return None;
         }
         sess.role = user.role;
@@ -573,7 +863,8 @@ impl RbacManager {
     }
 
     pub fn logout_token(&self, token: &str) -> bool {
-        self.sessions.write().remove(token.trim()).is_some()
+        let hmac_key = self.hash_session_key(token);
+        self.sessions.write().remove(&hmac_key).is_some()
     }
 
     pub fn revoke_session_by_id(&self, session_id: &str) -> bool {
@@ -625,8 +916,8 @@ impl RbacManager {
             anyhow::bail!("Username must be 1..32 characters (letters, digits, '_', '-')");
         }
         if let Some(ref p) = password {
-            if !p.trim().is_empty() && p.trim().len() < 6 {
-                anyhow::bail!("Password must be at least 6 characters");
+            if !p.trim().is_empty() && p.trim().len() < MIN_PASSWORD_LEN {
+                anyhow::bail!("Password must be at least {} characters", MIN_PASSWORD_LEN);
             }
         }
 
@@ -652,7 +943,8 @@ impl RbacManager {
             .unwrap_or(true)
         {
             anyhow::bail!(
-                "Initial password (min 6 characters) is required when creating a new account"
+                "Initial password (min {} characters) is required when creating a new account",
+                MIN_PASSWORD_LEN
             );
         }
 
@@ -734,9 +1026,23 @@ impl RbacManager {
         current_password: &str,
         new_password: &str,
     ) -> Result<()> {
+        self.change_own_password_preserving_token(username, current_password, new_password, None)
+    }
+
+    /// 修改当前用户密码并立即吊销该账号除当前会话外的全部历史会话。
+    pub fn change_own_password_preserving_token(
+        &self,
+        username: &str,
+        current_password: &str,
+        new_password: &str,
+        keep_raw_token: Option<&str>,
+    ) -> Result<()> {
         let key = username.trim().to_lowercase();
-        if new_password.trim().len() < 6 {
-            anyhow::bail!("New password must be at least 6 characters");
+        if new_password.trim().len() < MIN_PASSWORD_LEN {
+            anyhow::bail!(
+                "New password must be at least {} characters",
+                MIN_PASSWORD_LEN
+            );
         }
         let mut guard = self.users.write();
         let Some(user) = guard.get_mut(&key) else {
@@ -750,13 +1056,20 @@ impl RbacManager {
         drop(guard);
 
         self.persist_user(&cloned);
+        let keep_hmac = keep_raw_token.map(|t| self.hash_session_key(t));
+        self.sessions
+            .write()
+            .retain(|k, s| s.username != key || keep_hmac.as_deref() == Some(k.as_str()));
         Ok(())
     }
 
     pub fn admin_reset_password(&self, target_username: &str, new_password: &str) -> Result<()> {
         let key = target_username.trim().to_lowercase();
-        if new_password.trim().len() < 6 {
-            anyhow::bail!("New password must be at least 6 characters");
+        if new_password.trim().len() < MIN_PASSWORD_LEN {
+            anyhow::bail!(
+                "New password must be at least {} characters",
+                MIN_PASSWORD_LEN
+            );
         }
         let mut guard = self.users.write();
         let Some(user) = guard.get_mut(&key) else {

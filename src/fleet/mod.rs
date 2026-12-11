@@ -27,7 +27,25 @@ use crate::types::{
 };
 
 pub const CLUSTER_TOKEN_HEADER: &str = "x-cluster-node-token";
+pub const CLUSTER_TIMESTAMP_HEADER: &str = "x-cluster-timestamp";
+pub const CLUSTER_SIGNATURE_HEADER: &str = "x-cluster-signature";
 const DEFAULT_DEV_CLUSTER_SECRET: &str = "arb-cluster-hmac-v3-default";
+const CLUSTER_HMAC_REPLAY_WINDOW_MS: i64 = 30_000;
+
+/// 计算集群内部 RPC 请求的防重放 `HMAC-SHA-256(secret, "{timestamp_ms}:{method}:{path}")` 十六进制签名。
+pub fn compute_cluster_rpc_hmac(
+    secret: &str,
+    timestamp_ms: i64,
+    method: &str,
+    path: &str,
+) -> String {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret.as_bytes())
+        .expect("HMAC accepts arbitrary secret length");
+    mac.update(format!("{}:{}:{}", timestamp_ms, method.to_uppercase(), path).as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -100,10 +118,38 @@ impl ClusterFleetCoordinator {
         &self.cluster_secret
     }
 
+    /// 检测当前集群密钥是否仍处于本地开发默认回退值。
+    pub fn is_using_default_cluster_secret(&self) -> bool {
+        self.cluster_secret == DEFAULT_DEV_CLUSTER_SECRET
+    }
+
     pub fn verify_node_token(&self, token: Option<&str>) -> bool {
         token
             .map(|t| constant_time_eq(t.as_bytes(), self.cluster_secret.as_bytes()))
             .unwrap_or(false)
+    }
+
+    /// 校验集群内部 RPC 鉴权：若携带 `X-Cluster-Signature` 则强制校验 `±30s` 时间窗与防重放 HMAC，否则向下兼容常量时间节点令牌校验。
+    pub fn verify_internal_rpc(
+        &self,
+        token: Option<&str>,
+        timestamp_str: Option<&str>,
+        signature_hex: Option<&str>,
+        method: &str,
+        path: &str,
+    ) -> bool {
+        if let (Some(ts_raw), Some(sig)) = (timestamp_str, signature_hex) {
+            let Ok(ts_ms) = ts_raw.trim().parse::<i64>() else {
+                return false;
+            };
+            let now_ms = Utc::now().timestamp_millis();
+            if (now_ms - ts_ms).abs() > CLUSTER_HMAC_REPLAY_WINDOW_MS {
+                return false;
+            }
+            let expected = compute_cluster_rpc_hmac(&self.cluster_secret, ts_ms, method, path);
+            return constant_time_eq(sig.trim().as_bytes(), expected.as_bytes());
+        }
+        self.verify_node_token(token)
     }
 
     pub fn set_api_origins(&self, admin_origin: String, desk_origin: String) {
@@ -117,6 +163,14 @@ impl ClusterFleetCoordinator {
 
     pub fn is_cluster_paused(&self) -> bool {
         self.cluster_paused.load(Ordering::Relaxed)
+    }
+
+    /// 判断当前集群是否存在支持指定交易所的在线 `arb-worker` 执行节点。
+    pub fn has_online_worker_for_exchange(&self, ex: ExchangeId) -> bool {
+        self.nodes.iter().any(|entry| {
+            entry.value().status == WorkerNodeStatus::Online
+                && Self::worker_supports_exchange(entry.value(), ex)
+        })
     }
 
     pub fn enqueue_sim_scenario(&self, scenario: &str) {
@@ -662,15 +716,45 @@ impl ClusterFleetCoordinator {
             .into_iter()
             .filter(|ex| Self::worker_supports_exchange(&node, *ex))
             .collect();
-        let (binance_key, binance_secret, _) =
-            self.resolve_exchange_creds(ExchangeId::Binance, engine);
-        let (okx_key, okx_secret, okx_passphrase) =
-            self.resolve_exchange_creds(ExchangeId::Okx, engine);
-        let (bybit_key, bybit_secret, _) = self.resolve_exchange_creds(ExchangeId::Bybit, engine);
-        let (astralx_key, astralx_secret, _) =
-            self.resolve_exchange_creds(ExchangeId::Astralx, engine);
-        let (hotcoin_key, hotcoin_secret, _) =
-            self.resolve_exchange_creds(ExchangeId::Hotcoin, engine);
+        let drain_requested = matches!(
+            node.status,
+            WorkerNodeStatus::Draining | WorkerNodeStatus::Drained
+        );
+        let (leased_feed_exchanges, leased_live_exchanges) = Self::collect_worker_leased_exchanges(
+            &assigned_leases,
+            cfg.execution_mode,
+            drain_requested,
+        );
+        let (binance_key, binance_secret, _) = self.resolve_scoped_creds(
+            ExchangeId::Binance,
+            &leased_feed_exchanges,
+            &leased_live_exchanges,
+            engine,
+        );
+        let (okx_key, okx_secret, okx_passphrase) = self.resolve_scoped_creds(
+            ExchangeId::Okx,
+            &leased_feed_exchanges,
+            &leased_live_exchanges,
+            engine,
+        );
+        let (bybit_key, bybit_secret, _) = self.resolve_scoped_creds(
+            ExchangeId::Bybit,
+            &leased_feed_exchanges,
+            &leased_live_exchanges,
+            engine,
+        );
+        let (astralx_key, astralx_secret, _) = self.resolve_scoped_creds(
+            ExchangeId::Astralx,
+            &leased_feed_exchanges,
+            &leased_live_exchanges,
+            engine,
+        );
+        let (hotcoin_key, hotcoin_secret, _) = self.resolve_scoped_creds(
+            ExchangeId::Hotcoin,
+            &leased_feed_exchanges,
+            &leased_live_exchanges,
+            engine,
+        );
 
         let all_insts = engine.rule_engine.list_instances();
         let enable_maker_taker = all_insts
@@ -734,15 +818,59 @@ impl ClusterFleetCoordinator {
             config_version: engine.config_mgr.version(),
             node_lease_epoch: node.lease_epoch,
             lease_expires_at_ms: node.lease_expires_at_ms,
-            drain_requested: matches!(
-                node.status,
-                WorkerNodeStatus::Draining | WorkerNodeStatus::Drained
-            ),
+            drain_requested,
             risk_quota: node.risk_quota,
             assigned_leases,
             pending_sim_scenarios,
             runtime_config: Some(runtime_config),
         })
+    }
+
+    /// 汇总目标工作节点当前活跃租约所涉及的行情订阅交易所集合与实盘交易授权交易所集合（最小权限原则）。
+    fn collect_worker_leased_exchanges(
+        leases: &[StrategyAssignmentLease],
+        exec_mode: ExecutionMode,
+        drain_requested: bool,
+    ) -> (HashSet<ExchangeId>, HashSet<ExchangeId>) {
+        let mut feed_set = HashSet::new();
+        let mut live_set = HashSet::new();
+        if drain_requested {
+            return (feed_set, live_set);
+        }
+        for lease in leases.iter().filter(|l| l.enabled) {
+            let is_live_lease = exec_mode == ExecutionMode::Live
+                && matches!(lease.stage_key.as_str(), "canary_live" | "production_live");
+            for ex in lease
+                .allowed_exchanges
+                .iter()
+                .chain(lease.target_exchanges.iter())
+                .chain(lease.primary_exchange.iter())
+            {
+                feed_set.insert(*ex);
+                if is_live_lease {
+                    live_set.insert(*ex);
+                }
+            }
+        }
+        (feed_set, live_set)
+    }
+
+    /// 按工作节点活跃租约最小权限裁剪交易所密钥：仅向持有实盘租约的交易所下发私钥（AstralX 行情鉴权在持有该所租约时仅下发只读/单 Key）。
+    fn resolve_scoped_creds(
+        &self,
+        ex: ExchangeId,
+        leased_feed: &HashSet<ExchangeId>,
+        leased_live: &HashSet<ExchangeId>,
+        engine: &ArbitrageEngine,
+    ) -> (Option<String>, Option<String>, Option<String>) {
+        if leased_live.contains(&ex) {
+            return self.resolve_exchange_creds(ex, engine);
+        }
+        if ex == ExchangeId::Astralx && leased_feed.contains(&ExchangeId::Astralx) {
+            let (key, _, _) = self.resolve_exchange_creds(ExchangeId::Astralx, engine);
+            return (key, None, None);
+        }
+        (None, None, None)
     }
 
     pub fn register_worker(

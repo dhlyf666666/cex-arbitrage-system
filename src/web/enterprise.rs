@@ -21,8 +21,32 @@ use crate::subscription::SubscriptionGovernorConfig;
 use crate::types::{ExchangeId, InstrumentType};
 use crate::web::admin::{
     build_role_permissions_json, extract_provided_token, require_mutation_session,
-    resolve_request_session,
+    require_super_admin_session, resolve_request_session,
 };
+
+const BENCHMARK_MAX_PAIRS: usize = 2_000;
+const BENCHMARK_MAX_STRATEGIES: usize = 250;
+const BENCHMARK_MAX_SHARDS: usize = 32;
+const BENCHMARK_MAX_BURST_TICKS: u64 = 250_000;
+
+/// 从反向代理请求头提取客户端来源 IP 作用域，用于将登录防爆破锁定隔离在 `(IP, username)` 维度。
+fn extract_client_ip_scope(headers: &HeaderMap) -> String {
+    if let Some(real_ip) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+        let trimmed = real_ip.trim();
+        if !trimmed.is_empty() {
+            return trimmed.chars().take(64).collect();
+        }
+    }
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        if let Some(first) = xff.split(',').next() {
+            let trimmed = first.trim();
+            if !trimmed.is_empty() {
+                return trimmed.chars().take(64).collect();
+            }
+        }
+    }
+    "local".to_string()
+}
 
 // --- 1. Enterprise RBAC Login, Logout, Password Lifecycle & User/Session Governance ---
 
@@ -33,13 +57,17 @@ pub struct LoginRequest {
 }
 
 pub async fn api_login(
+    headers: HeaderMap,
     State(engine): State<ArbitrageEngine>,
     Json(req): Json<LoginRequest>,
 ) -> impl IntoResponse {
-    match engine
-        .rbac
-        .login_for_portal(&req.username, &req.password, "admin")
-    {
+    let client_scope = extract_client_ip_scope(&headers);
+    match engine.rbac.login_for_portal_with_client(
+        &req.username,
+        &req.password,
+        "admin",
+        &client_scope,
+    ) {
         Ok(session) => {
             engine.audit_store.record(
                 session.username.clone(),
@@ -117,16 +145,19 @@ pub async fn api_change_password(
         Ok(s) => s,
         Err(err) => return err.into_response(),
     };
-    match engine
-        .rbac
-        .change_own_password(&sess.username, &req.current_password, &req.new_password)
-    {
+    let caller_tok = extract_provided_token(&headers);
+    match engine.rbac.change_own_password_preserving_token(
+        &sess.username,
+        &req.current_password,
+        &req.new_password,
+        caller_tok.as_deref(),
+    ) {
         Ok(()) => {
             engine.audit_store.record(
                 sess.username,
                 "security",
                 "change_password",
-                "Changed account password",
+                "Changed account password and revoked other active sessions",
                 engine.config_mgr.version(),
             );
             (
@@ -143,12 +174,41 @@ pub async fn api_change_password(
     }
 }
 
+/// 签发有效期 30 秒、单次核销的临时 WebSocket / 文件下载票据，消除在 URL 查询参数中暴露长效会话令牌的风险。
+pub async fn issue_ws_ticket(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    let sess = match resolve_request_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    let ticket = engine.rbac.issue_ephemeral_ticket(&sess);
+    Json(json!({
+        "ok": true,
+        "ticket": ticket,
+        "expires_in_secs": 30
+    }))
+    .into_response()
+}
+
 pub async fn get_rbac_users(
     headers: HeaderMap,
     State(engine): State<ArbitrageEngine>,
 ) -> impl IntoResponse {
-    if let Err(err) = resolve_request_session(&headers, &engine) {
-        return err.into_response();
+    let sess = match resolve_request_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    if !sess.role.can_manage_accounts_and_users() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "error": "RBAC Denied: only SuperAdmin may inspect system operator accounts"
+            })),
+        )
+            .into_response();
     }
     Json(json!({
         "ok": true,
@@ -1575,7 +1635,35 @@ pub async fn rollback_config_version(
 
 // --- 10. Prometheus /metrics OpenMetrics Exporter ---
 
-pub async fn prometheus_metrics(State(engine): State<ArbitrageEngine>) -> impl IntoResponse {
+/// 判断来自公网反向代理（携带 `X-Forwarded-For`）的监控请求是否已携带有效会话或内部集群令牌；本机直连探针保持免配置兼容。
+fn is_public_observability_authorized(headers: &HeaderMap, engine: &ArbitrageEngine) -> bool {
+    let from_external_proxy =
+        headers.contains_key("x-forwarded-for") || headers.contains_key("x-real-ip");
+    let force_auth = std::env::var("ARB_PROTECT_PUBLIC_METRICS")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if !from_external_proxy && !force_auth {
+        return true;
+    }
+    resolve_request_session(headers, engine).is_ok()
+        || engine.fleet.verify_node_token(
+            headers
+                .get(crate::fleet::CLUSTER_TOKEN_HEADER)
+                .and_then(|v| v.to_str().ok()),
+        )
+}
+
+pub async fn prometheus_metrics(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    if !is_public_observability_authorized(&headers, &engine) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "Authentication required for external metrics access" })),
+        )
+            .into_response();
+    }
     (
         [(
             header::CONTENT_TYPE,
@@ -1583,13 +1671,22 @@ pub async fn prometheus_metrics(State(engine): State<ArbitrageEngine>) -> impl I
         )],
         engine.export_prometheus_metrics(),
     )
+        .into_response()
 }
 
-/// 公开健康自检接口（不暴露任何密钥或账号信息），便于外部探针、运维脚本或终端一键诊断运行异常。
+/// 健康自检接口：本机探针直接放行，经外网反向代理访问时要求携带有效会话或集群令牌以防主机细节泄露。
 pub async fn get_runtime_diagnostics_public(
+    headers: HeaderMap,
     State(engine): State<ArbitrageEngine>,
 ) -> impl IntoResponse {
-    Json(engine.collect_runtime_diagnostics())
+    if !is_public_observability_authorized(&headers, &engine) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "Authentication required for external diagnostics access" })),
+        )
+            .into_response();
+    }
+    Json(engine.collect_runtime_diagnostics()).into_response()
 }
 
 /// 管理端认证版全链路运行诊断报告接口，返回包含告警与组件建议的完整自检快照。
@@ -1699,10 +1796,20 @@ pub async fn trigger_sandbox_fault_drill(
     State(engine): State<ArbitrageEngine>,
     Json(req): Json<FaultDrillRequest>,
 ) -> impl IntoResponse {
-    let sess = match require_mutation_session(&headers, &engine) {
+    let sess = match require_super_admin_session(&headers, &engine) {
         Ok(s) => s,
         Err(err) => return err.into_response(),
     };
+    if engine.config_mgr.get().execution_mode == crate::config::ExecutionMode::Live {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "Safety Guard: sandbox panic drills are prohibited while execution_mode is 'live'"
+            })),
+        )
+            .into_response();
+    }
     let label = match req.strategy_id.as_str() {
         "core-spatial" => "Cross-CEX Spatial Engine",
         "core-funding" => "Spot-Perp Funding Engine",
@@ -1774,16 +1881,16 @@ pub async fn run_cluster_stress_benchmark(
     State(engine): State<ArbitrageEngine>,
     Json(req): Json<StressBenchmarkRequest>,
 ) -> impl IntoResponse {
-    let sess = match require_mutation_session(&headers, &engine) {
+    let sess = match require_super_admin_session(&headers, &engine) {
         Ok(s) => s,
         Err(err) => return err.into_response(),
     };
 
     let report = engine.cluster.run_high_scale_stress_benchmark(
-        req.num_pairs,
-        req.num_strategies,
-        req.num_shards,
-        req.burst_ticks,
+        req.num_pairs.clamp(1, BENCHMARK_MAX_PAIRS),
+        req.num_strategies.clamp(1, BENCHMARK_MAX_STRATEGIES),
+        req.num_shards.clamp(1, BENCHMARK_MAX_SHARDS),
+        req.burst_ticks.clamp(100, BENCHMARK_MAX_BURST_TICKS),
     );
     engine.cluster.set_last_benchmark(report.clone());
     engine.audit_store.record(
@@ -1813,11 +1920,22 @@ pub async fn run_cluster_stress_benchmark(
 
 // --- 12. v3.0 Distributed Control-Plane & Autonomous Worker Fleet Scheduling APIs ---
 
-fn verify_internal_cluster_token(headers: &HeaderMap, engine: &ArbitrageEngine) -> bool {
+fn verify_internal_cluster_rpc(
+    headers: &HeaderMap,
+    engine: &ArbitrageEngine,
+    method: &str,
+    path: &str,
+) -> bool {
     let tok = headers
         .get(crate::fleet::CLUSTER_TOKEN_HEADER)
         .and_then(|v| v.to_str().ok());
-    engine.fleet.verify_node_token(tok)
+    let ts = headers
+        .get(crate::fleet::CLUSTER_TIMESTAMP_HEADER)
+        .and_then(|v| v.to_str().ok());
+    let sig = headers
+        .get(crate::fleet::CLUSTER_SIGNATURE_HEADER)
+        .and_then(|v| v.to_str().ok());
+    engine.fleet.verify_internal_rpc(tok, ts, sig, method, path)
 }
 
 pub async fn get_admin_fleet(
@@ -2012,7 +2130,12 @@ pub async fn internal_worker_register(
     State(engine): State<ArbitrageEngine>,
     Json(req): Json<crate::types::WorkerRegisterRequest>,
 ) -> impl IntoResponse {
-    if !verify_internal_cluster_token(&headers, &engine) {
+    if !verify_internal_cluster_rpc(
+        &headers,
+        &engine,
+        "POST",
+        "/api/v1/cluster/internal/register",
+    ) {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "ok": false, "error": "Invalid or missing X-Cluster-Node-Token" })),
@@ -2037,7 +2160,12 @@ pub async fn internal_worker_heartbeat(
     State(engine): State<ArbitrageEngine>,
     Json(req): Json<crate::types::WorkerHeartbeatRequest>,
 ) -> impl IntoResponse {
-    if !verify_internal_cluster_token(&headers, &engine) {
+    if !verify_internal_cluster_rpc(
+        &headers,
+        &engine,
+        "POST",
+        "/api/v1/cluster/internal/heartbeat",
+    ) {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "ok": false, "error": "Invalid or missing X-Cluster-Node-Token" })),
@@ -2054,22 +2182,44 @@ pub async fn internal_worker_heartbeat(
     }
 }
 
+/// 工作节点遥测上报扩展信封：兼容旧版 `WorkerTelemetryPushRequest`，并附带工作节点直连交易所的精简盘口与资金费率镜像。
+#[derive(Debug, Deserialize)]
+pub struct WorkerTelemetryEnvelope {
+    #[serde(flatten)]
+    pub base: crate::types::WorkerTelemetryPushRequest,
+    #[serde(default)]
+    pub venue_books: Vec<crate::types::OrderBookSnapshot>,
+    #[serde(default)]
+    pub venue_funding: Vec<crate::types::FundingRateTick>,
+}
+
 pub async fn internal_worker_telemetry(
     headers: HeaderMap,
     State(engine): State<ArbitrageEngine>,
-    Json(req): Json<crate::types::WorkerTelemetryPushRequest>,
+    Json(envelope): Json<WorkerTelemetryEnvelope>,
 ) -> impl IntoResponse {
-    if !verify_internal_cluster_token(&headers, &engine) {
+    if !verify_internal_cluster_rpc(
+        &headers,
+        &engine,
+        "POST",
+        "/api/v1/cluster/internal/telemetry",
+    ) {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "ok": false, "error": "Invalid or missing X-Cluster-Node-Token" })),
         )
             .into_response();
     }
-    let ack = engine.fleet.ingest_worker_telemetry(req, &engine);
+    let ack = engine.fleet.ingest_worker_telemetry(envelope.base, &engine);
     if ack.stale_lease_fenced {
         (StatusCode::CONFLICT, Json(ack)).into_response()
     } else {
+        for book in envelope.venue_books {
+            engine.store.update_book(book);
+        }
+        for tick in envelope.venue_funding {
+            engine.store.update_funding(tick);
+        }
         (StatusCode::OK, Json(ack)).into_response()
     }
 }
@@ -2091,7 +2241,12 @@ pub async fn internal_desk_auth_verify(
     State(engine): State<ArbitrageEngine>,
     Json(req): Json<LoginRequest>,
 ) -> impl IntoResponse {
-    if !verify_internal_cluster_token(&headers, &engine) {
+    if !verify_internal_cluster_rpc(
+        &headers,
+        &engine,
+        "POST",
+        "/api/v1/cluster/internal/auth-verify",
+    ) {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "ok": false, "error": "Invalid or missing X-Cluster-Node-Token" })),
@@ -2127,7 +2282,8 @@ pub async fn internal_desk_user_status(
     Path(username): Path<String>,
     State(engine): State<ArbitrageEngine>,
 ) -> impl IntoResponse {
-    if !verify_internal_cluster_token(&headers, &engine) {
+    let expected_path = format!("/api/v1/cluster/internal/user-status/{}", username);
+    if !verify_internal_cluster_rpc(&headers, &engine, "GET", &expected_path) {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "ok": false, "error": "Invalid or missing X-Cluster-Node-Token" })),
@@ -2155,7 +2311,12 @@ pub async fn internal_desk_snapshot(
     headers: HeaderMap,
     State(engine): State<ArbitrageEngine>,
 ) -> impl IntoResponse {
-    if !verify_internal_cluster_token(&headers, &engine) {
+    if !verify_internal_cluster_rpc(
+        &headers,
+        &engine,
+        "GET",
+        "/api/v1/cluster/internal/desk-snapshot",
+    ) {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "ok": false, "error": "Invalid or missing X-Cluster-Node-Token" })),
@@ -2169,7 +2330,12 @@ pub async fn internal_desk_executions_csv(
     headers: HeaderMap,
     State(engine): State<ArbitrageEngine>,
 ) -> impl IntoResponse {
-    if !verify_internal_cluster_token(&headers, &engine) {
+    if !verify_internal_cluster_rpc(
+        &headers,
+        &engine,
+        "GET",
+        "/api/v1/cluster/internal/desk-executions.csv",
+    ) {
         return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
     }
     (

@@ -1,7 +1,10 @@
+use std::collections::HashSet;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use chrono::Utc;
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use sqlx::mysql::{MySqlConnectOptions, MySqlPool, MySqlPoolOptions};
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
@@ -11,7 +14,35 @@ use crate::alerts::SystemAlert;
 use crate::config::{mask_database_url, DatabaseConfig, DatabaseDriver};
 use crate::persistence::{AuditEntry, ConfigVersionRecord, WalPersistenceOp};
 use crate::positions::HedgedPosition;
-use crate::types::ExecutionReport;
+use crate::types::{ArbitrageOpportunity, ExecutionReport};
+
+pub const MS_PER_UTC_DAY: i64 = 86_400_000;
+pub const OPPORTUNITY_RETENTION_DAYS: i64 = 14;
+const PG_OPPORTUNITY_PRECREATE_FUTURE_DAYS: i64 = 3;
+
+/// 将毫秒级 UTC 时间戳映射为按日分区的整数天桶编号。
+pub fn opportunity_utc_day_bucket(ts_ms: i64) -> i64 {
+    ts_ms.div_euclid(MS_PER_UTC_DAY)
+}
+
+/// 生成指定 UTC 天桶对应的 PostgreSQL 子分区表名与 `CREATE TABLE ... PARTITION OF` 语句。
+pub fn format_pg_opportunity_partition_ddl(day_bucket: i64) -> (String, String) {
+    let start_ms = day_bucket * MS_PER_UTC_DAY;
+    let end_ms = (day_bucket + 1) * MS_PER_UTC_DAY;
+    let table_name = if day_bucket >= 0 {
+        let ymd = chrono::DateTime::from_timestamp_millis(start_ms)
+            .map(|dt| dt.format("%Y%m%d").to_string())
+            .unwrap_or_else(|| day_bucket.to_string());
+        format!("detected_opportunities_p{}", ymd)
+    } else {
+        format!("detected_opportunities_pm{}", day_bucket.unsigned_abs())
+    };
+    let ddl = format!(
+        "CREATE TABLE IF NOT EXISTS {} PARTITION OF detected_opportunities FOR VALUES FROM ({}) TO ({});",
+        table_name, start_ms, end_ms
+    );
+    (table_name, ddl)
+}
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct DatabaseTableCounts {
@@ -22,6 +53,8 @@ pub struct DatabaseTableCounts {
     pub config_versions: u64,
     pub executions: u64,
     pub audit_logs: u64,
+    #[serde(default)]
+    pub opportunities: u64,
 }
 
 enum CloudDriverPool {
@@ -51,6 +84,7 @@ pub struct CloudSqlPool {
     driver: DatabaseDriver,
     masked_endpoint: String,
     max_connections: u32,
+    pg_opp_day_buckets: RwLock<HashSet<i64>>,
 }
 
 fn strip_inline_whitespace(raw: &str) -> String {
@@ -273,6 +307,7 @@ impl CloudSqlPool {
             driver,
             masked_endpoint: masked,
             max_connections: max_conns,
+            pg_opp_day_buckets: RwLock::new(HashSet::new()),
         };
         instance.init_schema()?;
         Ok(instance)
@@ -375,7 +410,10 @@ impl CloudSqlPool {
                 sqlx::raw_sql(batched_pg_ddl)
                     .execute(pool)
                     .await
-                    .context("failed to initialize 9 PostgreSQL persistence tables")?;
+                    .context("failed to initialize core PostgreSQL persistence tables")?;
+                Self::bootstrap_or_migrate_pg_opportunity_parent(pool, &self.pg_opp_day_buckets)
+                    .await
+                    .context("failed to initialize partitioned PostgreSQL detected_opportunities")?;
                 Ok::<(), anyhow::Error>(())
             }),
             CloudDriverPool::Mysql(pool) => self.block_on(async {
@@ -447,6 +485,15 @@ impl CloudSqlPool {
                         updated_at_ms BIGINT NOT NULL,
                         payload_json LONGTEXT NOT NULL
                     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+                    "CREATE TABLE IF NOT EXISTS detected_opportunities (
+                        opportunity_id VARCHAR(128) PRIMARY KEY,
+                        detected_at_ms BIGINT NOT NULL,
+                        strategy VARCHAR(64) NOT NULL,
+                        route_key VARCHAR(192) NOT NULL,
+                        net_edge_bps VARCHAR(64) NOT NULL,
+                        payload_json LONGTEXT NOT NULL,
+                        INDEX idx_opp_ts (detected_at_ms)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
                 ];
                 let mut conn = pool
                     .acquire()
@@ -487,7 +534,8 @@ impl CloudSqlPool {
             (SELECT COUNT(*) FROM strategy_instances),
             (SELECT COUNT(*) FROM config_versions),
             (SELECT COUNT(*) FROM executions),
-            (SELECT COUNT(*) FROM audit_logs)";
+            (SELECT COUNT(*) FROM audit_logs),
+            (SELECT COUNT(*) FROM detected_opportunities)";
         match &self.backend {
             CloudDriverPool::Postgres(pool) => self.block_on(async {
                 let row = sqlx::query(sql).fetch_one(pool).await?;
@@ -499,6 +547,7 @@ impl CloudSqlPool {
                     config_versions: row.try_get::<i64, _>(4).unwrap_or(0).max(0) as u64,
                     executions: row.try_get::<i64, _>(5).unwrap_or(0).max(0) as u64,
                     audit_logs: row.try_get::<i64, _>(6).unwrap_or(0).max(0) as u64,
+                    opportunities: row.try_get::<i64, _>(7).unwrap_or(0).max(0) as u64,
                 })
             }),
             CloudDriverPool::Mysql(pool) => self.block_on(async {
@@ -511,6 +560,7 @@ impl CloudSqlPool {
                     config_versions: row.try_get::<i64, _>(4).unwrap_or(0).max(0) as u64,
                     executions: row.try_get::<i64, _>(5).unwrap_or(0).max(0) as u64,
                     audit_logs: row.try_get::<i64, _>(6).unwrap_or(0).max(0) as u64,
+                    opportunities: row.try_get::<i64, _>(7).unwrap_or(0).max(0) as u64,
                 })
             }),
         }
@@ -580,6 +630,16 @@ impl CloudSqlPool {
         }
         match &self.backend {
             CloudDriverPool::Postgres(pool) => self.block_on(async {
+                for op in batch {
+                    if let WalPersistenceOp::Opportunity(opp) = op {
+                        Self::ensure_pg_partition_for_ts(
+                            pool,
+                            &self.pg_opp_day_buckets,
+                            opp.detected_at_ms,
+                        )
+                        .await?;
+                    }
+                }
                 let mut tx = pool.begin().await?;
                 for op in batch {
                     match op {
@@ -622,6 +682,22 @@ impl CloudSqlPool {
                                 .bind(entry.timestamp_ms)
                                 .bind(&entry.category)
                                 .bind(entry.config_version as i64)
+                                .bind(json_str)
+                                .execute(&mut *tx)
+                                .await?;
+                            }
+                        }
+                        WalPersistenceOp::Opportunity(opp) => {
+                            if let Ok(json_str) = serde_json::to_string(opp) {
+                                sqlx::query(
+                                    "INSERT INTO detected_opportunities (opportunity_id, detected_at_ms, strategy, route_key, net_edge_bps, payload_json)
+                                     VALUES ($1, $2, $3, $4, $5, $6::JSONB)",
+                                )
+                                .bind(opp.id.to_string())
+                                .bind(opp.detected_at_ms)
+                                .bind(format!("{:?}", opp.strategy).to_lowercase())
+                                .bind(&opp.route_key)
+                                .bind(opp.net_edge_bps.to_string())
                                 .bind(json_str)
                                 .execute(&mut *tx)
                                 .await?;
@@ -675,6 +751,26 @@ impl CloudSqlPool {
                                 .bind(entry.timestamp_ms)
                                 .bind(&entry.category)
                                 .bind(entry.config_version as i64)
+                                .bind(json_str)
+                                .execute(&mut *tx)
+                                .await?;
+                            }
+                        }
+                        WalPersistenceOp::Opportunity(opp) => {
+                            if let Ok(json_str) = serde_json::to_string(opp) {
+                                sqlx::query(
+                                    "INSERT INTO detected_opportunities (opportunity_id, detected_at_ms, strategy, route_key, net_edge_bps, payload_json)
+                                     VALUES (?, ?, ?, ?, ?, ?)
+                                     ON DUPLICATE KEY UPDATE
+                                        detected_at_ms = VALUES(detected_at_ms),
+                                        net_edge_bps = VALUES(net_edge_bps),
+                                        payload_json = VALUES(payload_json)",
+                                )
+                                .bind(opp.id.to_string())
+                                .bind(opp.detected_at_ms)
+                                .bind(format!("{:?}", opp.strategy).to_lowercase())
+                                .bind(&opp.route_key)
+                                .bind(opp.net_edge_bps.to_string())
                                 .bind(json_str)
                                 .execute(&mut *tx)
                                 .await?;
@@ -1538,24 +1634,309 @@ impl CloudSqlPool {
         }
     }
 
-    /// 清空模拟盘历史成交、对冲仓位、系统告警、审计流水与历史配置快照（保留 RBAC 登录账号表）。
-    pub fn clear_runtime_history(&self) -> Result<()> {
-        let stmts = [
-            "DELETE FROM executions",
-            "DELETE FROM hedged_positions",
-            "DELETE FROM system_alerts",
-            "DELETE FROM audit_logs",
-            "DELETE FROM config_versions",
-        ];
+    /// 初始化或平滑迁移 PostgreSQL 按日范围分区套利机会表（`PARTITION BY RANGE` + `JSONB` + `BRIN` 块级索引）。
+    async fn bootstrap_or_migrate_pg_opportunity_parent(
+        pool: &PgPool,
+        known_buckets: &RwLock<HashSet<i64>>,
+    ) -> Result<()> {
+        let relkind: Option<String> = sqlx::query(
+            "SELECT c.relkind::TEXT
+             FROM pg_class c
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = current_schema() AND c.relname = 'detected_opportunities'",
+        )
+        .fetch_optional(pool)
+        .await?
+        .and_then(|r| r.try_get::<String, _>(0).ok());
+
+        let has_legacy_heap = relkind.as_deref() == Some("r");
+        if has_legacy_heap {
+            sqlx::raw_sql(
+                "ALTER TABLE detected_opportunities RENAME TO detected_opportunities_legacy_heap;
+                 DROP INDEX IF EXISTS idx_opp_ts;",
+            )
+            .execute(pool)
+            .await?;
+        }
+
+        let parent_ddl = "
+            CREATE TABLE IF NOT EXISTS detected_opportunities (
+                opportunity_id VARCHAR(128) NOT NULL,
+                detected_at_ms BIGINT NOT NULL,
+                strategy VARCHAR(64) NOT NULL,
+                route_key VARCHAR(192) NOT NULL,
+                net_edge_bps VARCHAR(64) NOT NULL,
+                payload_json JSONB NOT NULL
+            ) PARTITION BY RANGE (detected_at_ms);
+            CREATE INDEX IF NOT EXISTS idx_opp_ts_brin
+                ON detected_opportunities USING BRIN (detected_at_ms) WITH (pages_per_range = 32);
+        ";
+        sqlx::raw_sql(parent_ddl).execute(pool).await?;
+        let _ = Self::maintain_pg_opportunity_partitions_async(pool, known_buckets).await?;
+
+        if has_legacy_heap {
+            let cutoff_ms =
+                Utc::now().timestamp_millis() - (OPPORTUNITY_RETENTION_DAYS - 1) * MS_PER_UTC_DAY;
+            let _ = sqlx::query(
+                "INSERT INTO detected_opportunities (opportunity_id, detected_at_ms, strategy, route_key, net_edge_bps, payload_json)
+                 SELECT opportunity_id, detected_at_ms, strategy, route_key, net_edge_bps, payload_json::JSONB
+                 FROM detected_opportunities_legacy_heap
+                 WHERE detected_at_ms >= $1",
+            )
+            .bind(cutoff_ms)
+            .execute(pool)
+            .await;
+            sqlx::raw_sql("DROP TABLE IF EXISTS detected_opportunities_legacy_heap;")
+                .execute(pool)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// 预建最近 14 天及未来 3 天的按日分区，并直接 `DROP` 超过 14 天保留期的历史分区以零膨胀回收云盘空间。
+    async fn maintain_pg_opportunity_partitions_async(
+        pool: &PgPool,
+        known_buckets: &RwLock<HashSet<i64>>,
+    ) -> Result<usize> {
+        let today_bucket = opportunity_utc_day_bucket(Utc::now().timestamp_millis());
+        let first_keep_bucket = today_bucket - (OPPORTUNITY_RETENTION_DAYS - 1);
+        let last_future_bucket = today_bucket + PG_OPPORTUNITY_PRECREATE_FUTURE_DAYS;
+
+        let mut batched_create = String::new();
+        let mut created_buckets = Vec::new();
+        for bucket in first_keep_bucket..=last_future_bucket {
+            let (_, ddl) = format_pg_opportunity_partition_ddl(bucket);
+            batched_create.push_str(&ddl);
+            created_buckets.push(bucket);
+        }
+        sqlx::raw_sql(&batched_create).execute(pool).await?;
+        {
+            let mut guard = known_buckets.write();
+            for b in created_buckets {
+                guard.insert(b);
+            }
+        }
+
+        let (cutoff_part_name, _) = format_pg_opportunity_partition_ddl(first_keep_bucket);
+        let child_rows = sqlx::query(
+            "SELECT child.relname::TEXT
+             FROM pg_inherits i
+             JOIN pg_class parent ON parent.oid = i.inhparent
+             JOIN pg_class child ON child.oid = i.inhrelid
+             JOIN pg_namespace n ON n.oid = parent.relnamespace
+             WHERE n.nspname = current_schema() AND parent.relname = 'detected_opportunities'",
+        )
+        .fetch_all(pool)
+        .await?;
+
+        let mut drop_sql = String::new();
+        let mut dropped_count = 0usize;
+        for row in child_rows {
+            let Ok(name) = row.try_get::<String, _>(0) else {
+                continue;
+            };
+            let is_standard_daily = name.starts_with("detected_opportunities_p20")
+                && name.len() == "detected_opportunities_p20260101".len()
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if is_standard_daily && name < cutoff_part_name {
+                drop_sql.push_str(&format!("DROP TABLE IF EXISTS {};", name));
+                dropped_count += 1;
+            }
+        }
+        if !drop_sql.is_empty() {
+            sqlx::raw_sql(&drop_sql).execute(pool).await?;
+        }
+        Ok(dropped_count)
+    }
+
+    /// 确保目标时间戳所属的 UTC 日分区已创建（内存 `HashSet` O(1) 命中，仅跨日首条触发一次建表）。
+    async fn ensure_pg_partition_for_ts(
+        pool: &PgPool,
+        known_buckets: &RwLock<HashSet<i64>>,
+        ts_ms: i64,
+    ) -> Result<()> {
+        let bucket = opportunity_utc_day_bucket(ts_ms);
+        if known_buckets.read().contains(&bucket) {
+            return Ok(());
+        }
+        let (_, ddl) = format_pg_opportunity_partition_ddl(bucket);
+        sqlx::raw_sql(&ddl).execute(pool).await?;
+        known_buckets.write().insert(bucket);
+        Ok(())
+    }
+
+    /// 执行周期性套利机会分区滚动预建与 14 天过期数据零膨胀淘汰维护。
+    pub fn maintain_opportunity_retention(&self) -> Result<usize> {
         match &self.backend {
             CloudDriverPool::Postgres(pool) => self.block_on(async {
-                for sql in stmts {
+                Self::maintain_pg_opportunity_partitions_async(pool, &self.pg_opp_day_buckets).await
+            }),
+            CloudDriverPool::Mysql(pool) => self.block_on(async {
+                let cutoff_ms =
+                    Utc::now().timestamp_millis() - OPPORTUNITY_RETENTION_DAYS * MS_PER_UTC_DAY;
+                let res =
+                    sqlx::query("DELETE FROM detected_opportunities WHERE detected_at_ms < ?")
+                        .bind(cutoff_ms)
+                        .execute(pool)
+                        .await?;
+                Ok(res.rows_affected() as usize)
+            }),
+        }
+    }
+
+    /// 写入单条捕获的有效套利机会记录至云端数据库（PostgreSQL 分区 JSONB / MySQL）。
+    pub fn insert_opportunity(&self, opp: &ArbitrageOpportunity) -> Result<()> {
+        let json_str = serde_json::to_string(opp)?;
+        let oid = opp.id.to_string();
+        let strat = format!("{:?}", opp.strategy).to_lowercase();
+        let edge = opp.net_edge_bps.to_string();
+        match &self.backend {
+            CloudDriverPool::Postgres(pool) => self.block_on(async {
+                Self::ensure_pg_partition_for_ts(
+                    pool,
+                    &self.pg_opp_day_buckets,
+                    opp.detected_at_ms,
+                )
+                .await?;
+                sqlx::query(
+                    "INSERT INTO detected_opportunities (opportunity_id, detected_at_ms, strategy, route_key, net_edge_bps, payload_json)
+                     VALUES ($1, $2, $3, $4, $5, $6::JSONB)",
+                )
+                .bind(&oid)
+                .bind(opp.detected_at_ms)
+                .bind(&strat)
+                .bind(&opp.route_key)
+                .bind(&edge)
+                .bind(&json_str)
+                .execute(pool)
+                .await?;
+                Ok(())
+            }),
+            CloudDriverPool::Mysql(pool) => self.block_on(async {
+                sqlx::query(
+                    "INSERT INTO detected_opportunities (opportunity_id, detected_at_ms, strategy, route_key, net_edge_bps, payload_json)
+                     VALUES (?, ?, ?, ?, ?, ?)
+                     ON DUPLICATE KEY UPDATE
+                        detected_at_ms = VALUES(detected_at_ms),
+                        net_edge_bps = VALUES(net_edge_bps),
+                        payload_json = VALUES(payload_json)",
+                )
+                .bind(&oid)
+                .bind(opp.detected_at_ms)
+                .bind(&strat)
+                .bind(&opp.route_key)
+                .bind(&edge)
+                .bind(&json_str)
+                .execute(pool)
+                .await?;
+                Ok(())
+            }),
+        }
+    }
+
+    /// 按检测时间倒序并利用近 14 天分区裁剪加载最近捕获的套利机会列表。
+    pub fn load_recent_opportunities(&self, limit: usize) -> Result<Vec<ArbitrageOpportunity>> {
+        let cutoff_ms = Utc::now().timestamp_millis() - OPPORTUNITY_RETENTION_DAYS * MS_PER_UTC_DAY;
+        let raw_rows: Vec<String> = match &self.backend {
+            CloudDriverPool::Postgres(pool) => self.block_on(async {
+                let rows = sqlx::query(
+                    "SELECT payload_json::TEXT
+                     FROM detected_opportunities
+                     WHERE detected_at_ms >= $1
+                     ORDER BY detected_at_ms DESC
+                     LIMIT $2",
+                )
+                .bind(cutoff_ms)
+                .bind(limit as i64)
+                .fetch_all(pool)
+                .await?;
+                Ok::<Vec<String>, anyhow::Error>(
+                    rows.into_iter()
+                        .filter_map(|r| r.try_get::<String, _>(0).ok())
+                        .collect(),
+                )
+            })?,
+            CloudDriverPool::Mysql(pool) => self.block_on(async {
+                let rows = sqlx::query(
+                    "SELECT payload_json FROM detected_opportunities WHERE detected_at_ms >= ? ORDER BY detected_at_ms DESC LIMIT ?",
+                )
+                .bind(cutoff_ms)
+                .bind(limit as i64)
+                .fetch_all(pool)
+                .await?;
+                Ok::<Vec<String>, anyhow::Error>(
+                    rows.into_iter()
+                        .filter_map(|r| r.try_get::<String, _>(0).ok())
+                        .collect(),
+                )
+            })?,
+        };
+        Ok(raw_rows
+            .into_iter()
+            .filter_map(|s| serde_json::from_str::<ArbitrageOpportunity>(&s).ok())
+            .collect())
+    }
+
+    /// 查询持久化表中累计记录的套利机会总数。
+    pub fn count_opportunities(&self) -> Result<u64> {
+        let sql = "SELECT COUNT(*) FROM detected_opportunities";
+        match &self.backend {
+            CloudDriverPool::Postgres(pool) => self.block_on(async {
+                let row = sqlx::query(sql).fetch_one(pool).await?;
+                Ok(row.try_get::<i64, _>(0).unwrap_or(0).max(0) as u64)
+            }),
+            CloudDriverPool::Mysql(pool) => self.block_on(async {
+                let row = sqlx::query(sql).fetch_one(pool).await?;
+                Ok(row.try_get::<i64, _>(0).unwrap_or(0).max(0) as u64)
+            }),
+        }
+    }
+
+    /// 使用 `TRUNCATE` 零死元组瞬时清空所有套利机会子分区（配合手动重置遥测计数接口）。
+    pub fn clear_opportunities(&self) -> Result<()> {
+        match &self.backend {
+            CloudDriverPool::Postgres(pool) => self.block_on(async {
+                sqlx::raw_sql("TRUNCATE TABLE detected_opportunities;")
+                    .execute(pool)
+                    .await?;
+                Ok(())
+            }),
+            CloudDriverPool::Mysql(pool) => self.block_on(async {
+                sqlx::query("DELETE FROM detected_opportunities")
+                    .execute(pool)
+                    .await?;
+                Ok(())
+            }),
+        }
+    }
+
+    /// 清空模拟盘历史成交、对冲仓位、套利机会、系统告警、审计流水与历史配置快照（保留 RBAC 登录账号表）。
+    pub fn clear_runtime_history(&self) -> Result<()> {
+        match &self.backend {
+            CloudDriverPool::Postgres(pool) => self.block_on(async {
+                sqlx::raw_sql("TRUNCATE TABLE detected_opportunities;")
+                    .execute(pool)
+                    .await?;
+                for sql in [
+                    "DELETE FROM executions",
+                    "DELETE FROM hedged_positions",
+                    "DELETE FROM system_alerts",
+                    "DELETE FROM audit_logs",
+                    "DELETE FROM config_versions",
+                ] {
                     sqlx::query(sql).execute(pool).await?;
                 }
                 Ok(())
             }),
             CloudDriverPool::Mysql(pool) => self.block_on(async {
-                for sql in stmts {
+                for sql in [
+                    "DELETE FROM executions",
+                    "DELETE FROM detected_opportunities",
+                    "DELETE FROM hedged_positions",
+                    "DELETE FROM system_alerts",
+                    "DELETE FROM audit_logs",
+                    "DELETE FROM config_versions",
+                ] {
                     sqlx::query(sql).execute(pool).await?;
                 }
                 Ok(())

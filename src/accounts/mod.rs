@@ -756,6 +756,11 @@ impl AccountRegistry {
         self.accounts.read().get(account_id).cloned()
     }
 
+    /// 检测账户注册表当前是否使用了显式配置的自定义 `ARB_MASTER_KEY` 主密钥。
+    pub fn is_using_custom_master_key(&self) -> bool {
+        self.cipher.is_custom_master_key()
+    }
+
     /// 返回指定交易所的主可用账户（优先选取已配置完整 API 凭证且启用的账户，其次为任意已启用账户）。
     pub fn primary_for_exchange(&self, ex: ExchangeId) -> Option<ExchangeAccount> {
         let guard = self.accounts.read();

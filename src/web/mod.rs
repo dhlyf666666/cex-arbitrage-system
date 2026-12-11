@@ -48,6 +48,7 @@ pub struct InjectScenarioRequest {
 #[derive(Debug, Default, Deserialize)]
 pub struct WsAuthQuery {
     pub token: Option<String>,
+    pub ticket: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -97,6 +98,38 @@ async fn http_observability_middleware(
     res
 }
 
+/// 根据环境变量 `ARB_ALLOWED_ORIGINS` 构建跨域白名单策略；未显式指定时保持开发与默认部署兼容。
+fn build_cors_layer() -> CorsLayer {
+    use axum::http::{header, HeaderValue, Method};
+    use tower_http::cors::AllowOrigin;
+
+    if let Ok(raw) = std::env::var("ARB_ALLOWED_ORIGINS") {
+        let origins: Vec<HeaderValue> = raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "*")
+            .filter_map(|s| HeaderValue::from_str(s).ok())
+            .collect();
+        if !origins.is_empty() {
+            return CorsLayer::new()
+                .allow_origin(AllowOrigin::list(origins))
+                .allow_methods([
+                    Method::GET,
+                    Method::POST,
+                    Method::PUT,
+                    Method::DELETE,
+                    Method::OPTIONS,
+                ])
+                .allow_headers([
+                    header::AUTHORIZATION,
+                    header::CONTENT_TYPE,
+                    header::ACCEPT,
+                    axum::http::HeaderName::from_static("x-admin-token"),
+                ]);
+        }
+    }
+    CorsLayer::permissive()
+}
 /// Builds the **Enterprise `Admin-API` & Cluster Fleet Coordinator Router** (`arb-admin-api` `:8080`).
 /// Enforces real PBKDF2-authenticated Bearer sessions (`Viewer` accounts rejected from Admin login!).
 pub fn build_router(engine: ArbitrageEngine) -> Router {
@@ -120,6 +153,7 @@ pub fn build_router(engine: ArbitrageEngine) -> Router {
         .route("/api/auth/me", get(admin::api_auth_status))
         .route("/api/auth/login", post(enterprise::api_login))
         .route("/api/auth/logout", post(enterprise::api_logout))
+        .route("/api/auth/ws-ticket", post(enterprise::issue_ws_ticket))
         .route(
             "/api/auth/change-password",
             post(enterprise::api_change_password),
@@ -373,7 +407,7 @@ pub fn build_router(engine: ArbitrageEngine) -> Router {
             http_observability_middleware,
         ))
         .layer(axum::middleware::from_fn(security_headers_middleware))
-        .layer(CorsLayer::permissive())
+        .layer(build_cors_layer())
         .with_state(engine)
 }
 
@@ -693,7 +727,10 @@ async fn ws_handler(
     ws: WebSocketUpgrade,
     State(engine): State<ArbitrageEngine>,
 ) -> impl IntoResponse {
-    let tok = q.token.or_else(|| extract_provided_token(&headers));
+    let tok = q
+        .ticket
+        .or(q.token)
+        .or_else(|| extract_provided_token(&headers));
     if let Err(err) = resolve_token_session(tok.as_deref(), &engine) {
         return err.into_response();
     }

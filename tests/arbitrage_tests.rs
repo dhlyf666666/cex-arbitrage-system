@@ -4427,3 +4427,269 @@ fn test_catalog_snapshot_persistence_unlisted_pair_filtering_and_aggregated_matr
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn test_opportunity_persistence_recovery_and_security_audit_hardening() {
+    use cex_arbitrage_system::persistence::cloud_sql::{
+        format_pg_opportunity_partition_ddl, opportunity_utc_day_bucket, MS_PER_UTC_DAY,
+    };
+    use cex_arbitrage_system::persistence::ConfigManager;
+
+    let sample_bucket = opportunity_utc_day_bucket(1_796_947_200_000);
+    let (part_name, part_ddl) = format_pg_opportunity_partition_ddl(sample_bucket);
+    assert!(part_name.starts_with("detected_opportunities_p20"));
+    assert!(part_ddl.contains("PARTITION OF detected_opportunities FOR VALUES FROM"));
+    assert!(part_ddl.contains(&(sample_bucket * MS_PER_UTC_DAY).to_string()));
+
+    let tmp_dir = std::env::temp_dir().join(format!("arb_opp_sec_test_{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let saved_opp_id = uuid::Uuid::new_v4();
+    let now_ms = Utc::now().timestamp_millis();
+
+    // 1. Boot #1: ingest opportunity -> verify persisted to relational store & alert secrets masked
+    {
+        let cfg_mgr = ConfigManager::new(SystemConfig::paper_sandbox_default(), Some(&tmp_dir));
+        let engine = ArbitrageEngine::try_new_with_persistence(cfg_mgr, Some(&tmp_dir)).unwrap();
+        let opp = cex_arbitrage_system::types::ArbitrageOpportunity {
+            id: saved_opp_id,
+            strategy: StrategyKind::Spatial,
+            route_key: "spatial:binance->okx:BTC/USDT".to_string(),
+            summary: "Buy Binance 95000 -> Sell OKX 95120".to_string(),
+            gross_edge_bps: dec!(12.6),
+            estimated_fees_bps: dec!(8.0),
+            net_edge_bps: dec!(4.6),
+            notional_usd: dec!(1500),
+            expected_profit_usd: dec!(0.69),
+            annualized_yield_pct: None,
+            legs: vec![cex_arbitrage_system::types::PlannedLeg {
+                leg_index: 0,
+                exchange: ExchangeId::Binance,
+                symbol: "BTC/USDT".to_string(),
+                instrument: InstrumentType::Spot,
+                side: cex_arbitrage_system::types::Side::Buy,
+                expected_price: dec!(95000),
+                quantity: dec!(0.015),
+            }],
+            detected_at_ms: now_ms,
+        };
+        assert!(engine.ingest_remote_opportunity(opp));
+        assert_eq!(engine.dashboard_snapshot().stats.opportunities_detected, 1);
+
+        let app = build_router(engine.clone());
+        let admin_auth = login_bearer(&app, "/api/auth/login", "admin", "admin123").await;
+        let trader_auth = login_bearer(&app, "/api/auth/login", "trader", "trader123").await;
+
+        // H-02 & M-03: QuantOperator blocked from /api/admin/users, /api/admin/config/exchanges, /api/admin/config/alerts
+        for (method, uri, body) in [
+            ("GET", "/api/admin/users", String::new()),
+            (
+                "PUT",
+                "/api/admin/config/alerts",
+                serde_json::to_string(&engine.config_mgr.get().alerts).unwrap(),
+            ),
+        ] {
+            let blocked = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .header("authorization", &trader_auth)
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+        }
+
+        // H-02 SSRF Guard: cloud metadata / loopback webhook rejected with 400 Bad Request
+        let mut ssrf_alerts = engine.config_mgr.get().alerts;
+        ssrf_alerts.feishu_webhook_url = "https://169.254.169.254/latest/meta-data/".to_string();
+        let ssrf_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/admin/config/alerts")
+                    .header("content-type", "application/json")
+                    .header("authorization", &admin_auth)
+                    .body(Body::from(serde_json::to_string(&ssrf_alerts).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ssrf_res.status(), StatusCode::BAD_REQUEST);
+
+        // M-01: Valid official webhook & Telegram bot token masked in GET /api/admin/config and preserved on masked re-save
+        let mut good_alerts = engine.config_mgr.get().alerts;
+        good_alerts.feishu_webhook_url =
+            "https://open.feishu.cn/open-apis/bot/v2/hook/secret987654321".to_string();
+        good_alerts.telegram_bot_token = "88990011:AAH_SECRET_TELEGRAM_TOKEN_XYZ".to_string();
+        let save_alerts_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/admin/config/alerts")
+                    .header("content-type", "application/json")
+                    .header("authorization", &admin_auth)
+                    .body(Body::from(serde_json::to_string(&good_alerts).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save_alerts_res.status(), StatusCode::OK);
+
+        let cfg_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/admin/config")
+                    .header("authorization", &trader_auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let cfg_text =
+            String::from_utf8(to_bytes(cfg_res.into_body(), 65536).await.unwrap().to_vec())
+                .unwrap();
+        assert!(!cfg_text.contains("secret987654321"));
+        assert!(!cfg_text.contains("AAH_SECRET_TELEGRAM_TOKEN_XYZ"));
+        assert!(cfg_text.contains("****"));
+
+        // Re-saving echoed masked alerts payload MUST preserve the real stored bot token & webhook
+        let cfg_json: Value = serde_json::from_str(&cfg_text).unwrap();
+        let masked_alerts = cfg_json["config"]["alerts"].clone();
+        let resave_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/admin/config/alerts")
+                    .header("content-type", "application/json")
+                    .header("authorization", &admin_auth)
+                    .body(Body::from(masked_alerts.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resave_res.status(), StatusCode::OK);
+        assert_eq!(
+            engine.config_mgr.get().alerts.telegram_bot_token,
+            "88990011:AAH_SECRET_TELEGRAM_TOKEN_XYZ"
+        );
+
+        // M-04: Attacker locking out `admin` from IP 203.0.113.99 MUST NOT lock out real admin from IP 198.51.100.8
+        for _ in 0..5 {
+            let _ = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/auth/login")
+                        .header("content-type", "application/json")
+                        .header("x-forwarded-for", "203.0.113.99")
+                        .body(Body::from(
+                            json!({ "username": "admin", "password": "wrong" }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+        let attacker_locked = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/login")
+                    .header("content-type", "application/json")
+                    .header("x-forwarded-for", "203.0.113.99")
+                    .body(Body::from(
+                        json!({ "username": "admin", "password": "admin123" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(attacker_locked.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let real_admin_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/login")
+                    .header("content-type", "application/json")
+                    .header("x-forwarded-for", "198.51.100.8")
+                    .body(Body::from(
+                        json!({ "username": "admin", "password": "admin123" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(real_admin_ok.status(), StatusCode::OK);
+
+        // M-05: Ephemeral single-use WS ticket works once and rejects replay
+        let tkt_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/ws-ticket")
+                    .header("authorization", &admin_auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tkt_res.status(), StatusCode::OK);
+        let tkt_val: Value =
+            serde_json::from_slice(&to_bytes(tkt_res.into_body(), 4096).await.unwrap()).unwrap();
+        let raw_tkt = tkt_val["ticket"].as_str().unwrap();
+        assert!(engine.rbac.resolve_session(Some(raw_tkt)).is_some());
+        assert!(engine.rbac.resolve_session(Some(raw_tkt)).is_none());
+    }
+
+    // 2. Boot #2: verify persisted opportunity, count & runtime config survive cold restart
+    {
+        let raw_toml = std::fs::read_to_string(tmp_dir.join("runtime_config.toml")).unwrap();
+        let reloaded_cfg: SystemConfig = toml::from_str(&raw_toml).unwrap();
+        let cfg_mgr2 = ConfigManager::new(reloaded_cfg, Some(&tmp_dir));
+        let engine2 = ArbitrageEngine::try_new_with_persistence(cfg_mgr2, Some(&tmp_dir)).unwrap();
+        let snap2 = engine2.dashboard_snapshot();
+        assert_eq!(snap2.stats.opportunities_detected, 1);
+        assert_eq!(snap2.recent_opportunities.len(), 1);
+        assert_eq!(snap2.recent_opportunities[0].id, saved_opp_id);
+        assert_eq!(
+            engine2.config_mgr.get().alerts.telegram_bot_token,
+            "88990011:AAH_SECRET_TELEGRAM_TOKEN_XYZ"
+        );
+        // Verify 14-day retention maintenance keeps recent opportunities intact and prunes expired (>14d) entries
+        let expired_opp = cex_arbitrage_system::types::ArbitrageOpportunity {
+            id: uuid::Uuid::new_v4(),
+            strategy: StrategyKind::Spatial,
+            route_key: "spatial:okx->bybit:ETH/USDT".to_string(),
+            summary: "Expired 20d old opp".to_string(),
+            gross_edge_bps: dec!(10.0),
+            estimated_fees_bps: dec!(6.0),
+            net_edge_bps: dec!(4.0),
+            notional_usd: dec!(1000),
+            expected_profit_usd: dec!(0.40),
+            annualized_yield_pct: None,
+            legs: Vec::new(),
+            detected_at_ms: now_ms - 20 * MS_PER_UTC_DAY,
+        };
+        engine2.db.insert_opportunity(&expired_opp).unwrap();
+        assert_eq!(engine2.db.count_opportunities().unwrap(), 2);
+        let pruned = engine2.db.maintain_opportunity_retention().unwrap();
+        assert_eq!(pruned, 1);
+        assert_eq!(engine2.db.count_opportunities().unwrap(), 1);
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
