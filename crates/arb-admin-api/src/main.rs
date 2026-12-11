@@ -237,7 +237,11 @@ async fn main() -> Result<()> {
                 _ = diag_shutdown.changed() => break,
                 _ = ticker.tick() => {
                     seq += 1;
-                    diag_engine.run_health_watchdog_tick(seq);
+                    let de = diag_engine.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        de.run_health_watchdog_tick(seq);
+                    })
+                    .await;
                 }
             }
         }

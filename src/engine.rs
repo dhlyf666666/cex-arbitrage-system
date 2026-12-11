@@ -1914,30 +1914,64 @@ impl ArbitrageEngine {
             cfg.strategies.funding.auto_exit_annualized_yield_pct,
         );
 
-        let guard = self.telemetry.read();
-        let total_execs = guard.trades_filled + guard.trades_rolled_back;
-        let avg_lat = guard.total_latency_us.checked_div(total_execs).unwrap_or(0);
-
-        let win_rate_pct = if total_execs > 0 {
-            ((Decimal::from(guard.winning_trades) / Decimal::from(total_execs)) * dec!(100))
-                .round_dp(1)
-        } else {
-            Decimal::ZERO
-        };
-
-        let profit_factor = if guard.gross_losses_usd > Decimal::ZERO {
-            (guard.gross_wins_usd / guard.gross_losses_usd).round_dp(2)
-        } else if guard.gross_wins_usd > Decimal::ZERO {
-            dec!(99.99)
-        } else {
-            Decimal::ZERO
-        };
-
-        let edge_capture_ratio_pct = if guard.cumulative_expected_profit_usd > Decimal::ZERO {
-            ((guard.cumulative_pnl_usd / guard.cumulative_expected_profit_usd) * dec!(100))
-                .round_dp(1)
-        } else {
-            Decimal::ZERO
+        let (
+            opportunities_detected,
+            trades_filled,
+            trades_rolled_back,
+            cumulative_pnl_usd,
+            cumulative_fees_usd,
+            peak_pnl_usd,
+            max_drawdown_usd,
+            last_latency_us,
+            avg_lat,
+            win_rate_pct,
+            profit_factor,
+            edge_capture_ratio_pct,
+            recent_opportunities,
+            algorithm_stats,
+            recent_executions,
+            pnl_curve,
+        ) = {
+            let guard = self.telemetry.read();
+            let total_execs = guard.trades_filled + guard.trades_rolled_back;
+            let avg_lat = guard.total_latency_us.checked_div(total_execs).unwrap_or(0);
+            let win_rate_pct = if total_execs > 0 {
+                ((Decimal::from(guard.winning_trades) / Decimal::from(total_execs)) * dec!(100))
+                    .round_dp(1)
+            } else {
+                Decimal::ZERO
+            };
+            let profit_factor = if guard.gross_losses_usd > Decimal::ZERO {
+                (guard.gross_wins_usd / guard.gross_losses_usd).round_dp(2)
+            } else if guard.gross_wins_usd > Decimal::ZERO {
+                dec!(99.99)
+            } else {
+                Decimal::ZERO
+            };
+            let edge_capture_ratio_pct = if guard.cumulative_expected_profit_usd > Decimal::ZERO {
+                ((guard.cumulative_pnl_usd / guard.cumulative_expected_profit_usd) * dec!(100))
+                    .round_dp(1)
+            } else {
+                Decimal::ZERO
+            };
+            (
+                guard.opportunities_detected,
+                guard.trades_filled,
+                guard.trades_rolled_back,
+                guard.cumulative_pnl_usd,
+                guard.cumulative_fees_usd,
+                guard.peak_pnl_usd,
+                guard.max_drawdown_usd.round_dp(4),
+                guard.last_latency_us,
+                avg_lat,
+                win_rate_pct,
+                profit_factor,
+                edge_capture_ratio_pct,
+                guard.recent_opportunities.iter().cloned().collect(),
+                build_algorithm_leaderboard(&guard.algorithm_accumulators),
+                guard.recent_executions.iter().cloned().collect(),
+                guard.pnl_curve.iter().cloned().collect(),
+            )
         };
 
         let inventory_skew = InventoryRebalancer::analyze(
@@ -1970,19 +2004,19 @@ impl ArbitrageEngine {
             engine_paused: effective_paused,
             uptime_secs: ((now_ms - self.started_at_ms) / 1000).max(0),
             market_updates_total: self.store.total_updates() + self.fleet.total_worker_ticks(),
-            opportunities_detected: guard.opportunities_detected,
-            trades_filled: guard.trades_filled,
-            trades_rolled_back: guard.trades_rolled_back,
-            cumulative_pnl_usd: guard.cumulative_pnl_usd,
-            cumulative_fees_usd: guard.cumulative_fees_usd,
-            peak_pnl_usd: guard.peak_pnl_usd,
-            max_drawdown_usd: guard.max_drawdown_usd.round_dp(4),
+            opportunities_detected,
+            trades_filled,
+            trades_rolled_back,
+            cumulative_pnl_usd,
+            cumulative_fees_usd,
+            peak_pnl_usd,
+            max_drawdown_usd,
             win_rate_pct,
             profit_factor,
             edge_capture_ratio_pct,
             open_positions_count: self.position_mgr.open_count(),
             unacknowledged_alerts_count: self.alert_mgr.unacknowledged_count(),
-            last_latency_us: guard.last_latency_us,
+            last_latency_us,
             avg_latency_us: avg_lat,
             enabled_strategies: self.strategy_engine.enabled_strategies(),
             enabled_exchanges: enabled_exchanges.clone(),
@@ -2006,10 +2040,10 @@ impl ArbitrageEngine {
             books: capped_books,
             funding: self.store.all_funding(),
             wallets: self.portfolio.snapshot_wallets(&self.store),
-            recent_opportunities: guard.recent_opportunities.iter().cloned().collect(),
-            algorithm_stats: build_algorithm_leaderboard(&guard.algorithm_accumulators),
-            recent_executions: guard.recent_executions.iter().cloned().collect(),
-            pnl_curve: guard.pnl_curve.iter().cloned().collect(),
+            recent_opportunities,
+            algorithm_stats,
+            recent_executions,
+            pnl_curve,
             accounts: self.account_registry.list(),
             rules: self.rule_engine.list_rules(),
             instances: self.rule_engine.list_instances(),

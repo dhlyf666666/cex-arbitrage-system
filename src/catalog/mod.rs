@@ -1117,8 +1117,13 @@ impl InstrumentCatalog {
                     fetched.specs,
                     fetched.wallets,
                     st.clone(),
-                    true,
+                    false,
                 );
+                let cat_bg = self.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    cat_bg.persist_venue_snapshot(exchange);
+                })
+                .await;
                 st
             }
             Err(err) => {
