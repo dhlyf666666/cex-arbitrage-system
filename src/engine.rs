@@ -30,6 +30,9 @@ use crate::market::store::{MarketStore, VenueHealthSnapshot};
 use crate::oms::{DustItemView, OmsAccountingEngine, PnlWaterfallSnapshot};
 use crate::persistence::{AuditStore, ConfigManager, SqliteStore};
 use crate::positions::{HedgedPosition, InventoryRebalancer, InventorySkewReport, PositionManager};
+use crate::quant::feature_store::QuantFeatureCollector;
+use crate::quant::strategy::QuantAlphaEngine;
+use crate::quant::FeatureStoreStatusSnapshot;
 use crate::risk::{RiskEngine, RiskStatusSnapshot};
 use crate::rules::{
     discover_triangular_cycles, InstanceLifecycleStage, RuleAndInstanceEngine, StrategyInstance,
@@ -80,7 +83,7 @@ struct AlgorithmDescriptor {
     archetype_key: &'static str,
 }
 
-const CANONICAL_ALGORITHMS: [AlgorithmDescriptor; 9] = [
+const CANONICAL_ALGORITHMS: [AlgorithmDescriptor; 12] = [
     AlgorithmDescriptor {
         key: "cross_funding",
         label_zh: "跨所双永续费率差",
@@ -135,12 +138,36 @@ const CANONICAL_ALGORITHMS: [AlgorithmDescriptor; 9] = [
         label_en: "Dislocation Wick Sniper",
         archetype_key: "dislocation_wick_sniper",
     },
+    AlgorithmDescriptor {
+        key: "quant_xs",
+        label_zh: "量化-多空截面强弱对冲",
+        label_en: "Quant Cross-Sectional L/S",
+        archetype_key: "quant_xs_momentum",
+    },
+    AlgorithmDescriptor {
+        key: "quant_obi",
+        label_zh: "量化-微观盘口失衡反转",
+        label_en: "Quant Micro OBI Reversal",
+        archetype_key: "quant_obi_reversal",
+    },
+    AlgorithmDescriptor {
+        key: "quant_breakout",
+        label_zh: "量化-波动率突破共振 CTA",
+        label_en: "Quant Volatility Breakout",
+        archetype_key: "quant_vol_breakout",
+    },
 ];
 
-/// 根据机会 `route_key` 前缀与策略枚举精确归属到 9 大套利算法标识。
+/// 根据机会 `route_key` 前缀与策略枚举精确归属到 12 大套利与规则量化算法标识。
 pub fn classify_opportunity_algorithm_key(opp: &ArbitrageOpportunity) -> &'static str {
     let rk = opp.route_key.as_str();
-    if rk.starts_with("maker_taker:") {
+    if rk.starts_with("quant_xs:") {
+        "quant_xs"
+    } else if rk.starts_with("quant_obi:") {
+        "quant_obi"
+    } else if rk.starts_with("quant_breakout:") {
+        "quant_breakout"
+    } else if rk.starts_with("maker_taker:") {
         "maker_taker"
     } else if rk.starts_with("perp_spatial:") {
         "perp_spatial"
@@ -315,6 +342,8 @@ pub struct DashboardStatePayload {
     pub discovered_triangles: Vec<TriangularCycleConfig>,
     pub cluster: ClusterRuntimeSnapshot,
     pub fleet: FleetClusterSnapshot,
+    #[serde(default)]
+    pub quant_feature_store: FeatureStoreStatusSnapshot,
 }
 
 struct TelemetryInner {
@@ -399,6 +428,9 @@ pub struct ArbitrageEngine {
     pub fleet: ClusterFleetCoordinator,
     pub store: MarketStore,
     pub sim_controller: SimulationController,
+    pub quant_engine: QuantAlphaEngine,
+    pub feature_collector: QuantFeatureCollector,
+    remote_feature_store: Arc<RwLock<Option<FeatureStoreStatusSnapshot>>>,
     pub strategy_engine: StrategyEngine,
     pub risk_engine: RiskEngine,
     pub portfolio: AccountPortfolio,
@@ -560,6 +592,9 @@ impl ArbitrageEngine {
             fleet,
             store,
             sim_controller,
+            quant_engine: QuantAlphaEngine::new(),
+            feature_collector: QuantFeatureCollector::from_env(),
+            remote_feature_store: Arc::new(RwLock::new(None)),
             strategy_engine,
             risk_engine,
             portfolio,
@@ -917,11 +952,18 @@ impl ArbitrageEngine {
         build_algorithm_leaderboard(&guard.algorithm_accumulators)
     }
 
-    /// 接收分布式工作节点推送的实时套利信号，执行路由窗口去重、记录结构化日志并启动 50ms 衰减追踪；返回是否为新有效信号。
+    /// 接收分布式工作节点推送的实时套利或量化信号，执行路由窗口去重、记录结构化日志并启动 50ms 衰减追踪；返回是否为新有效信号。
     pub fn ingest_remote_opportunity(&self, opp: ArbitrageOpportunity) -> bool {
         let now_ms = Utc::now().timestamp_millis();
         {
-            let (win_ms, jump_bps) = if opp.strategy == StrategyKind::FundingRate {
+            let rk = opp.route_key.as_str();
+            let (win_ms, jump_bps) = if rk.starts_with("quant_xs:") {
+                (180_000i64, dec!(4.0))
+            } else if rk.starts_with("quant_breakout:") {
+                (60_000i64, dec!(3.5))
+            } else if rk.starts_with("quant_obi:") {
+                (20_000i64, dec!(2.5))
+            } else if opp.strategy == StrategyKind::FundingRate {
                 (FUNDING_SIGNAL_DEDUP_WINDOW_MS, FUNDING_SIGNAL_EDGE_JUMP_BPS)
             } else {
                 (SIGNAL_DEDUP_WINDOW_MS, SIGNAL_EDGE_JUMP_BPS)
@@ -1482,6 +1524,23 @@ impl ArbitrageEngine {
             }
         }
 
+        if !self.is_worker_lease_mode() && self.fleet.online_worker_count() == 0 {
+            let mut quant_syms = sys_cfg.symbols.clone();
+            for r in self.rule_engine.list_rules() {
+                if r.enabled && r.symbol.ends_with("/USDT") && !quant_syms.contains(&r.symbol) {
+                    quant_syms.push(r.symbol);
+                }
+            }
+            if let Some((feature_snaps, quant_signals)) =
+                self.quant_engine
+                    .poll_cycle(&quant_syms, &self.store, &sys_cfg.exchanges, now_ms)
+            {
+                self.feature_collector
+                    .ingest_snapshots(&feature_snaps, now_ms);
+                opportunities.extend(quant_signals);
+            }
+        }
+
         if !opportunities.is_empty() {
             self.process_detected_opportunities(opportunities, now_ms)
                 .await;
@@ -1495,37 +1554,10 @@ impl ArbitrageEngine {
     ) {
         let sys_cfg = self.config_mgr.get();
 
-        // Filter through granular SymbolRoutingRule Matrix (account mapping, directional blocks, spread overrides)
+        // Filter through granular SymbolRoutingRule Matrix (Spot/Perp account mapping, directional blocks, spread overrides)
         opportunities.retain(|opp| {
-            let Some(first_leg) = opp.legs.first() else {
-                return false;
-            };
-            if let Some(rule) = self.rule_engine.get_rule(&first_leg.symbol) {
-                if !rule.enabled {
-                    return false;
-                }
-                if matches!(
-                    opp.strategy,
-                    StrategyKind::Spatial | StrategyKind::Dislocation
-                ) && opp.legs.len() >= 2
-                {
-                    if !rule.allows_direction(
-                        opp.legs[0].exchange,
-                        opp.legs[1].exchange,
-                        &self.account_registry,
-                    ) {
-                        return false;
-                    }
-                    if opp.strategy == StrategyKind::Spatial {
-                        if let Some(min_override) = rule.min_net_spread_bps_override {
-                            if opp.net_edge_bps < min_override {
-                                return false;
-                            }
-                        }
-                    }
-                }
-            }
-            true
+            self.rule_engine
+                .rule_allows_opportunity(opp, &self.account_registry)
         });
 
         let active_instances = self.rule_engine.list_instances();
@@ -1565,6 +1597,7 @@ impl ArbitrageEngine {
             }
         }
         for opp in &newly_logged {
+            self.quant_engine.record_accepted_quant_signal(opp);
             self.audit_store.persist_opportunity(opp);
         }
 
@@ -1647,9 +1680,9 @@ impl ArbitrageEngine {
                 }
             }
 
-            // Apply Cross-Venue LCM Lot Quantizer & Spot Fee-in-Base Gross-Up for 2-leg routes
+            // Apply Cross-Venue LCM Lot Quantizer & Spot Fee-in-Base Gross-Up for same-symbol 2-leg routes
             let mut pending_dust: Option<(ExchangeId, String, Decimal)> = None;
-            if opp.legs.len() == 2 {
+            if opp.legs.len() == 2 && opp.legs[0].symbol == opp.legs[1].symbol {
                 let leg0 = opp.legs[0].clone();
                 let leg1 = opp.legs[1].clone();
                 if let (Some(spec0), Some(spec1)) = (
@@ -1978,7 +2011,27 @@ impl ArbitrageEngine {
                 .fleet
                 .aggregated_cluster_runtime(self.cluster.snapshot()),
             fleet: self.fleet.snapshot(self),
+            quant_feature_store: self.feature_store_status(),
         }
+    }
+
+    /// 缓存执行节点遥测上报的嵌入式列式特征库与规则量化策略验真状态。
+    pub fn update_remote_feature_store_status(&self, status: FeatureStoreStatusSnapshot) {
+        *self.remote_feature_store.write() = Some(status);
+    }
+
+    /// 返回当前集群或单机模式下的列式 Parquet 特征库状态及三套量化策略实盘验真统计。
+    pub fn feature_store_status(&self) -> FeatureStoreStatusSnapshot {
+        if self.fleet.online_worker_count() > 0 {
+            if let Some(remote) = self.remote_feature_store.read().clone() {
+                return remote;
+            }
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        let (tracked, paper_stats) = self
+            .quant_engine
+            .paper_verification_snapshot(&self.store, now_ms);
+        self.feature_collector.status_snapshot(tracked, paper_stats)
     }
 
     /// 结合在线多节点集群延迟与 HTTP 时间端点响应头，自动检测单个交易所账户的服务器时区与推荐地区。

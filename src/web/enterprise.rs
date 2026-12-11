@@ -1226,7 +1226,7 @@ pub async fn deploy_observation_matrix(
         "strategies",
         "deploy_observation_matrix",
         format!(
-            "Deployed 9-algorithm ShadowPaper observation matrix across {} USDT pairs + {} cross/stable pairs (subs +{} / -{})",
+            "Deployed 12-algorithm (9 Arbitrage + 3 Quant) ShadowPaper observation matrix across {} USDT pairs + {} cross/stable pairs (subs +{} / -{})",
             report.usdt_symbols_activated.len(),
             report.cross_and_stable_symbols_activated.len(),
             added_subs.len(),
@@ -1242,6 +1242,84 @@ pub async fn deploy_observation_matrix(
         "subscriptions": engine.sub_governor.snapshot(),
     }))
     .into_response()
+}
+
+/// 查询嵌入式列式 Parquet 量化特征库落盘状态与三套规则量化策略到期验真统计。
+pub async fn get_quant_feature_store(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    if let Err(err) = resolve_request_session(&headers, &engine) {
+        return err.into_response();
+    }
+    Json(json!({
+        "ok": true,
+        "feature_store": engine.feature_store_status(),
+    }))
+    .into_response()
+}
+
+/// 下载指定按日归档的 Snappy 列式 Apache Parquet 量化特征样本文件（供本地 LightGBM / XGBoost 离线训练）。
+pub async fn download_quant_parquet_file(
+    headers: HeaderMap,
+    Path(file_name): Path<String>,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    if let Err(err) = resolve_request_session(&headers, &engine) {
+        return err.into_response();
+    }
+    if !crate::quant::feature_store::is_safe_parquet_filename(&file_name) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Invalid Parquet filename" })),
+        )
+            .into_response();
+    }
+    let mut candidate_dirs = vec![engine.feature_collector.storage_dir().to_path_buf()];
+    if let Some(remote_dir) = engine
+        .feature_store_status()
+        .storage_dir
+        .trim()
+        .is_empty()
+        .then_some(())
+        .map_or_else(
+            || {
+                Some(std::path::PathBuf::from(
+                    engine.feature_store_status().storage_dir,
+                ))
+            },
+            |_| None,
+        )
+    {
+        if !candidate_dirs.contains(&remote_dir) {
+            candidate_dirs.push(remote_dir);
+        }
+    }
+    for dir in candidate_dirs {
+        let full = dir.join(&file_name);
+        if full.is_file() {
+            if let Ok(bytes) = std::fs::read(&full) {
+                let disp = format!("attachment; filename=\"{}\"", file_name);
+                return (
+                    StatusCode::OK,
+                    [
+                        (
+                            axum::http::header::CONTENT_TYPE,
+                            "application/octet-stream".to_string(),
+                        ),
+                        (axum::http::header::CONTENT_DISPOSITION, disp),
+                    ],
+                    bytes,
+                )
+                    .into_response();
+            }
+        }
+    }
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "ok": false, "error": "Parquet file not found on host" })),
+    )
+        .into_response()
 }
 
 // --- 5. Dynamic Market Data Subscription & Sharding Governor ---
@@ -2245,7 +2323,7 @@ pub async fn internal_worker_heartbeat(
     }
 }
 
-/// 工作节点遥测上报扩展信封：兼容旧版 `WorkerTelemetryPushRequest`，并附带工作节点直连交易所的精简盘口与资金费率镜像。
+/// 工作节点遥测上报扩展信封：兼容旧版 `WorkerTelemetryPushRequest`，并附带工作节点直连交易所的精简盘口、资金费率镜像、原位信号衰减样本与列式特征库快照。
 #[derive(Debug, Deserialize)]
 pub struct WorkerTelemetryEnvelope {
     #[serde(flatten)]
@@ -2254,6 +2332,10 @@ pub struct WorkerTelemetryEnvelope {
     pub venue_books: Vec<crate::types::OrderBookSnapshot>,
     #[serde(default)]
     pub venue_funding: Vec<crate::types::FundingRateTick>,
+    #[serde(default)]
+    pub decay_samples: Vec<crate::backtest::AlphaDecaySample>,
+    #[serde(default)]
+    pub feature_store_status: Option<crate::quant::FeatureStoreStatusSnapshot>,
 }
 
 pub async fn internal_worker_telemetry(
@@ -2283,6 +2365,14 @@ pub async fn internal_worker_telemetry(
         for tick in envelope.venue_funding {
             engine.store.update_funding(tick);
         }
+        if !envelope.decay_samples.is_empty() {
+            engine
+                .backtest_lab
+                .ingest_remote_decay_samples(envelope.decay_samples);
+        }
+        if let Some(fs_status) = envelope.feature_store_status {
+            engine.update_remote_feature_store_status(fs_status);
+        }
         (StatusCode::OK, Json(ack)).into_response()
     }
 }
@@ -2295,6 +2385,15 @@ pub fn build_sanitized_desk_snapshot_json(engine: &ArbitrageEngine) -> serde_jso
         // Strip internal Admin configuration & exchange account vault records from Observation Desk payload
         obj.remove("accounts");
         obj.remove("rules");
+        if let Some(fs_obj) = obj
+            .get_mut("quant_feature_store")
+            .and_then(|v| v.as_object_mut())
+        {
+            fs_obj.insert(
+                "storage_dir".to_string(),
+                serde_json::Value::String("columnar://parquet-snappy".to_string()),
+            );
+        }
     }
     full
 }

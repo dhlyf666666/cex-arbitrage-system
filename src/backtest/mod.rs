@@ -12,7 +12,18 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::market::store::MarketStore;
-use crate::types::{ArbitrageOpportunity, InstrumentType};
+use crate::types::{ArbitrageOpportunity, Side, StrategyKind};
+
+const DECAY_PROBE_FIRST_MS: u64 = 50;
+const DECAY_PROBE_SECOND_DELTA_MS: u64 = 100;
+const MAX_DECAY_SAMPLES: usize = 60;
+const RECENT_SUMMARY_SAMPLES: usize = 20;
+const BPS_SCALE: Decimal = dec!(10000);
+const SINGLE_VENUE_FUNDING_CYCLES_24H: Decimal = dec!(3);
+const CROSS_PERP_HOLDING_CYCLES_48H: Decimal = dec!(6);
+const MAKER_ANCHOR_LEAD_FLOOR: Decimal = dec!(0.9992);
+const MAX_MAKER_BOOK_SPREAD_BPS: Decimal = dec!(22.0);
+const EXPIRED_MAKER_SIGNAL_PENALTY_BPS: Decimal = dec!(-5.0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AlphaDecaySample {
@@ -78,40 +89,72 @@ impl BacktestAndDecayLab {
         Self::default()
     }
 
-    /// Schedules a real 50ms & 150ms post-signal orderbook decay check in the background!
+    /// 判断指定机会 ID 是否已存在采样完成的信号衰减记录。
+    pub fn has_decay_sample(&self, opportunity_id: Uuid) -> bool {
+        self.decay_samples
+            .read()
+            .iter()
+            .any(|s| s.opportunity_id == opportunity_id)
+    }
+
+    /// 写入或覆盖单条信号衰减样本（若执行节点上报同机会的零跳样本则原位替换回退样本）。
+    pub fn upsert_decay_sample(&self, sample: AlphaDecaySample) {
+        let mut guard = self.decay_samples.write();
+        if let Some(existing) = guard
+            .iter_mut()
+            .find(|s| s.opportunity_id == sample.opportunity_id)
+        {
+            *existing = sample;
+            return;
+        }
+        if guard.len() >= MAX_DECAY_SAMPLES {
+            guard.pop_back();
+        }
+        guard.push_front(sample);
+    }
+
+    /// 批量接收执行节点在信号诞生时刻原位测量的 `50ms / 150ms` 零跳衰减样本。
+    pub fn ingest_remote_decay_samples(&self, samples: Vec<AlphaDecaySample>) {
+        for sample in samples {
+            self.upsert_decay_sample(sample);
+        }
+    }
+
+    /// 在后台对新捕获套利或量化机会调度真实的 `t+50ms` 与 `t+150ms` 多算法盘口存活率复测。
     pub fn spawn_post_signal_decay_probe(&self, opp: ArbitrageOpportunity, store: MarketStore) {
-        if opp.legs.len() < 2 {
+        let valid_legs =
+            !opp.legs.is_empty() && (opp.legs.len() >= 2 || opp.route_key.starts_with("quant_"));
+        if !valid_legs || self.has_decay_sample(opp.id) {
             return;
         }
         let lab = self.clone();
         tokio::spawn(async move {
-            let buy_leg = &opp.legs[0];
-            let sell_leg = &opp.legs[1];
-
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            let Some(edge_50) = Self::measure_current_net_bps(
-                &store,
-                buy_leg.exchange,
-                sell_leg.exchange,
-                &buy_leg.symbol,
-                opp.estimated_fees_bps,
-            ) else {
+            tokio::time::sleep(std::time::Duration::from_millis(DECAY_PROBE_FIRST_MS)).await;
+            if lab.has_decay_sample(opp.id) {
+                return;
+            }
+            let Some(edge_50) = Self::measure_opportunity_current_net_bps(&store, &opp) else {
                 return;
             };
 
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            let edge_150 = Self::measure_current_net_bps(
-                &store,
-                buy_leg.exchange,
-                sell_leg.exchange,
-                &buy_leg.symbol,
-                opp.estimated_fees_bps,
-            )
-            .unwrap_or(edge_50);
+            tokio::time::sleep(std::time::Duration::from_millis(
+                DECAY_PROBE_SECOND_DELTA_MS,
+            ))
+            .await;
+            if lab.has_decay_sample(opp.id) {
+                return;
+            }
+            let edge_150 =
+                Self::measure_opportunity_current_net_bps(&store, &opp).unwrap_or(edge_50);
 
+            let primary_symbol = opp
+                .legs
+                .first()
+                .map(|l| l.symbol.clone())
+                .unwrap_or_default();
             let sample = AlphaDecaySample {
                 opportunity_id: opp.id,
-                symbol: buy_leg.symbol.clone(),
+                symbol: primary_symbol,
                 route_key: opp.route_key.clone(),
                 initial_net_edge_bps: opp.net_edge_bps,
                 edge_after_50ms_bps: edge_50.round_dp(2),
@@ -119,35 +162,229 @@ impl BacktestAndDecayLab {
                 survived_50ms: edge_50 > Decimal::ZERO,
                 timestamp_ms: Utc::now().timestamp_millis(),
             };
-
-            let mut guard = lab.decay_samples.write();
-            if guard.len() >= 60 {
-                guard.pop_back();
+            if !lab.has_decay_sample(opp.id) {
+                lab.upsert_decay_sample(sample);
             }
-            guard.push_front(sample);
         });
     }
 
-    fn measure_current_net_bps(
+    /// 按套利或量化机会所属算法与各执行腿真实市场类型（Spot/Perp），基于当前实时盘口与费率重算剩余净边际（bps）。
+    pub fn measure_opportunity_current_net_bps(
         store: &MarketStore,
-        buy_ex: crate::types::ExchangeId,
-        sell_ex: crate::types::ExchangeId,
-        symbol: &str,
-        fees_bps: Decimal,
+        opp: &ArbitrageOpportunity,
     ) -> Option<Decimal> {
+        if opp.route_key.starts_with("quant_") {
+            Self::measure_quant_entry_survival_net_bps(store, opp)
+        } else if opp.route_key.starts_with("cross_funding:") {
+            Self::measure_cross_funding_net_bps(store, opp)
+        } else if opp.route_key.starts_with("funding:") || opp.strategy == StrategyKind::FundingRate
+        {
+            Self::measure_single_funding_net_bps(store, opp)
+        } else if opp.route_key.starts_with("maker_taker:") {
+            Self::measure_maker_taker_net_bps(store, opp)
+        } else if opp.route_key.starts_with("basis_mr:") {
+            Self::measure_basis_mr_net_bps(store, opp)
+        } else if opp.legs.len() == 3 {
+            Self::measure_three_leg_cycle_net_bps(store, opp)
+        } else {
+            Self::measure_dual_taker_net_bps(store, opp)
+        }
+    }
+
+    /// 重算规则量化策略（`quant_xs:` / `quant_obi:` / `quant_breakout:`）在当前开仓盘口滑点偏移后的剩余预期净边际（bps）。
+    fn measure_quant_entry_survival_net_bps(
+        store: &MarketStore,
+        opp: &ArbitrageOpportunity,
+    ) -> Option<Decimal> {
+        if opp.legs.is_empty() {
+            return None;
+        }
+        let mut sum_drift = Decimal::ZERO;
+        for leg in &opp.legs {
+            if leg.expected_price <= Decimal::ZERO {
+                return None;
+            }
+            let book = store.get_book(leg.exchange, &leg.symbol, leg.instrument)?;
+            let drift_bps = match leg.side {
+                Side::Buy => {
+                    let cur_ask = book.best_ask()?.price;
+                    ((leg.expected_price - cur_ask) / leg.expected_price) * BPS_SCALE
+                }
+                Side::Sell => {
+                    let cur_bid = book.best_bid()?.price;
+                    ((cur_bid - leg.expected_price) / leg.expected_price) * BPS_SCALE
+                }
+            };
+            sum_drift += drift_bps;
+        }
+        let avg_drift = sum_drift / Decimal::from(opp.legs.len() as u64);
+        Some(opp.net_edge_bps + avg_drift)
+    }
+
+    /// 重算跨所双永续资金费率差套利（`cross_funding:`）在当前永续盘口与最新费率下的净收益（bps）。
+    fn measure_cross_funding_net_bps(
+        store: &MarketStore,
+        opp: &ArbitrageOpportunity,
+    ) -> Option<Decimal> {
+        let long_leg = opp.legs.iter().find(|l| l.side == Side::Buy)?;
+        let short_leg = opp.legs.iter().find(|l| l.side == Side::Sell)?;
+        let long_tick = store.get_funding(long_leg.exchange, &long_leg.symbol)?;
+        let short_tick = store.get_funding(short_leg.exchange, &short_leg.symbol)?;
+        let long_ask = store
+            .get_book(long_leg.exchange, &long_leg.symbol, long_leg.instrument)?
+            .best_ask()?
+            .price;
+        let short_bid = store
+            .get_book(short_leg.exchange, &short_leg.symbol, short_leg.instrument)?
+            .best_bid()?
+            .price;
+        if long_ask <= Decimal::ZERO {
+            return None;
+        }
+        let diff_8h_bps = short_tick.funding_rate_bps() - long_tick.funding_rate_bps();
+        let entry_spread_bps = ((short_bid - long_ask) / long_ask) * BPS_SCALE;
+        Some(
+            diff_8h_bps * CROSS_PERP_HOLDING_CYCLES_48H + entry_spread_bps - opp.estimated_fees_bps,
+        )
+    }
+
+    /// 重算同所期现正向资金费率套利（`funding:`）在当前现货/永续盘口与费率下的净收益（bps）。
+    fn measure_single_funding_net_bps(
+        store: &MarketStore,
+        opp: &ArbitrageOpportunity,
+    ) -> Option<Decimal> {
+        let buy_leg = opp.legs.iter().find(|l| l.side == Side::Buy)?;
+        let sell_leg = opp.legs.iter().find(|l| l.side == Side::Sell)?;
+        let tick = store.get_funding(sell_leg.exchange, &sell_leg.symbol)?;
+        let buy_ask = store
+            .get_book(buy_leg.exchange, &buy_leg.symbol, buy_leg.instrument)?
+            .best_ask()?
+            .price;
+        let sell_bid = store
+            .get_book(sell_leg.exchange, &sell_leg.symbol, sell_leg.instrument)?
+            .best_bid()?
+            .price;
+        if buy_ask <= Decimal::ZERO {
+            return None;
+        }
+        let basis_bps = ((sell_bid - buy_ask) / buy_ask) * BPS_SCALE;
+        Some(
+            tick.funding_rate_bps() * SINGLE_VENUE_FUNDING_CYCLES_24H + basis_bps
+                - opp.estimated_fees_bps,
+        )
+    }
+
+    /// 重算主从滞后被动挂单对冲（`maker_taker:`）在当前从盘 BBO 与锚定所永续盘口下的净边际（bps）。
+    fn measure_maker_taker_net_bps(
+        store: &MarketStore,
+        opp: &ArbitrageOpportunity,
+    ) -> Option<Decimal> {
+        let maker_leg = opp.legs.iter().find(|l| l.side == Side::Buy)?;
+        let anchor_leg = opp.legs.iter().find(|l| l.side == Side::Sell)?;
+        let maker_book =
+            store.get_book(maker_leg.exchange, &maker_leg.symbol, maker_leg.instrument)?;
+        let maker_bid = maker_book.best_bid()?.price;
+        let maker_ask = maker_book.best_ask()?.price;
+        let maker_spread = maker_book.spread_bps()?;
+        let anchor_bid = store
+            .get_book(
+                anchor_leg.exchange,
+                &anchor_leg.symbol,
+                anchor_leg.instrument,
+            )?
+            .best_bid()?
+            .price;
+        if maker_bid <= Decimal::ZERO {
+            return None;
+        }
+        let is_spread_wide =
+            maker_spread < Decimal::ZERO || maker_spread > MAX_MAKER_BOOK_SPREAD_BPS;
+        let is_lead_lost = anchor_bid < maker_ask * MAKER_ANCHOR_LEAD_FLOOR;
+        if is_spread_wide || is_lead_lost {
+            return Some(EXPIRED_MAKER_SIGNAL_PENALTY_BPS);
+        }
+        let gross_bps = ((anchor_bid - maker_bid) / maker_bid) * BPS_SCALE;
+        Some(gross_bps - opp.estimated_fees_bps)
+    }
+
+    /// 重算跨所双永续基差 Z-Score 均值回归（`basis_mr:`）相对触发时刻历史滚动均值的当前剩余回归净边际（bps）。
+    fn measure_basis_mr_net_bps(
+        store: &MarketStore,
+        opp: &ArbitrageOpportunity,
+    ) -> Option<Decimal> {
+        let buy_leg = opp.legs.iter().find(|l| l.side == Side::Buy)?;
+        let sell_leg = opp.legs.iter().find(|l| l.side == Side::Sell)?;
+        if buy_leg.expected_price <= Decimal::ZERO {
+            return None;
+        }
+        let init_exec_spread_bps = ((sell_leg.expected_price - buy_leg.expected_price)
+            / buy_leg.expected_price)
+            * BPS_SCALE;
+        let baseline_mean_bps = init_exec_spread_bps - opp.gross_edge_bps;
+        let buy_ask = store
+            .get_book(buy_leg.exchange, &buy_leg.symbol, buy_leg.instrument)?
+            .best_ask()?
+            .price;
+        let sell_bid = store
+            .get_book(sell_leg.exchange, &sell_leg.symbol, sell_leg.instrument)?
+            .best_bid()?
+            .price;
+        if buy_ask <= Decimal::ZERO {
+            return None;
+        }
+        let cur_spread_bps = ((sell_bid - buy_ask) / buy_ask) * BPS_SCALE;
+        Some((cur_spread_bps - baseline_mean_bps) - opp.estimated_fees_bps)
+    }
+
+    /// 重算三腿汇率闭环与稳定币桥梁套利（`tri:` / `stable_bridge:`）在当前三腿盘口下的闭环净收益（bps）。
+    fn measure_three_leg_cycle_net_bps(
+        store: &MarketStore,
+        opp: &ArbitrageOpportunity,
+    ) -> Option<Decimal> {
+        let mut gross_mult = Decimal::ONE;
+        for leg in &opp.legs {
+            let book = store.get_book(leg.exchange, &leg.symbol, leg.instrument)?;
+            match leg.side {
+                Side::Buy => {
+                    let ask = book.best_ask()?.price;
+                    if ask <= Decimal::ZERO {
+                        return None;
+                    }
+                    gross_mult /= ask;
+                }
+                Side::Sell => {
+                    let bid = book.best_bid()?.price;
+                    if bid <= Decimal::ZERO {
+                        return None;
+                    }
+                    gross_mult *= bid;
+                }
+            }
+        }
+        let gross_bps = (gross_mult - Decimal::ONE) * BPS_SCALE;
+        Some(gross_bps - opp.estimated_fees_bps)
+    }
+
+    /// 重算双腿吃单类策略（`spatial:`、`perp_spatial:`、`dislocation:`）在各自真实 Spot/Perp 盘口下的净价差（bps）。
+    fn measure_dual_taker_net_bps(
+        store: &MarketStore,
+        opp: &ArbitrageOpportunity,
+    ) -> Option<Decimal> {
+        let buy_leg = opp.legs.iter().find(|l| l.side == Side::Buy)?;
+        let sell_leg = opp.legs.iter().find(|l| l.side == Side::Sell)?;
         let b_ask = store
-            .get_book(buy_ex, symbol, InstrumentType::Spot)?
+            .get_book(buy_leg.exchange, &buy_leg.symbol, buy_leg.instrument)?
             .best_ask()?
             .price;
         let s_bid = store
-            .get_book(sell_ex, symbol, InstrumentType::Spot)?
+            .get_book(sell_leg.exchange, &sell_leg.symbol, sell_leg.instrument)?
             .best_bid()?
             .price;
         if b_ask <= Decimal::ZERO {
             return None;
         }
-        let gross_bps = ((s_bid - b_ask) / b_ask) * dec!(10000);
-        Some(gross_bps - fees_bps)
+        let gross_bps = ((s_bid - b_ask) / b_ask) * BPS_SCALE;
+        Some(gross_bps - opp.estimated_fees_bps)
     }
 
     pub fn decay_summary(&self) -> AlphaDecaySummary {
@@ -176,7 +413,7 @@ impl BacktestAndDecayLab {
                 .round_dp(1),
             avg_initial_edge_bps: (sum_init / n_dec).round_dp(2),
             avg_decay_50ms_bps: (sum_decay / n_dec).round_dp(2),
-            recent_samples: guard.iter().take(20).cloned().collect(),
+            recent_samples: guard.iter().take(RECENT_SUMMARY_SAMPLES).cloned().collect(),
         }
     }
 

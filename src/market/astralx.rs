@@ -394,11 +394,12 @@ pub async fn run_astralx_feed(
         let active_symbols: Vec<String> = symbols
             .iter()
             .filter(|s| {
-                !unsupported_ex_syms.contains(&to_exchange_symbol(
-                    ExchangeId::Astralx,
-                    s,
-                    instrument,
-                ))
+                s.trim().to_uppercase().ends_with("/USDT")
+                    && !unsupported_ex_syms.contains(&to_exchange_symbol(
+                        ExchangeId::Astralx,
+                        s,
+                        instrument,
+                    ))
             })
             .cloned()
             .collect();

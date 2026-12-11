@@ -834,7 +834,7 @@ impl InstrumentCatalog {
             .cloned()
     }
 
-    /// 判断某个交易对在指定交易所的现货或永续市场是否真实已上架（未执行过同步的交易所默认放行以兼容离线测试）。
+    /// 判断某个交易对在指定交易所的现货或永续市场是否真实已上架（AstralX 仅开放 USDT 计价盘口，未执行过同步的其余交易所默认放行以兼容离线测试）。
     pub fn is_pair_listed(
         &self,
         exchange: ExchangeId,
@@ -842,6 +842,9 @@ impl InstrumentCatalog {
         instrument: InstrumentType,
     ) -> bool {
         let sym = symbol.trim().to_uppercase();
+        if exchange == ExchangeId::Astralx && !sym.ends_with("/USDT") {
+            return false;
+        }
         if self
             .unlisted_overrides
             .read()

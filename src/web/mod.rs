@@ -284,6 +284,14 @@ pub fn build_router(engine: ArbitrageEngine) -> Router {
             post(enterprise::deploy_observation_matrix),
         )
         .route(
+            "/api/admin/quant/feature-store",
+            get(enterprise::get_quant_feature_store),
+        )
+        .route(
+            "/api/admin/quant/feature-store/download/:file_name",
+            get(enterprise::download_quant_parquet_file),
+        )
+        .route(
             "/api/admin/subscriptions",
             get(enterprise::get_subscriptions),
         )

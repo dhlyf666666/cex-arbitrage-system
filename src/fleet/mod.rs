@@ -248,6 +248,20 @@ impl ClusterFleetCoordinator {
             .min_by_key(|(_, _, rtt)| *rtt)
     }
 
+    /// 汇总当前在线节点对各交易所的最低实测热连接 RTT，实时刷新账户注册表的内存延迟快照。
+    fn sync_best_latencies_to_accounts(&self, engine: &ArbitrageEngine) {
+        let best_list: Vec<(ExchangeId, String, String, u64)> = ExchangeId::ALL
+            .iter()
+            .filter_map(|&ex| {
+                let (reg, nid, rtt) = self.lowest_rtt_region_for_exchange(ex)?;
+                Some((ex, reg, nid, rtt))
+            })
+            .collect();
+        engine
+            .account_registry
+            .sync_live_venue_latencies(&best_list);
+    }
+
     pub fn determine_primary_affinity(archetype: StrategyArchetype) -> ExchangeId {
         match archetype {
             StrategyArchetype::AutoGraphTriangular | StrategyArchetype::StablecoinBridgeFx => {
@@ -261,7 +275,10 @@ impl ClusterFleetCoordinator {
             StrategyArchetype::SpatialTakerTaker
             | StrategyArchetype::PerpSpatialTaker
             | StrategyArchetype::PerpBasisMeanReversion
-            | StrategyArchetype::VipVolumeRebalanceAssist => ExchangeId::Binance,
+            | StrategyArchetype::VipVolumeRebalanceAssist
+            | StrategyArchetype::QuantCrossSectionalMomentum
+            | StrategyArchetype::QuantMicroObiReversal
+            | StrategyArchetype::QuantVolatilityBreakout => ExchangeId::Binance,
         }
     }
 
@@ -774,6 +791,9 @@ impl ClusterFleetCoordinator {
                         | StrategyArchetype::PerpBasisMeanReversion
                         | StrategyArchetype::DerivativesFundingLifecycle
                         | StrategyArchetype::CrossPerpFundingArb
+                        | StrategyArchetype::QuantCrossSectionalMomentum
+                        | StrategyArchetype::QuantMicroObiReversal
+                        | StrategyArchetype::QuantVolatilityBreakout
                 )
         });
 
@@ -922,6 +942,7 @@ impl ClusterFleetCoordinator {
             binary_version: req.binary_version,
         };
         self.nodes.insert(req.node_id.clone(), info);
+        self.sync_best_latencies_to_accounts(engine);
 
         let cfg = engine.config_mgr.get();
         let rk_snap = engine.risk_engine.status_snapshot();
@@ -984,6 +1005,7 @@ impl ClusterFleetCoordinator {
             }
             was_offline
         };
+        self.sync_best_latencies_to_accounts(engine);
 
         let cfg = engine.config_mgr.get();
         let rk_snap = engine.risk_engine.status_snapshot();
@@ -1113,6 +1135,7 @@ impl ClusterFleetCoordinator {
                                 | StrategyArchetype::PerpSpatialTaker
                                 | StrategyArchetype::PerpBasisMeanReversion
                                 | StrategyArchetype::VipVolumeRebalanceAssist
+                                | StrategyArchetype::QuantCrossSectionalMomentum
                         ),
                         StrategyKind::FundingRate => matches!(
                             inst.archetype,
@@ -1124,9 +1147,12 @@ impl ClusterFleetCoordinator {
                             StrategyArchetype::AutoGraphTriangular
                                 | StrategyArchetype::StablecoinBridgeFx
                         ),
-                        StrategyKind::Dislocation => {
-                            inst.archetype == StrategyArchetype::DislocationWickSniper
-                        }
+                        StrategyKind::Dislocation => matches!(
+                            inst.archetype,
+                            StrategyArchetype::DislocationWickSniper
+                                | StrategyArchetype::QuantMicroObiReversal
+                                | StrategyArchetype::QuantVolatilityBreakout
+                        ),
                     }
             }) {
                 engine.rule_engine.record_instance_pnl(

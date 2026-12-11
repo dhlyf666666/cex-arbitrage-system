@@ -141,6 +141,12 @@ pub enum StrategyArchetype {
     VipVolumeRebalanceAssist,
     /// Dual-Anchor consensus price dislocation & flash-wick sniper with instant Perp delta-lock hedge
     DislocationWickSniper,
+    /// Cross-sectional multi-factor momentum + funding crowding dollar-neutral Long/Short Perp basket
+    QuantCrossSectionalMomentum,
+    /// Microstructure L2 Top-10 Orderbook Imbalance (OBI) + short-term Z-Score extreme mean-reversion
+    QuantMicroObiReversal,
+    /// 15-minute volatility channel breakout + multi-venue consensus & orderbook thrust CTA
+    QuantVolatilityBreakout,
 }
 
 impl StrategyArchetype {
@@ -176,6 +182,9 @@ impl StrategyArchetype {
             Self::StablecoinBridgeFx => "stablecoin_bridge_fx",
             Self::VipVolumeRebalanceAssist => "vip_volume_rebalance_assist",
             Self::DislocationWickSniper => "dislocation_wick_sniper",
+            Self::QuantCrossSectionalMomentum => "quant_xs_momentum",
+            Self::QuantMicroObiReversal => "quant_obi_reversal",
+            Self::QuantVolatilityBreakout => "quant_vol_breakout",
         }
     }
 }
@@ -459,14 +468,18 @@ impl StrategyInstance {
                     !rk.starts_with("maker_taker:")
                         && !rk.starts_with("perp_spatial:")
                         && !rk.starts_with("basis_mr:")
+                        && !rk.starts_with("quant_")
                 }
                 StrategyArchetype::SpatialMakerTaker => {
                     rk.starts_with("maker_taker:") || rk.starts_with("spatial:")
                 }
                 StrategyArchetype::PerpSpatialTaker => rk.starts_with("perp_spatial:"),
                 StrategyArchetype::PerpBasisMeanReversion => rk.starts_with("basis_mr:"),
+                StrategyArchetype::QuantCrossSectionalMomentum => rk.starts_with("quant_xs:"),
                 StrategyArchetype::VipVolumeRebalanceAssist => {
-                    !rk.starts_with("maker_taker:") && !rk.starts_with("basis_mr:")
+                    !rk.starts_with("maker_taker:")
+                        && !rk.starts_with("basis_mr:")
+                        && !rk.starts_with("quant_")
                 }
                 _ => false,
             },
@@ -480,9 +493,12 @@ impl StrategyInstance {
                 StrategyArchetype::StablecoinBridgeFx => rk.starts_with("stable_bridge:"),
                 _ => false,
             },
-            StrategyKind::Dislocation => {
-                matches!(self.archetype, StrategyArchetype::DislocationWickSniper)
-            }
+            StrategyKind::Dislocation => match self.archetype {
+                StrategyArchetype::DislocationWickSniper => !rk.starts_with("quant_"),
+                StrategyArchetype::QuantMicroObiReversal => rk.starts_with("quant_obi:"),
+                StrategyArchetype::QuantVolatilityBreakout => rk.starts_with("quant_breakout:"),
+                _ => false,
+            },
         };
         if !arch_matches {
             return false;
@@ -1185,6 +1201,42 @@ impl RuleAndInstanceEngine {
                 default_notional_usd: dec!(1000),
                 risk_profile: "UTILITY".to_string(),
             },
+            StrategyPresetTemplate {
+                template_id: "tpl-quant-xs-momentum".to_string(),
+                title_zh: "量化多空截面强弱对冲模板 (VIP0 友好)".to_string(),
+                title_en: "Quant Cross-Sectional L/S Momentum Basket".to_string(),
+                description_zh: "按风险调整动量 + 盘口支撑 - 资金费率拥挤度对全市场永续合约截面打分，等市值做多最强币 + 做空最弱币剥离大盘涨跌风险。".to_string(),
+                description_en: "Scores all Perp pairs by risk-adjusted momentum, L2 support, and funding crowding, pairing equal-notional Long Strongest + Short Weakest.".to_string(),
+                archetype: StrategyArchetype::QuantCrossSectionalMomentum,
+                recommended_depth: DepthTier::L2Top20,
+                min_net_spread_bps: dec!(8.0),
+                default_notional_usd: dec!(1000),
+                risk_profile: "MARKET_NEUTRAL_QUANT".to_string(),
+            },
+            StrategyPresetTemplate {
+                template_id: "tpl-quant-obi-reversal".to_string(),
+                title_zh: "量化微观盘口失衡与超调反转模板".to_string(),
+                title_en: "Quant Microstructure OBI & Z-Score Reversal".to_string(),
+                description_zh: "捕捉 5 分钟 Z-Score ≥ 2.15 短时极端急跌/急拉且前 10 档逆向挂单墙开始吸收抛压的高盈亏比均值回归信号。".to_string(),
+                description_en: "Captures short-term Z-Score >= 2.15 oversold/overbought extremes confirmed by L2 Top-10 orderbook absorption.".to_string(),
+                archetype: StrategyArchetype::QuantMicroObiReversal,
+                recommended_depth: DepthTier::L2Top20,
+                min_net_spread_bps: dec!(6.0),
+                default_notional_usd: dec!(1000),
+                risk_profile: "MEAN_REVERSION_QUANT".to_string(),
+            },
+            StrategyPresetTemplate {
+                template_id: "tpl-quant-vol-breakout".to_string(),
+                title_zh: "量化波动率通道突破与跨所共振 CTA 模板".to_string(),
+                title_en: "Quant Volatility Channel Breakout CTA".to_string(),
+                description_zh: "突破 15 分钟高低波动率通道且多交易所共振、盘口顺向推力确认、资金费率未过热时顺势开仓，单笔空间覆盖普通账户费率。".to_string(),
+                description_en: "Enters on 15m volatility channel breakouts confirmed by multi-venue consensus, orderbook thrust, and uncrowded funding.".to_string(),
+                archetype: StrategyArchetype::QuantVolatilityBreakout,
+                recommended_depth: DepthTier::L2Top20,
+                min_net_spread_bps: dec!(8.0),
+                default_notional_usd: dec!(1000),
+                risk_profile: "DIRECTIONAL_CTA".to_string(),
+            },
         ]
     }
 
@@ -1440,6 +1492,9 @@ impl RuleAndInstanceEngine {
                 }
                 "perp_spatial_taker" | "perp_basis_mean_reversion" | "cross_perp_funding_arb" => {
                     (perp_ex.len() >= 2, perp_ex)
+                }
+                "quant_xs_momentum" | "quant_obi_reversal" | "quant_vol_breakout" => {
+                    (!perp_ex.is_empty(), perp_ex)
                 }
                 "auto_graph_triangular" | "stablecoin_bridge_fx" => (!spot_ex.is_empty(), spot_ex),
                 "derivatives_funding_lifecycle" => {
@@ -1794,6 +1849,30 @@ impl RuleAndInstanceEngine {
                 symbols: usdt_symbols,
                 min_bps: dec!(140.0),
                 notional_usd: dec!(600),
+            },
+            ObservationSeedSpec {
+                id: "obs-quant-xs-momentum",
+                name: "观测-量化多空截面强弱对冲 (L/S Alpha)",
+                archetype: StrategyArchetype::QuantCrossSectionalMomentum,
+                symbols: usdt_symbols,
+                min_bps: dec!(8.0),
+                notional_usd: dec!(1000),
+            },
+            ObservationSeedSpec {
+                id: "obs-quant-obi-reversal",
+                name: "观测-量化微观盘口失衡反转 (OBI+ZScore)",
+                archetype: StrategyArchetype::QuantMicroObiReversal,
+                symbols: usdt_symbols,
+                min_bps: dec!(6.0),
+                notional_usd: dec!(1000),
+            },
+            ObservationSeedSpec {
+                id: "obs-quant-vol-breakout",
+                name: "观测-量化波动率突破共振 CTA",
+                archetype: StrategyArchetype::QuantVolatilityBreakout,
+                symbols: usdt_symbols,
+                min_bps: dec!(8.0),
+                notional_usd: dec!(1000),
             },
         ];
 

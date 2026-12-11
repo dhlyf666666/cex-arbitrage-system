@@ -484,6 +484,9 @@ impl AccountRegistry {
         seed_demo_data: bool,
     ) -> Self {
         let http = Client::builder()
+            .tcp_nodelay(true)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(4)
             .timeout(Duration::from_millis(3500))
             .build()
             .expect("http client");
@@ -961,12 +964,68 @@ impl AccountRegistry {
         ))
     }
 
+    /// 先发送一次不计时的预热请求激活 Keep-Alive TLS 会话，再在热连接上精确测量源站单次 HTTPS RTT 与本地中点时间戳。
+    async fn probe_warm_time_endpoint(
+        &self,
+        time_url: &str,
+    ) -> (
+        u64,
+        i64,
+        std::result::Result<reqwest::Response, reqwest::Error>,
+    ) {
+        if let Ok(warm_resp) = self.http.get(time_url).send().await {
+            let _ = warm_resp.bytes().await;
+        }
+        let start = Instant::now();
+        let local_before = Utc::now().timestamp_millis();
+        let resp = self.http.get(time_url).send().await;
+        let rtt_ms = (start.elapsed().as_millis() as u64).max(1);
+        let local_mid = local_before + (rtt_ms as i64 / 2);
+        (rtt_ms, local_mid, resp)
+    }
+
+    /// 将在线执行节点心跳上报的各交易所热连接最低 RTT 实时同步到内存账户状态，使集群拓扑、推荐地区与状态列延迟保持一致。
+    pub fn sync_live_venue_latencies(&self, best_by_venue: &[(ExchangeId, String, String, u64)]) {
+        if best_by_venue.is_empty() {
+            return;
+        }
+        let mut guard = self.accounts.write();
+        for slot in guard.values_mut() {
+            if !slot.enabled {
+                continue;
+            }
+            let Some((_, worker_region, worker_id, rtt_ms)) = best_by_venue
+                .iter()
+                .find(|(ex, _, _, _)| *ex == slot.exchange)
+            else {
+                continue;
+            };
+            slot.last_rtt_ms = Some(*rtt_ms);
+            slot.detected_edge_pop = format!("{} ({}ms)", worker_id, rtt_ms);
+            if slot.region_detect_source.is_empty()
+                || slot.region_detect_source == "topology_auto"
+                || slot.region_detect_source == "fleet_rtt"
+            {
+                if let Some((reg, tz, off)) = region_timezone_from_cloud_region(worker_region) {
+                    slot.recommended_region = reg.to_string();
+                    slot.server_timezone = tz.to_string();
+                    slot.server_utc_offset = off.to_string();
+                    slot.region_detect_source = "fleet_rtt".to_string();
+                }
+            }
+            if slot.last_health_status.starts_with("ONLINE") {
+                slot.last_health_status =
+                    format!("ONLINE ({}ms, drift {:+}ms)", rtt_ms, slot.clock_offset_ms);
+            }
+        }
+    }
+
     /// 探测交易所公开时间端点以校准时钟偏移、测量网络 RTT，并自动检测交易所服务器所在时区与推荐部署地区。
     pub async fn run_diagnostics(&self, account_id: &str) -> Result<AccountDiagnosticsReport> {
         self.run_diagnostics_with_fleet(account_id, None).await
     }
 
-    /// 结合可选的集群多节点实测最低延迟线索与 HTTP 响应头 POP 探测，校准账户时钟并更新推荐地区与时区。
+    /// 结合可选的集群多节点实测最低延迟线索与热连接 HTTPS 探测，消除冷握手虚高偏差并统一账户延迟与时钟校准结果。
     pub async fn run_diagnostics_with_fleet(
         &self,
         account_id: &str,
@@ -984,11 +1043,10 @@ impl AccountRegistry {
             ExchangeId::Hotcoin => format!("{}/v1/common/timestamp", acc.effective_spot_rest_url()),
         };
 
-        let start = Instant::now();
-        let local_before = Utc::now().timestamp_millis();
-        let resp = self.http.get(&time_url).send().await;
-        let rtt_ms = start.elapsed().as_millis() as u64;
-        let local_mid = local_before + (rtt_ms as i64 / 2);
+        let (warm_http_rtt_ms, local_mid, resp) = self.probe_warm_time_endpoint(&time_url).await;
+        let display_rtt_ms = fleet_hint
+            .as_ref()
+            .map_or(warm_http_rtt_ms, |(_, _, worker_rtt)| *worker_rtt);
 
         let (reachable, server_ts_opt, edge_pop, note) = match resp {
             Ok(r) if r.status().is_success() => {
@@ -1000,8 +1058,8 @@ impl AccountRegistry {
                     srv_ms,
                     pop,
                     format!(
-                        "REST endpoint reachable ({}ms RTT); server clock & region auto-detected",
-                        rtt_ms
+                        "Warm Keep-Alive HTTPS reachable ({}ms RTT); server clock & region calibrated",
+                        display_rtt_ms
                     ),
                 )
             }
@@ -1021,6 +1079,11 @@ impl AccountRegistry {
             Err(e) => (false, None, None, format!("Connection error: {}", e)),
         };
 
+        let rtt_ms = if reachable {
+            display_rtt_ms
+        } else {
+            warm_http_rtt_ms
+        };
         let offset_ms = server_ts_opt.map_or(0, |srv| srv - local_mid);
         let hint_ref = fleet_hint
             .as_ref()

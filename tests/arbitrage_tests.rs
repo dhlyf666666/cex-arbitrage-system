@@ -4779,12 +4779,12 @@ async fn test_nine_algorithm_leaderboard_hydration_and_observation_matrix_deploy
         }
 
         let stats = engine.algorithm_opportunity_stats();
-        assert_eq!(stats.len(), 9);
+        assert_eq!(stats.len(), 12);
         assert_eq!(stats[0].algorithm_key, "cross_funding");
         assert_eq!(stats[0].opportunities_count, 2);
         assert_eq!(stats[0].avg_net_edge_bps, dec!(16.50));
 
-        // Deploy 9-algorithm ShadowPaper observation matrix via Admin HTTP API
+        // Deploy 12-algorithm (9 Arbitrage + 3 Quant) ShadowPaper observation matrix via Admin HTTP API
         let app = build_router(engine.clone());
         let admin_auth = login_bearer(&app, "/api/auth/login", "admin", "admin123").await;
         let dep_res = app
@@ -4809,8 +4809,8 @@ async fn test_nine_algorithm_leaderboard_hydration_and_observation_matrix_deploy
             .unwrap();
         assert_eq!(
             deployed_ids.len(),
-            9,
-            "All 9 non-VIP algorithms must be deployed in ShadowPaper stage"
+            12,
+            "All 12 non-VIP arbitrage & quant algorithms must be deployed in ShadowPaper stage"
         );
     }
 
@@ -4820,11 +4820,349 @@ async fn test_nine_algorithm_leaderboard_hydration_and_observation_matrix_deploy
         let cfg_mgr2 = ConfigManager::new(cfg, Some(&tmp_dir));
         let engine2 = ArbitrageEngine::try_new_with_persistence(cfg_mgr2, Some(&tmp_dir)).unwrap();
         let snap2 = engine2.dashboard_snapshot();
-        assert_eq!(snap2.algorithm_stats.len(), 9);
+        assert_eq!(snap2.algorithm_stats.len(), 12);
         assert_eq!(snap2.algorithm_stats[0].algorithm_key, "cross_funding");
         assert_eq!(snap2.algorithm_stats[0].opportunities_count, 2);
         assert_eq!(snap2.stats.opportunities_detected, 5);
     }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn test_warm_latency_sync_astralx_usdt_filter_and_multi_algo_decay_probe() {
+    use cex_arbitrage_system::accounts::{
+        AccountEnvironment, AccountMarginMode, AccountRegistry, UpsertAccountPayload,
+    };
+    use cex_arbitrage_system::backtest::{AlphaDecaySample, BacktestAndDecayLab};
+    use cex_arbitrage_system::catalog::InstrumentCatalog;
+    use cex_arbitrage_system::security::SecretCipher;
+    use cex_arbitrage_system::types::{ArbitrageOpportunity, PlannedLeg, Side, StrategyKind};
+    use uuid::Uuid;
+
+    // 1. Live Fleet Warm RTT Sync unifies last_rtt_ms, detected_edge_pop, and ONLINE (...ms, drift ...)
+    let reg = AccountRegistry::new(SecretCipher::from_env());
+    let _ = reg
+        .upsert(UpsertAccountPayload {
+            account_id: "bn-main".to_string(),
+            label: "Binance Master".to_string(),
+            exchange: ExchangeId::Binance,
+            enabled: true,
+            environment: AccountEnvironment::LocalPaper,
+            margin_mode: AccountMarginMode::ClassicSplit,
+            vip_tier: "VIP0".to_string(),
+            spot_maker_bps: dec!(7.5),
+            spot_taker_bps: dec!(7.5),
+            perp_maker_bps: dec!(2.0),
+            perp_taker_bps: dec!(4.0),
+            platform_token_fee_discount: true,
+            max_orders_per_sec: 20,
+            rest_weight_per_min: 1200,
+            raw_api_key: None,
+            raw_api_secret: None,
+            raw_passphrase: None,
+            clear_credentials: false,
+        })
+        .unwrap();
+    reg.sync_live_venue_latencies(&[(
+        ExchangeId::Binance,
+        "ap-southeast-1".to_string(),
+        "worker-sg-prod-01".to_string(),
+        72,
+    )]);
+    let synced_bn = reg.get("bn-main").unwrap();
+    assert_eq!(synced_bn.last_rtt_ms, Some(72));
+    assert_eq!(synced_bn.detected_edge_pop, "worker-sg-prod-01 (72ms)");
+    assert_eq!(synced_bn.recommended_region, "ap-southeast-1");
+    assert_eq!(synced_bn.region_detect_source, "fleet_rtt");
+
+    // 2. AstralX cold-boot catalog rejects non-USDT cross pairs immediately without 500015 WS probes
+    let cat = InstrumentCatalog::new();
+    let candidate_pairs = vec![
+        "BTC/USDT".to_string(),
+        "BCH/USDT".to_string(),
+        "USDC/USDT".to_string(),
+        "FDUSD/USDT".to_string(),
+        "SOL/BTC".to_string(),
+        "SOL/ETH".to_string(),
+        "SOL/USDC".to_string(),
+        "SOL/FDUSD".to_string(),
+        "XRP/BTC".to_string(),
+    ];
+    assert_eq!(
+        cat.filter_listed_symbols(ExchangeId::Astralx, &candidate_pairs, InstrumentType::Spot),
+        vec![
+            "BTC/USDT".to_string(),
+            "BCH/USDT".to_string(),
+            "USDC/USDT".to_string(),
+            "FDUSD/USDT".to_string(),
+        ]
+    );
+    assert!(!cat.is_pair_listed(ExchangeId::Astralx, "SOL/BTC", InstrumentType::Perp));
+    assert!(cat.is_pair_listed(ExchangeId::Binance, "SOL/BTC", InstrumentType::Spot));
+
+    // 3. Multi-Algorithm & Perp-Leg 50ms/150ms Alpha Decay Probe accuracy
+    let store = MarketStore::new();
+    let now = Utc::now().timestamp_millis();
+    // Deliberately make Spot books deeply negative (-50 bps) while Perp books + Funding are profitable
+    store.update_book(OrderBookSnapshot {
+        exchange: ExchangeId::Bybit,
+        symbol: "FIL/USDT".to_string(),
+        instrument: InstrumentType::Spot,
+        bids: vec![PriceLevel {
+            price: dec!(4.980),
+            quantity: dec!(500),
+        }],
+        asks: vec![PriceLevel {
+            price: dec!(5.015),
+            quantity: dec!(500),
+        }],
+        timestamp_ms: now,
+        sequence: 1,
+        source: FeedSource::Simulated,
+    });
+    store.update_book(OrderBookSnapshot {
+        exchange: ExchangeId::Hotcoin,
+        symbol: "FIL/USDT".to_string(),
+        instrument: InstrumentType::Spot,
+        bids: vec![PriceLevel {
+            price: dec!(4.990),
+            quantity: dec!(500),
+        }],
+        asks: vec![PriceLevel {
+            price: dec!(5.025),
+            quantity: dec!(500),
+        }],
+        timestamp_ms: now,
+        sequence: 1,
+        source: FeedSource::Simulated,
+    });
+    store.update_book(OrderBookSnapshot {
+        exchange: ExchangeId::Bybit,
+        symbol: "FIL/USDT".to_string(),
+        instrument: InstrumentType::Perp,
+        bids: vec![PriceLevel {
+            price: dec!(4.999),
+            quantity: dec!(500),
+        }],
+        asks: vec![PriceLevel {
+            price: dec!(5.000),
+            quantity: dec!(500),
+        }],
+        timestamp_ms: now,
+        sequence: 2,
+        source: FeedSource::Simulated,
+    });
+    store.update_book(OrderBookSnapshot {
+        exchange: ExchangeId::Hotcoin,
+        symbol: "FIL/USDT".to_string(),
+        instrument: InstrumentType::Perp,
+        bids: vec![PriceLevel {
+            price: dec!(5.001),
+            quantity: dec!(500),
+        }],
+        asks: vec![PriceLevel {
+            price: dec!(5.002),
+            quantity: dec!(500),
+        }],
+        timestamp_ms: now,
+        sequence: 2,
+        source: FeedSource::Simulated,
+    });
+    store.update_funding(FundingRateTick {
+        exchange: ExchangeId::Bybit,
+        symbol: "FIL/USDT".to_string(),
+        funding_rate: dec!(-0.00025),
+        mark_price: dec!(5.0),
+        index_price: dec!(5.0),
+        next_funding_time_ms: now + 3_600_000,
+        timestamp_ms: now,
+        source: FeedSource::Simulated,
+    });
+    store.update_funding(FundingRateTick {
+        exchange: ExchangeId::Hotcoin,
+        symbol: "FIL/USDT".to_string(),
+        funding_rate: dec!(0.00020),
+        mark_price: dec!(5.0),
+        index_price: dec!(5.0),
+        next_funding_time_ms: now + 3_600_000,
+        timestamp_ms: now,
+        source: FeedSource::Simulated,
+    });
+
+    let cross_funding_opp = ArbitrageOpportunity {
+        id: Uuid::new_v4(),
+        strategy: StrategyKind::FundingRate,
+        route_key: "cross_funding:FIL/USDT:bybit:hotcoin".to_string(),
+        summary: "FIL/USDT Cross-Perp Carry".to_string(),
+        gross_edge_bps: dec!(29.0),
+        estimated_fees_bps: dec!(11.0),
+        net_edge_bps: dec!(18.0),
+        notional_usd: dec!(1000),
+        expected_profit_usd: dec!(1.80),
+        annualized_yield_pct: Some(dec!(49.2)),
+        legs: vec![
+            PlannedLeg {
+                leg_index: 0,
+                exchange: ExchangeId::Bybit,
+                symbol: "FIL/USDT".to_string(),
+                instrument: InstrumentType::Perp,
+                side: Side::Buy,
+                expected_price: dec!(5.000),
+                quantity: dec!(200),
+            },
+            PlannedLeg {
+                leg_index: 1,
+                exchange: ExchangeId::Hotcoin,
+                symbol: "FIL/USDT".to_string(),
+                instrument: InstrumentType::Perp,
+                side: Side::Sell,
+                expected_price: dec!(5.001),
+                quantity: dec!(200),
+            },
+        ],
+        detected_at_ms: now,
+    };
+    let cur_net =
+        BacktestAndDecayLab::measure_opportunity_current_net_bps(&store, &cross_funding_opp)
+            .expect("must evaluate Perp legs & funding diff");
+    // diff_8h = +2.0 - (-2.5) = 4.5 bps -> 6x = 27.0 bps; entry_spread = +2.0 bps; minus 11.0 fees = +18.0 bps
+    assert_eq!(cur_net.round_dp(2), dec!(18.00));
+
+    let lab = BacktestAndDecayLab::new();
+    lab.ingest_remote_decay_samples(vec![AlphaDecaySample {
+        opportunity_id: cross_funding_opp.id,
+        symbol: "FIL/USDT".to_string(),
+        route_key: cross_funding_opp.route_key.clone(),
+        initial_net_edge_bps: dec!(18.0),
+        edge_after_50ms_bps: dec!(17.8),
+        edge_after_150ms_bps: dec!(17.5),
+        survived_50ms: true,
+        timestamp_ms: now,
+    }]);
+    let summary = lab.decay_summary();
+    assert_eq!(summary.total_samples, 1);
+    assert_eq!(summary.survival_rate_50ms_pct, dec!(100.0));
+}
+
+#[tokio::test]
+async fn test_embedded_snappy_parquet_feature_store_and_three_quant_strategies() {
+    use cex_arbitrage_system::quant::feature_store::{
+        is_safe_parquet_filename, QuantFeatureCollector,
+    };
+    use cex_arbitrage_system::quant::parquet_writer::inspect_parquet_file_rows;
+    use cex_arbitrage_system::quant::strategy::QuantAlphaEngine;
+    use cex_arbitrage_system::types::InstrumentType;
+    use uuid::Uuid;
+
+    assert!(is_safe_parquet_filename("features_2026-12-11.parquet"));
+    assert!(!is_safe_parquet_filename("../etc/passwd"));
+    assert!(!is_safe_parquet_filename(
+        "features_2026-12-11/../secret.parquet"
+    ));
+
+    let tmp_dir = std::env::temp_dir().join(format!("arb_pq_test_{}", Uuid::new_v4()));
+    let pq_dir = tmp_dir.join("feature_store");
+    let collector = QuantFeatureCollector::new_with_options(pq_dir.clone(), true, 14, 4, 15_000);
+    let quant = QuantAlphaEngine::new_with_horizons(15_000, 30_000);
+    let store = MarketStore::new();
+    let cfg = SystemConfig::paper_sandbox_default();
+    let universe = vec![
+        "SOL/USDT".to_string(),
+        "ETH/USDT".to_string(),
+        "ARB/USDT".to_string(),
+        "XRP/USDT".to_string(),
+    ];
+    let base_ts = Utc::now().timestamp_millis() - 120_000;
+
+    // Feed 6 x 15s cycles: SOL trends strongly upward with thick bid book & negative funding; XRP drifts down with crowded positive funding
+    let mut emitted_quant = Vec::new();
+    for step in 0..6 {
+        let ts = base_ts + (step as i64) * 15_500;
+        let sol_mid = dec!(150.00) + Decimal::from(step as i64) * dec!(0.65);
+        let xrp_mid = dec!(2.4000) - Decimal::from(step as i64) * dec!(0.0120);
+        let eth_mid = dec!(3400.00) + Decimal::from(step as i64) * dec!(1.0);
+        let arb_mid = dec!(1.0000);
+
+        for (sym, mid, bid_q, ask_q, fund) in [
+            ("SOL/USDT", sol_mid, dec!(800), dec!(200), dec!(-0.0003)),
+            ("XRP/USDT", xrp_mid, dec!(200), dec!(900), dec!(0.0004)),
+            ("ETH/USDT", eth_mid, dec!(100), dec!(100), dec!(0.0001)),
+            ("ARB/USDT", arb_mid, dec!(500), dec!(500), dec!(0.0000)),
+        ] {
+            store.update_book(OrderBookSnapshot {
+                exchange: ExchangeId::Binance,
+                symbol: sym.to_string(),
+                instrument: InstrumentType::Perp,
+                bids: vec![PriceLevel {
+                    price: mid - mid * dec!(0.0001),
+                    quantity: bid_q,
+                }],
+                asks: vec![PriceLevel {
+                    price: mid + mid * dec!(0.0001),
+                    quantity: ask_q,
+                }],
+                timestamp_ms: ts,
+                sequence: (step + 1) as u64,
+                source: FeedSource::Simulated,
+            });
+            store.update_funding(FundingRateTick {
+                exchange: ExchangeId::Binance,
+                symbol: sym.to_string(),
+                funding_rate: fund,
+                mark_price: mid,
+                index_price: mid,
+                next_funding_time_ms: ts + 3_600_000,
+                timestamp_ms: ts,
+                source: FeedSource::Simulated,
+            });
+        }
+
+        if let Some((snaps, sigs)) = quant.poll_cycle(&universe, &store, &cfg.exchanges, ts) {
+            collector.ingest_snapshots(&snaps, ts);
+            for sig in sigs {
+                quant.record_accepted_quant_signal(&sig);
+                emitted_quant.push(sig);
+            }
+        }
+    }
+
+    assert!(
+        emitted_quant
+            .iter()
+            .any(|o| o.route_key.starts_with("quant_xs:SOL/USDT:XRP/USDT:")),
+        "Cross-sectional quant strategy must pair Long SOL/USDT + Short XRP/USDT"
+    );
+    assert!(
+        emitted_quant
+            .iter()
+            .any(|o| o.route_key.starts_with("quant_breakout:SOL/USDT:")),
+        "Volatility breakout CTA strategy must detect SOL/USDT 15m channel breakout"
+    );
+
+    let _ = collector.force_flush(base_ts + 95_000).unwrap_or(0);
+    let (tracked, paper_stats) = quant.paper_verification_snapshot(&store, base_ts + 125_000);
+    assert_eq!(tracked, 4);
+    assert!(
+        paper_stats
+            .iter()
+            .any(|p| p.closed_trades > 0 && p.win_rate_pct > Decimal::ZERO),
+        "Matured quant paper markout tickets must settle positive post-fee paper PnL"
+    );
+
+    let fs_snap = collector.status_snapshot(tracked, paper_stats);
+    assert!(fs_snap.matured_rows_flushed_total >= 4);
+    assert_eq!(fs_snap.parquet_files_count, 1);
+    let pq_file = pq_dir.join(&fs_snap.files[0].file_name);
+    let (rows_in_footer, rg_cnt) = inspect_parquet_file_rows(&pq_file).unwrap();
+    assert_eq!(rows_in_footer, fs_snap.matured_rows_flushed_total);
+    assert!(rg_cnt >= 1);
+
+    let raw_bytes = collector
+        .read_parquet_file_bytes(&fs_snap.files[0].file_name)
+        .unwrap();
+    assert_eq!(&raw_bytes[0..4], b"PAR1");
+    assert_eq!(&raw_bytes[raw_bytes.len() - 4..], b"PAR1");
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
