@@ -4693,3 +4693,138 @@ async fn test_opportunity_persistence_recovery_and_security_audit_hardening() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn test_nine_algorithm_leaderboard_hydration_and_observation_matrix_deployment() {
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Request, StatusCode};
+    use cex_arbitrage_system::engine::classify_opportunity_algorithm_key;
+    use cex_arbitrage_system::persistence::ConfigManager;
+    use cex_arbitrage_system::types::{ArbitrageOpportunity, PlannedLeg, Side};
+    use cex_arbitrage_system::web::build_router;
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+
+    SpatialArbitrageStrategy::clear_perp_spread_history();
+    let tmp_dir = std::env::temp_dir().join(format!("arb_algo_obs_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let now_ms = Utc::now().timestamp_millis();
+
+    let mk_opp = |rk: &str, strat: StrategyKind, sym: &str, bps: Decimal| ArbitrageOpportunity {
+        id: uuid::Uuid::new_v4(),
+        strategy: strat,
+        route_key: rk.to_string(),
+        summary: format!("{} test signal", rk),
+        gross_edge_bps: bps + dec!(10.0),
+        estimated_fees_bps: dec!(10.0),
+        net_edge_bps: bps,
+        notional_usd: dec!(1000),
+        expected_profit_usd: (dec!(1000) * bps) / dec!(10000),
+        annualized_yield_pct: None,
+        legs: vec![PlannedLeg {
+            leg_index: 0,
+            exchange: ExchangeId::Binance,
+            symbol: sym.to_string(),
+            instrument: InstrumentType::Perp,
+            side: Side::Buy,
+            expected_price: dec!(100),
+            quantity: dec!(10),
+        }],
+        detected_at_ms: now_ms,
+    };
+
+    // 1. Ingest diverse algorithm signals, verify per-algorithm leaderboard ranking & observation matrix API
+    {
+        let cfg = SystemConfig::paper_sandbox_default();
+        let cfg_mgr = ConfigManager::new(cfg, Some(&tmp_dir));
+        let engine = ArbitrageEngine::try_new_with_persistence(cfg_mgr, Some(&tmp_dir)).unwrap();
+
+        let o1 = mk_opp(
+            "cross_funding:ARB/USDT:bybit:hotcoin",
+            StrategyKind::FundingRate,
+            "ARB/USDT",
+            dec!(14.5),
+        );
+        let o2 = mk_opp(
+            "cross_funding:SUI/USDT:okx:hotcoin",
+            StrategyKind::FundingRate,
+            "SUI/USDT",
+            dec!(18.5),
+        );
+        let o3 = mk_opp(
+            "perp_spatial:DOGE/USDT:binance:hotcoin",
+            StrategyKind::Spatial,
+            "DOGE/USDT",
+            dec!(6.2),
+        );
+        let o4 = mk_opp(
+            "maker_taker:XRP/USDT:astralx:binance",
+            StrategyKind::Spatial,
+            "XRP/USDT",
+            dec!(4.8),
+        );
+        let o5 = mk_opp(
+            "stable_bridge:binance:USDT-USDC-SOL:fwd",
+            StrategyKind::Triangular,
+            "USDC/USDT",
+            dec!(2.4),
+        );
+        assert_eq!(classify_opportunity_algorithm_key(&o1), "cross_funding");
+        assert_eq!(classify_opportunity_algorithm_key(&o3), "perp_spatial");
+        assert_eq!(classify_opportunity_algorithm_key(&o4), "maker_taker");
+        assert_eq!(classify_opportunity_algorithm_key(&o5), "stable_bridge");
+
+        for opp in [o1, o2, o3, o4, o5] {
+            assert!(engine.ingest_remote_opportunity(opp));
+        }
+
+        let stats = engine.algorithm_opportunity_stats();
+        assert_eq!(stats.len(), 9);
+        assert_eq!(stats[0].algorithm_key, "cross_funding");
+        assert_eq!(stats[0].opportunities_count, 2);
+        assert_eq!(stats[0].avg_net_edge_bps, dec!(16.50));
+
+        // Deploy 9-algorithm ShadowPaper observation matrix via Admin HTTP API
+        let app = build_router(engine.clone());
+        let admin_auth = login_bearer(&app, "/api/auth/login", "admin", "admin123").await;
+        let dep_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/strategies/deploy-observation-matrix")
+                    .header("content-type", "application/json")
+                    .header("authorization", &admin_auth)
+                    .body(Body::from(json!({ "max_usdt_pairs": 16 }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dep_res.status(), StatusCode::OK);
+        let dep_val: Value =
+            serde_json::from_slice(&to_bytes(dep_res.into_body(), 131_072).await.unwrap()).unwrap();
+        assert_eq!(dep_val["ok"], true);
+        let deployed_ids = dep_val["report"]["observation_instances_deployed"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            deployed_ids.len(),
+            9,
+            "All 9 non-VIP algorithms must be deployed in ShadowPaper stage"
+        );
+    }
+
+    // 2. Cold restart: verify per-algorithm leaderboard counts & top ranking hydrate intact from SQLite/PostgreSQL
+    {
+        let cfg = SystemConfig::paper_sandbox_default();
+        let cfg_mgr2 = ConfigManager::new(cfg, Some(&tmp_dir));
+        let engine2 = ArbitrageEngine::try_new_with_persistence(cfg_mgr2, Some(&tmp_dir)).unwrap();
+        let snap2 = engine2.dashboard_snapshot();
+        assert_eq!(snap2.algorithm_stats.len(), 9);
+        assert_eq!(snap2.algorithm_stats[0].algorithm_key, "cross_funding");
+        assert_eq!(snap2.algorithm_stats[0].opportunities_count, 2);
+        assert_eq!(snap2.stats.opportunities_detected, 5);
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

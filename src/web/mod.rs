@@ -276,6 +276,14 @@ pub fn build_router(engine: ArbitrageEngine) -> Router {
             post(enterprise::instantiate_preset),
         )
         .route(
+            "/api/admin/opportunities/algorithm-stats",
+            get(enterprise::get_algorithm_opportunity_stats),
+        )
+        .route(
+            "/api/admin/strategies/deploy-observation-matrix",
+            post(enterprise::deploy_observation_matrix),
+        )
+        .route(
             "/api/admin/subscriptions",
             get(enterprise::get_subscriptions),
         )

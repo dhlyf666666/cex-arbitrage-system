@@ -121,22 +121,30 @@ impl SymbolRoutingRule {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StrategyArchetype {
-    /// Concurrent dual IOC Limit orders across two exchanges
+    /// Concurrent dual IOC Limit orders across two exchanges (Spot Taker-Taker)
     SpatialTakerTaker,
-    /// Passive Post-Only Limit order on follower venue + instant IOC hedge on leader venue upon fill
+    /// Passive Post-Only Limit order on follower venue + instant Perp IOC hedge on leader venue
     SpatialMakerTaker,
-    /// Spot-Perp or Cross-Exchange Perp-Perp funding & basis lifecycle with TWAP slicing & break-even filter
+    /// Concurrent dual Perp Long/Short IOC Taker orders across two exchanges (low Perp fees, zero Spot inventory)
+    PerpSpatialTaker,
+    /// Statistical rolling Z-Score Perp spread / basis mean-reversion across venues
+    PerpBasisMeanReversion,
+    /// Single-venue Spot-Perp delta-neutral positive funding rate carry
     DerivativesFundingLifecycle,
+    /// Cross-exchange dual Perp-Perp funding rate differential arbitrage (Long lower/negative funding + Short higher/positive funding)
+    CrossPerpFundingArb,
     /// Directed-graph auto-discovered intra-exchange 3-leg triangular cycles
     AutoGraphTriangular,
+    /// Intra-exchange zero/low-fee stablecoin bridge implied FX arbitrage (USDT <-> USDC/FDUSD <-> Asset)
+    StablecoinBridgeFx,
     /// Controlled break-even / micro-negative spread volume farming or zero-fee inventory migration
     VipVolumeRebalanceAssist,
-    /// 6th Archetype: Dual-Anchor consensus price dislocation & flash-wick sniper with instant Perp delta-lock hedge
+    /// Dual-Anchor consensus price dislocation & flash-wick sniper with instant Perp delta-lock hedge
     DislocationWickSniper,
 }
 
 impl StrategyArchetype {
-    /// 判断该策略模型是否为需要区分「主交易所（基准/对冲） + 套利交易所（目标从盘）」的跨所双边策略。
+    /// 判断该策略模型是否为需要显式区分「1 个主交易所（基准/对冲） + N 个套利目标所（从盘）」的主从型跨所策略。
     pub fn is_cross_exchange(self) -> bool {
         matches!(
             self,
@@ -147,13 +155,25 @@ impl StrategyArchetype {
         )
     }
 
+    /// 判断该策略模型是否为「多交易所任意两两网格型跨所衍生品策略」（要求勾选 >= 2 家不同交易所账户，无需固定单一主所）。
+    pub fn is_multi_venue_mesh(self) -> bool {
+        matches!(
+            self,
+            Self::PerpSpatialTaker | Self::PerpBasisMeanReversion | Self::CrossPerpFundingArb
+        )
+    }
+
     /// 返回与前端及分布式租约协议一致的策略模型蛇形键名。
     pub fn as_key(self) -> &'static str {
         match self {
             Self::SpatialTakerTaker => "spatial_taker_taker",
             Self::SpatialMakerTaker => "spatial_maker_taker",
+            Self::PerpSpatialTaker => "perp_spatial_taker",
+            Self::PerpBasisMeanReversion => "perp_basis_mean_reversion",
             Self::DerivativesFundingLifecycle => "derivatives_funding_lifecycle",
+            Self::CrossPerpFundingArb => "cross_perp_funding_arb",
             Self::AutoGraphTriangular => "auto_graph_triangular",
+            Self::StablecoinBridgeFx => "stablecoin_bridge_fx",
             Self::VipVolumeRebalanceAssist => "vip_volume_rebalance_assist",
             Self::DislocationWickSniper => "dislocation_wick_sniper",
         }
@@ -361,11 +381,27 @@ impl StrategyInstance {
         out
     }
 
-    /// 校验策略保存时的账户角色合法性：跨所策略必须指定 1 个主交易所账户及至少 1 个不同交易所的套利目标账户。
+    /// 校验策略保存时的账户角色合法性：主从跨所策略需指定主从异所账户；多所网格衍生品策略需勾选 >= 2 家不同交易所账户。
     pub fn validate_account_roles(&self, registry: &AccountRegistry) -> Result<(), String> {
         if !self.archetype.is_cross_exchange() {
             if self.account_ids.is_empty() {
-                return Err("单所策略请至少勾选 1 个运行交易所账户".to_string());
+                return Err("请至少勾选 1 个运行交易所账户".to_string());
+            }
+            if self.archetype.is_multi_venue_mesh() {
+                let mut distinct_ex = Vec::new();
+                for acc_id in &self.account_ids {
+                    if let Some(ex) = Self::resolve_account_exchange(acc_id, Some(registry), false)
+                    {
+                        if !distinct_ex.contains(&ex) {
+                            distinct_ex.push(ex);
+                        }
+                    }
+                }
+                if distinct_ex.len() < 2 {
+                    return Err(
+                        "跨所双永续策略需至少勾选 2 家不同交易所账户以构建跨所对冲网格".to_string(),
+                    );
+                }
             }
             return Ok(());
         }
@@ -416,22 +452,34 @@ impl StrategyInstance {
         if !self.enabled {
             return false;
         }
+        let rk = opp.route_key.as_str();
         let arch_matches = match opp.strategy {
-            StrategyKind::Spatial => matches!(
-                self.archetype,
-                StrategyArchetype::SpatialTakerTaker
-                    | StrategyArchetype::SpatialMakerTaker
-                    | StrategyArchetype::VipVolumeRebalanceAssist
-            ),
-            StrategyKind::FundingRate => {
-                matches!(
-                    self.archetype,
-                    StrategyArchetype::DerivativesFundingLifecycle
-                )
-            }
-            StrategyKind::Triangular => {
-                matches!(self.archetype, StrategyArchetype::AutoGraphTriangular)
-            }
+            StrategyKind::Spatial => match self.archetype {
+                StrategyArchetype::SpatialTakerTaker => {
+                    !rk.starts_with("maker_taker:")
+                        && !rk.starts_with("perp_spatial:")
+                        && !rk.starts_with("basis_mr:")
+                }
+                StrategyArchetype::SpatialMakerTaker => {
+                    rk.starts_with("maker_taker:") || rk.starts_with("spatial:")
+                }
+                StrategyArchetype::PerpSpatialTaker => rk.starts_with("perp_spatial:"),
+                StrategyArchetype::PerpBasisMeanReversion => rk.starts_with("basis_mr:"),
+                StrategyArchetype::VipVolumeRebalanceAssist => {
+                    !rk.starts_with("maker_taker:") && !rk.starts_with("basis_mr:")
+                }
+                _ => false,
+            },
+            StrategyKind::FundingRate => match self.archetype {
+                StrategyArchetype::DerivativesFundingLifecycle => !rk.starts_with("cross_funding:"),
+                StrategyArchetype::CrossPerpFundingArb => rk.starts_with("cross_funding:"),
+                _ => false,
+            },
+            StrategyKind::Triangular => match self.archetype {
+                StrategyArchetype::AutoGraphTriangular => !rk.starts_with("stable_bridge:"),
+                StrategyArchetype::StablecoinBridgeFx => rk.starts_with("stable_bridge:"),
+                _ => false,
+            },
             StrategyKind::Dislocation => {
                 matches!(self.archetype, StrategyArchetype::DislocationWickSniper)
             }
@@ -1078,6 +1126,54 @@ impl RuleAndInstanceEngine {
                 risk_profile: "HIGH_ALPHA_HEDGED".to_string(),
             },
             StrategyPresetTemplate {
+                template_id: "tpl-cross-perp-funding".to_string(),
+                title_zh: "跨所双永续资金费率差套利模板 (高频机会推荐)".to_string(),
+                title_en: "Cross-Venue Dual-Perp Funding Differential".to_string(),
+                description_zh: "在负费率/低费率交易所做多永续 + 在正费率/高费率交易所做空永续，多空双向吃息，双腿合约低手续费且无需现货底仓。".to_string(),
+                description_en: "Longs Perp on negative/low-funding venue and shorts Perp on positive/high-funding venue to capture funding spread on both legs.".to_string(),
+                archetype: StrategyArchetype::CrossPerpFundingArb,
+                recommended_depth: DepthTier::L2Top5,
+                min_net_spread_bps: dec!(1.8),
+                default_notional_usd: dec!(1200),
+                risk_profile: "LOW_RISK".to_string(),
+            },
+            StrategyPresetTemplate {
+                template_id: "tpl-perp-spatial-ioc".to_string(),
+                title_zh: "跨所双永续极速价差套利模板 (免底仓低手续费)".to_string(),
+                title_en: "Cross-Venue Dual-Perp Spatial Arbitrage".to_string(),
+                description_zh: "双边均使用永续合约并发吃单，总手续费仅约 10 bps（比跨所现货省 60%+），无需预先在各所囤币即可双向捕捉山寨币滞后价差。".to_string(),
+                description_en: "Executes concurrent Perp Long + Perp Short across exchanges with ~60% lower fee hurdle than Spot and zero pre-funded coin inventory.".to_string(),
+                archetype: StrategyArchetype::PerpSpatialTaker,
+                recommended_depth: DepthTier::L2Top5,
+                min_net_spread_bps: dec!(2.0),
+                default_notional_usd: dec!(1000),
+                risk_profile: "BALANCED".to_string(),
+            },
+            StrategyPresetTemplate {
+                template_id: "tpl-perp-basis-zscore".to_string(),
+                title_zh: "跨所永续基差 Z-Score 均值回归模板".to_string(),
+                title_en: "Cross-Perp Spread Z-Score Mean-Reversion".to_string(),
+                description_zh: "实时跟踪各交易所永续价差滚动均值与标准差，当 Z-Score ≥ 2.2 发生统计偏离时反向双边锁仓，回归均值落袋。".to_string(),
+                description_en: "Tracks rolling Perp spread mean and std-dev across exchanges, entering delta-neutral trades when Z-Score >= 2.2.".to_string(),
+                archetype: StrategyArchetype::PerpBasisMeanReversion,
+                recommended_depth: DepthTier::L2Top5,
+                min_net_spread_bps: dec!(2.0),
+                default_notional_usd: dec!(1000),
+                risk_profile: "MODERATE".to_string(),
+            },
+            StrategyPresetTemplate {
+                template_id: "tpl-stablecoin-bridge-fx".to_string(),
+                title_zh: "稳定币桥梁隐含汇率套利模板 (USDC/FDUSD 低费环)".to_string(),
+                title_en: "Zero/Low-Fee Stablecoin Bridge Implied FX".to_string(),
+                description_zh: "利用交易所 USDC/USDT、FDUSD/USDT 零费或超低费稳定币通道，捕捉同一币种在 USDT 与 USDC/FDUSD 计价盘之间的隐含汇率滞后。".to_string(),
+                description_en: "Exploits implied FX lag between USDT and USDC/FDUSD spot books using zero/low-fee stablecoin conversion legs.".to_string(),
+                archetype: StrategyArchetype::StablecoinBridgeFx,
+                recommended_depth: DepthTier::L2Top5,
+                min_net_spread_bps: dec!(1.2),
+                default_notional_usd: dec!(1200),
+                risk_profile: "LOW_RISK".to_string(),
+            },
+            StrategyPresetTemplate {
                 template_id: "tpl-vip-volume-assist".to_string(),
                 title_zh: "VIP 晋升刷量与零提币费跨所搬仓模板".to_string(),
                 title_en: "VIP Volume Farming & Zero-Fee Rebalancer".to_string(),
@@ -1326,31 +1422,45 @@ impl RuleAndInstanceEngine {
                 .filter(|ex| rule.allows_perp_exchange(*ex, registry))
                 .collect();
 
-            let (can_run, participating_ex): (bool, Vec<ExchangeId>) =
-                match lease.archetype_key.as_str() {
-                    "spatial_taker_taker"
-                    | "spatial_maker_taker"
-                    | "vip_volume_rebalance_assist" => (spot_ex.len() >= 2, spot_ex),
-                    "auto_graph_triangular" => (!spot_ex.is_empty(), spot_ex),
-                    "derivatives_funding_lifecycle" => {
-                        let both: Vec<ExchangeId> = spot_ex
-                            .into_iter()
-                            .filter(|ex| perp_ex.contains(ex))
-                            .collect();
-                        (!both.is_empty(), both)
-                    }
-                    "dislocation_wick_sniper" => {
-                        let ok = !spot_ex.is_empty() && !perp_ex.is_empty();
-                        let mut merged = spot_ex;
-                        for ex in perp_ex {
-                            if !merged.contains(&ex) {
-                                merged.push(ex);
-                            }
+            let (can_run, participating_ex): (bool, Vec<ExchangeId>) = match lease
+                .archetype_key
+                .as_str()
+            {
+                "spatial_taker_taker" | "vip_volume_rebalance_assist" => {
+                    (spot_ex.len() >= 2, spot_ex)
+                }
+                "spatial_maker_taker" => {
+                    let mut merged = spot_ex;
+                    for ex in perp_ex {
+                        if !merged.contains(&ex) {
+                            merged.push(ex);
                         }
-                        (ok, merged)
                     }
-                    _ => (!spot_ex.is_empty(), spot_ex),
-                };
+                    (merged.len() >= 2, merged)
+                }
+                "perp_spatial_taker" | "perp_basis_mean_reversion" | "cross_perp_funding_arb" => {
+                    (perp_ex.len() >= 2, perp_ex)
+                }
+                "auto_graph_triangular" | "stablecoin_bridge_fx" => (!spot_ex.is_empty(), spot_ex),
+                "derivatives_funding_lifecycle" => {
+                    let both: Vec<ExchangeId> = spot_ex
+                        .into_iter()
+                        .filter(|ex| perp_ex.contains(ex))
+                        .collect();
+                    (!both.is_empty(), both)
+                }
+                "dislocation_wick_sniper" => {
+                    let ok = !spot_ex.is_empty() && !perp_ex.is_empty();
+                    let mut merged = spot_ex;
+                    for ex in perp_ex {
+                        if !merged.contains(&ex) {
+                            merged.push(ex);
+                        }
+                    }
+                    (ok, merged)
+                }
+                _ => (!spot_ex.is_empty(), spot_ex),
+            };
 
             if can_run {
                 runnable_symbols.push(sym.clone());
@@ -1359,9 +1469,11 @@ impl RuleAndInstanceEngine {
                         union_allowed_exchanges.push(ex);
                     }
                 }
-                if let Some(sp) = rule.min_net_spread_bps_override {
-                    if sp > effective_min_spread {
-                        effective_min_spread = sp;
+                if lease.archetype_key == "spatial_taker_taker" {
+                    if let Some(sp) = rule.min_net_spread_bps_override {
+                        if sp > effective_min_spread {
+                            effective_min_spread = sp;
+                        }
                     }
                 }
                 if let Some(cap) = rule.max_order_usd_override {
@@ -1388,4 +1500,362 @@ impl RuleAndInstanceEngine {
         }
         Some(filtered)
     }
+
+    /// 一键部署多算法全币池影子观测矩阵：自动从已同步上架目录筛选高活跃多所共同交易对，开启币对规则并部署 9 大非 VIP 算法的 `ShadowPaper` 零下单观测实例。
+    pub fn deploy_observation_matrix(
+        &self,
+        catalog: &crate::catalog::InstrumentCatalog,
+        registry: &AccountRegistry,
+        max_usdt_pairs: usize,
+    ) -> ObservationMatrixDeployReport {
+        let enabled_accounts = registry.list();
+        let active_accs: Vec<&crate::accounts::ExchangeAccount> =
+            enabled_accounts.iter().filter(|a| a.enabled).collect();
+        let all_acc_ids: Vec<String> = active_accs.iter().map(|a| a.account_id.clone()).collect();
+
+        let primary_acc_id = active_accs
+            .iter()
+            .min_by_key(|a| exchange_anchor_rank(a.exchange))
+            .map(|a| a.account_id.clone());
+        let target_acc_ids: Vec<String> = active_accs
+            .iter()
+            .filter(|a| Some(a.account_id.as_str()) != primary_acc_id.as_deref())
+            .map(|a| a.account_id.clone())
+            .collect();
+
+        let usdt_symbols = self.populate_multi_venue_usdt_rules(
+            catalog,
+            &active_accs,
+            max_usdt_pairs.clamp(8, 36),
+        );
+        let cross_symbols = self.populate_cross_and_stable_bridge_rules(catalog, &active_accs);
+
+        let mut tri_symbols = usdt_symbols.clone();
+        for c in &cross_symbols {
+            if !tri_symbols.contains(c) {
+                tri_symbols.push(c.clone());
+            }
+        }
+
+        let instances_deployed = self.upsert_observation_shadow_instances(
+            &usdt_symbols,
+            &tri_symbols,
+            &all_acc_ids,
+            primary_acc_id,
+            &target_acc_ids,
+        );
+
+        ObservationMatrixDeployReport {
+            usdt_symbols_activated: usdt_symbols,
+            cross_and_stable_symbols_activated: cross_symbols,
+            observation_instances_deployed: instances_deployed,
+        }
+    }
+
+    fn populate_multi_venue_usdt_rules(
+        &self,
+        catalog: &crate::catalog::InstrumentCatalog,
+        active_accs: &[&crate::accounts::ExchangeAccount],
+        max_usdt_pairs: usize,
+    ) -> Vec<String> {
+        const FALLBACK_USDT_PAIRS: &[&str] = &[
+            "BTC/USDT",
+            "ETH/USDT",
+            "SOL/USDT",
+            "BNB/USDT",
+            "XRP/USDT",
+            "DOGE/USDT",
+            "SUI/USDT",
+            "ARB/USDT",
+            "AVAX/USDT",
+            "LINK/USDT",
+            "ADA/USDT",
+            "LTC/USDT",
+            "DOT/USDT",
+            "NEAR/USDT",
+            "APT/USDT",
+            "OP/USDT",
+            "TRX/USDT",
+            "TON/USDT",
+            "FIL/USDT",
+            "ATOM/USDT",
+            "UNI/USDT",
+            "BCH/USDT",
+            "PEPE/USDT",
+            "WIF/USDT",
+        ];
+
+        let recommended = catalog.recommend_multi_venue_active_pairs(2, max_usdt_pairs);
+        let target_syms: Vec<String> = if recommended.len() >= 6 {
+            recommended.into_iter().map(|r| r.symbol).collect()
+        } else {
+            FALLBACK_USDT_PAIRS
+                .iter()
+                .take(max_usdt_pairs)
+                .map(|s| (*s).to_string())
+                .collect()
+        };
+
+        let mut activated = Vec::with_capacity(target_syms.len());
+        for sym in target_syms {
+            let (spot_ids, perp_ids) =
+                Self::resolve_listed_accounts_for_symbol(catalog, active_accs, &sym);
+            if spot_ids.is_empty() && perp_ids.is_empty() {
+                continue;
+            }
+            let is_major = matches!(
+                sym.as_str(),
+                "BTC/USDT" | "ETH/USDT" | "SOL/USDT" | "BNB/USDT"
+            );
+            let rule = match self.get_rule(&sym) {
+                Some(mut existing) => {
+                    existing.enabled = true;
+                    existing.spot_account_ids = spot_ids;
+                    existing.perp_account_ids = perp_ids;
+                    existing
+                }
+                None => SymbolRoutingRule {
+                    symbol: sym.clone(),
+                    enabled: true,
+                    category_tag: if is_major { "MAJOR" } else { "ALTCOIN" }.to_string(),
+                    spot_account_ids: spot_ids,
+                    perp_account_ids: perp_ids,
+                    blocked_directions: Vec::new(),
+                    depth_tier_override: Some(DepthTier::L2Top5),
+                    min_net_spread_bps_override: None,
+                    max_order_usd_override: Some(if is_major { dec!(2500) } else { dec!(1000) }),
+                    slippage_bps_override: None,
+                },
+            };
+            self.upsert_rule(rule);
+            activated.push(sym);
+        }
+        activated
+    }
+
+    fn populate_cross_and_stable_bridge_rules(
+        &self,
+        catalog: &crate::catalog::InstrumentCatalog,
+        active_accs: &[&crate::accounts::ExchangeAccount],
+    ) -> Vec<String> {
+        const BRIDGE_AND_CROSS_PAIRS: &[(&str, &str)] = &[
+            ("ETH/BTC", "CROSS"),
+            ("SOL/BTC", "CROSS"),
+            ("SOL/ETH", "CROSS"),
+            ("XRP/BTC", "CROSS"),
+            ("BNB/BTC", "CROSS"),
+            ("USDC/USDT", "STABLE_FX"),
+            ("FDUSD/USDT", "STABLE_FX"),
+            ("BTC/USDC", "STABLE_FX"),
+            ("ETH/USDC", "STABLE_FX"),
+            ("SOL/USDC", "STABLE_FX"),
+            ("BTC/FDUSD", "STABLE_FX"),
+            ("ETH/FDUSD", "STABLE_FX"),
+            ("SOL/FDUSD", "STABLE_FX"),
+        ];
+
+        let mut activated = Vec::new();
+        for &(sym, category) in BRIDGE_AND_CROSS_PAIRS {
+            let (spot_ids, _) = Self::resolve_listed_accounts_for_symbol(catalog, active_accs, sym);
+            if spot_ids.is_empty() {
+                continue;
+            }
+            let rule = match self.get_rule(sym) {
+                Some(mut existing) => {
+                    existing.enabled = true;
+                    existing.spot_account_ids = spot_ids;
+                    existing
+                }
+                None => SymbolRoutingRule {
+                    symbol: sym.to_string(),
+                    enabled: true,
+                    category_tag: category.to_string(),
+                    spot_account_ids: spot_ids,
+                    perp_account_ids: Vec::new(),
+                    blocked_directions: Vec::new(),
+                    depth_tier_override: Some(DepthTier::L2Top5),
+                    min_net_spread_bps_override: None,
+                    max_order_usd_override: Some(dec!(1500)),
+                    slippage_bps_override: None,
+                },
+            };
+            self.upsert_rule(rule);
+            activated.push(sym.to_string());
+        }
+        activated
+    }
+
+    fn resolve_listed_accounts_for_symbol(
+        catalog: &crate::catalog::InstrumentCatalog,
+        active_accs: &[&crate::accounts::ExchangeAccount],
+        symbol: &str,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut spot_ids = Vec::new();
+        let mut perp_ids = Vec::new();
+        for acc in active_accs {
+            if catalog.is_pair_listed(acc.exchange, symbol, InstrumentType::Spot) {
+                spot_ids.push(acc.account_id.clone());
+            }
+            if symbol.ends_with("/USDT")
+                && catalog.is_pair_listed(acc.exchange, symbol, InstrumentType::Perp)
+            {
+                perp_ids.push(acc.account_id.clone());
+            }
+        }
+        (spot_ids, perp_ids)
+    }
+
+    fn upsert_observation_shadow_instances(
+        &self,
+        usdt_symbols: &[String],
+        tri_symbols: &[String],
+        all_acc_ids: &[String],
+        primary_acc_id: Option<String>,
+        target_acc_ids: &[String],
+    ) -> Vec<String> {
+        struct ObservationSeedSpec<'a> {
+            id: &'a str,
+            name: &'a str,
+            archetype: StrategyArchetype,
+            symbols: &'a [String],
+            min_bps: Decimal,
+            notional_usd: Decimal,
+        }
+
+        let specs = [
+            ObservationSeedSpec {
+                id: "obs-spatial-spot",
+                name: "观测-跨所现货双吃 (Spot Taker)",
+                archetype: StrategyArchetype::SpatialTakerTaker,
+                symbols: usdt_symbols,
+                min_bps: dec!(3.0),
+                notional_usd: dec!(800),
+            },
+            ObservationSeedSpec {
+                id: "obs-maker-taker",
+                name: "观测-主从被动挂单对冲 (Maker-Taker)",
+                archetype: StrategyArchetype::SpatialMakerTaker,
+                symbols: usdt_symbols,
+                min_bps: dec!(1.8),
+                notional_usd: dec!(800),
+            },
+            ObservationSeedSpec {
+                id: "obs-perp-spatial",
+                name: "观测-跨所双永续极速价差 (Dual-Perp)",
+                archetype: StrategyArchetype::PerpSpatialTaker,
+                symbols: usdt_symbols,
+                min_bps: dec!(1.8),
+                notional_usd: dec!(800),
+            },
+            ObservationSeedSpec {
+                id: "obs-perp-basis-mr",
+                name: "观测-永续基差 Z-Score 均值回归",
+                archetype: StrategyArchetype::PerpBasisMeanReversion,
+                symbols: usdt_symbols,
+                min_bps: dec!(2.0),
+                notional_usd: dec!(800),
+            },
+            ObservationSeedSpec {
+                id: "obs-spot-funding",
+                name: "观测-同所期现吃资金费 (Spot-Perp)",
+                archetype: StrategyArchetype::DerivativesFundingLifecycle,
+                symbols: usdt_symbols,
+                min_bps: dec!(2.0),
+                notional_usd: dec!(1000),
+            },
+            ObservationSeedSpec {
+                id: "obs-cross-perp-funding",
+                name: "观测-跨所双永续资金费率差",
+                archetype: StrategyArchetype::CrossPerpFundingArb,
+                symbols: usdt_symbols,
+                min_bps: dec!(1.5),
+                notional_usd: dec!(1000),
+            },
+            ObservationSeedSpec {
+                id: "obs-auto-triangular",
+                name: "观测-单所三币种汇率闭环",
+                archetype: StrategyArchetype::AutoGraphTriangular,
+                symbols: tri_symbols,
+                min_bps: dec!(2.2),
+                notional_usd: dec!(1000),
+            },
+            ObservationSeedSpec {
+                id: "obs-stablecoin-bridge",
+                name: "观测-稳定币桥梁隐含汇率 (USDC/FDUSD)",
+                archetype: StrategyArchetype::StablecoinBridgeFx,
+                symbols: tri_symbols,
+                min_bps: dec!(1.0),
+                notional_usd: dec!(1000),
+            },
+            ObservationSeedSpec {
+                id: "obs-dislocation-wick",
+                name: "观测-主从盘异常插针与脱钩狙击",
+                archetype: StrategyArchetype::DislocationWickSniper,
+                symbols: usdt_symbols,
+                min_bps: dec!(140.0),
+                notional_usd: dec!(600),
+            },
+        ];
+
+        let mut ids = Vec::with_capacity(specs.len());
+        for sp in specs {
+            if sp.symbols.is_empty() || all_acc_ids.is_empty() {
+                continue;
+            }
+            if sp.archetype.is_cross_exchange()
+                && (primary_acc_id.is_none() || target_acc_ids.is_empty())
+            {
+                continue;
+            }
+            let prev = self.instances.read().get(sp.id).cloned();
+            let inst = StrategyInstance {
+                instance_id: sp.id.to_string(),
+                name: sp.name.to_string(),
+                archetype: sp.archetype,
+                stage: InstanceLifecycleStage::ShadowPaper,
+                enabled: true,
+                allocated_capital_usd: dec!(15000),
+                symbols: sp.symbols.to_vec(),
+                account_ids: all_acc_ids.to_vec(),
+                primary_account_id: if sp.archetype.is_cross_exchange() {
+                    primary_acc_id.clone()
+                } else {
+                    None
+                },
+                target_account_ids: if sp.archetype.is_cross_exchange() {
+                    target_acc_ids.to_vec()
+                } else {
+                    Vec::new()
+                },
+                depth_tier: DepthTier::L2Top5,
+                min_net_spread_bps: sp.min_bps,
+                order_notional_usd: sp.notional_usd,
+                maker_timeout_ms: if sp.archetype == StrategyArchetype::SpatialMakerTaker {
+                    2200
+                } else {
+                    0
+                },
+                twap_slice_usd: sp.notional_usd,
+                max_breakeven_days: dec!(2.0),
+                daily_fee_budget_usd: Decimal::ZERO,
+                realized_pnl_usd: prev.as_ref().map_or(Decimal::ZERO, |p| p.realized_pnl_usd),
+                trades_count: prev.as_ref().map_or(0, |p| p.trades_count),
+                shadow_signals_count: prev.as_ref().map_or(0, |p| p.shadow_signals_count),
+                alpha_decay_50ms_survival_pct: prev
+                    .as_ref()
+                    .map_or(dec!(90.0), |p| p.alpha_decay_50ms_survival_pct),
+            };
+            self.upsert_instance(inst);
+            ids.push(sp.id.to_string());
+        }
+        ids
+    }
+}
+
+/// 一键部署多算法全币池影子观测矩阵的执行摘要。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObservationMatrixDeployReport {
+    pub usdt_symbols_activated: Vec<String>,
+    pub cross_and_stable_symbols_activated: Vec<String>,
+    pub observation_instances_deployed: Vec<String>,
 }

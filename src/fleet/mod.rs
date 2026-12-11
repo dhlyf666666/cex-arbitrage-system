@@ -250,13 +250,18 @@ impl ClusterFleetCoordinator {
 
     pub fn determine_primary_affinity(archetype: StrategyArchetype) -> ExchangeId {
         match archetype {
-            StrategyArchetype::AutoGraphTriangular => ExchangeId::Binance,
-            StrategyArchetype::DerivativesFundingLifecycle => ExchangeId::Okx,
-            StrategyArchetype::DislocationWickSniper => ExchangeId::Bybit,
-            StrategyArchetype::SpatialMakerTaker => ExchangeId::Bybit,
-            StrategyArchetype::SpatialTakerTaker | StrategyArchetype::VipVolumeRebalanceAssist => {
+            StrategyArchetype::AutoGraphTriangular | StrategyArchetype::StablecoinBridgeFx => {
                 ExchangeId::Binance
             }
+            StrategyArchetype::DerivativesFundingLifecycle
+            | StrategyArchetype::CrossPerpFundingArb => ExchangeId::Okx,
+            StrategyArchetype::DislocationWickSniper | StrategyArchetype::SpatialMakerTaker => {
+                ExchangeId::Bybit
+            }
+            StrategyArchetype::SpatialTakerTaker
+            | StrategyArchetype::PerpSpatialTaker
+            | StrategyArchetype::PerpBasisMeanReversion
+            | StrategyArchetype::VipVolumeRebalanceAssist => ExchangeId::Binance,
         }
     }
 
@@ -765,7 +770,10 @@ impl ClusterFleetCoordinator {
                 && matches!(
                     i.archetype,
                     StrategyArchetype::SpatialTakerTaker
+                        | StrategyArchetype::PerpSpatialTaker
+                        | StrategyArchetype::PerpBasisMeanReversion
                         | StrategyArchetype::DerivativesFundingLifecycle
+                        | StrategyArchetype::CrossPerpFundingArb
                 )
         });
 
@@ -1102,14 +1110,20 @@ impl ClusterFleetCoordinator {
                             inst.archetype,
                             StrategyArchetype::SpatialTakerTaker
                                 | StrategyArchetype::SpatialMakerTaker
+                                | StrategyArchetype::PerpSpatialTaker
+                                | StrategyArchetype::PerpBasisMeanReversion
                                 | StrategyArchetype::VipVolumeRebalanceAssist
                         ),
-                        StrategyKind::FundingRate => {
-                            inst.archetype == StrategyArchetype::DerivativesFundingLifecycle
-                        }
-                        StrategyKind::Triangular => {
-                            inst.archetype == StrategyArchetype::AutoGraphTriangular
-                        }
+                        StrategyKind::FundingRate => matches!(
+                            inst.archetype,
+                            StrategyArchetype::DerivativesFundingLifecycle
+                                | StrategyArchetype::CrossPerpFundingArb
+                        ),
+                        StrategyKind::Triangular => matches!(
+                            inst.archetype,
+                            StrategyArchetype::AutoGraphTriangular
+                                | StrategyArchetype::StablecoinBridgeFx
+                        ),
                         StrategyKind::Dislocation => {
                             inst.archetype == StrategyArchetype::DislocationWickSniper
                         }

@@ -55,6 +55,212 @@ pub struct PnlPoint {
     pub drawdown_usd: Decimal,
 }
 
+/// 单个套利算法的机会捕获统计与对比快照（用于观测对比哪类算法机会数量最多、平均净利与预期收益最高）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlgorithmOpportunityStat {
+    pub algorithm_key: String,
+    pub label_zh: String,
+    pub label_en: String,
+    pub archetype_key: String,
+    pub opportunities_count: u64,
+    pub share_pct: Decimal,
+    pub avg_net_edge_bps: Decimal,
+    pub max_net_edge_bps: Decimal,
+    pub cumulative_expected_profit_usd: Decimal,
+    pub unique_symbols_count: usize,
+    pub top_symbol: Option<String>,
+    pub last_route_key: Option<String>,
+    pub last_detected_at_ms: Option<i64>,
+}
+
+struct AlgorithmDescriptor {
+    key: &'static str,
+    label_zh: &'static str,
+    label_en: &'static str,
+    archetype_key: &'static str,
+}
+
+const CANONICAL_ALGORITHMS: [AlgorithmDescriptor; 9] = [
+    AlgorithmDescriptor {
+        key: "cross_funding",
+        label_zh: "跨所双永续费率差",
+        label_en: "Cross-Perp Funding Diff",
+        archetype_key: "cross_perp_funding_arb",
+    },
+    AlgorithmDescriptor {
+        key: "perp_spatial",
+        label_zh: "跨所双永续极速价差",
+        label_en: "Cross-Perp Spatial Taker",
+        archetype_key: "perp_spatial_taker",
+    },
+    AlgorithmDescriptor {
+        key: "maker_taker",
+        label_zh: "主从被动挂单对冲",
+        label_en: "Lead-Lag Maker-Taker",
+        archetype_key: "spatial_maker_taker",
+    },
+    AlgorithmDescriptor {
+        key: "basis_mr",
+        label_zh: "永续基差 Z-Score 回归",
+        label_en: "Perp Z-Score Mean-Rev",
+        archetype_key: "perp_basis_mean_reversion",
+    },
+    AlgorithmDescriptor {
+        key: "spatial_spot",
+        label_zh: "跨所现货双边吃单",
+        label_en: "Cross-CEX Spot Taker",
+        archetype_key: "spatial_taker_taker",
+    },
+    AlgorithmDescriptor {
+        key: "spot_funding",
+        label_zh: "同所期现资金费吃息",
+        label_en: "Single-Venue Spot-Perp",
+        archetype_key: "derivatives_funding_lifecycle",
+    },
+    AlgorithmDescriptor {
+        key: "stable_bridge",
+        label_zh: "稳定币桥梁隐含汇率",
+        label_en: "Stablecoin Bridge FX",
+        archetype_key: "stablecoin_bridge_fx",
+    },
+    AlgorithmDescriptor {
+        key: "triangular",
+        label_zh: "单所三角汇率闭环",
+        label_en: "Triangular Cycle",
+        archetype_key: "auto_graph_triangular",
+    },
+    AlgorithmDescriptor {
+        key: "dislocation",
+        label_zh: "主从盘插针脱钩狙击",
+        label_en: "Dislocation Wick Sniper",
+        archetype_key: "dislocation_wick_sniper",
+    },
+];
+
+/// 根据机会 `route_key` 前缀与策略枚举精确归属到 9 大套利算法标识。
+pub fn classify_opportunity_algorithm_key(opp: &ArbitrageOpportunity) -> &'static str {
+    let rk = opp.route_key.as_str();
+    if rk.starts_with("maker_taker:") {
+        "maker_taker"
+    } else if rk.starts_with("perp_spatial:") {
+        "perp_spatial"
+    } else if rk.starts_with("basis_mr:") {
+        "basis_mr"
+    } else if rk.starts_with("cross_funding:") {
+        "cross_funding"
+    } else if rk.starts_with("stable_bridge:") {
+        "stable_bridge"
+    } else if rk.starts_with("dislocation:") || opp.strategy == StrategyKind::Dislocation {
+        "dislocation"
+    } else if rk.starts_with("tri:") || opp.strategy == StrategyKind::Triangular {
+        "triangular"
+    } else if rk.starts_with("funding:") || opp.strategy == StrategyKind::FundingRate {
+        "spot_funding"
+    } else {
+        "spatial_spot"
+    }
+}
+
+#[derive(Default)]
+struct AlgorithmStatAccumulator {
+    count: u64,
+    sum_net_edge_bps: Decimal,
+    max_net_edge_bps: Decimal,
+    sum_expected_profit_usd: Decimal,
+    symbol_hits: std::collections::HashMap<String, u64>,
+    last_route_key: Option<String>,
+    last_detected_at_ms: Option<i64>,
+}
+
+impl AlgorithmStatAccumulator {
+    fn observe(&mut self, opp: &ArbitrageOpportunity) {
+        self.count += 1;
+        self.sum_net_edge_bps += opp.net_edge_bps;
+        if self.count == 1 || opp.net_edge_bps > self.max_net_edge_bps {
+            self.max_net_edge_bps = opp.net_edge_bps;
+        }
+        self.sum_expected_profit_usd += opp.expected_profit_usd;
+        if let Some(sym) = opp.legs.first().map(|l| l.symbol.as_str()) {
+            *self.symbol_hits.entry(sym.to_string()).or_insert(0) += 1;
+        }
+        let is_newer = self
+            .last_detected_at_ms
+            .is_none_or(|prev_ts| opp.detected_at_ms >= prev_ts);
+        if is_newer {
+            self.last_detected_at_ms = Some(opp.detected_at_ms);
+            self.last_route_key = Some(opp.route_key.clone());
+        }
+    }
+}
+
+fn build_algorithm_leaderboard(
+    accumulators: &std::collections::HashMap<&'static str, AlgorithmStatAccumulator>,
+) -> Vec<AlgorithmOpportunityStat> {
+    let total_counted: u64 = accumulators.values().map(|a| a.count).sum();
+    let mut rows: Vec<AlgorithmOpportunityStat> = CANONICAL_ALGORITHMS
+        .iter()
+        .map(|desc| {
+            let Some(acc) = accumulators.get(desc.key) else {
+                return AlgorithmOpportunityStat {
+                    algorithm_key: desc.key.to_string(),
+                    label_zh: desc.label_zh.to_string(),
+                    label_en: desc.label_en.to_string(),
+                    archetype_key: desc.archetype_key.to_string(),
+                    opportunities_count: 0,
+                    share_pct: Decimal::ZERO,
+                    avg_net_edge_bps: Decimal::ZERO,
+                    max_net_edge_bps: Decimal::ZERO,
+                    cumulative_expected_profit_usd: Decimal::ZERO,
+                    unique_symbols_count: 0,
+                    top_symbol: None,
+                    last_route_key: None,
+                    last_detected_at_ms: None,
+                };
+            };
+            let avg_bps = if acc.count > 0 {
+                (acc.sum_net_edge_bps / Decimal::from(acc.count)).round_dp(2)
+            } else {
+                Decimal::ZERO
+            };
+            let share_pct = if total_counted > 0 && acc.count > 0 {
+                ((Decimal::from(acc.count) * dec!(100)) / Decimal::from(total_counted)).round_dp(1)
+            } else {
+                Decimal::ZERO
+            };
+            let top_symbol = acc
+                .symbol_hits
+                .iter()
+                .max_by_key(|(_, cnt)| *cnt)
+                .map(|(sym, _)| sym.clone());
+            AlgorithmOpportunityStat {
+                algorithm_key: desc.key.to_string(),
+                label_zh: desc.label_zh.to_string(),
+                label_en: desc.label_en.to_string(),
+                archetype_key: desc.archetype_key.to_string(),
+                opportunities_count: acc.count,
+                share_pct,
+                avg_net_edge_bps: avg_bps,
+                max_net_edge_bps: acc.max_net_edge_bps.round_dp(2),
+                cumulative_expected_profit_usd: acc.sum_expected_profit_usd.round_dp(4),
+                unique_symbols_count: acc.symbol_hits.len(),
+                top_symbol,
+                last_route_key: acc.last_route_key.clone(),
+                last_detected_at_ms: acc.last_detected_at_ms,
+            }
+        })
+        .collect();
+
+    rows.sort_by(|a, b| {
+        b.opportunities_count
+            .cmp(&a.opportunities_count)
+            .then_with(|| {
+                b.cumulative_expected_profit_usd
+                    .cmp(&a.cumulative_expected_profit_usd)
+            })
+    });
+    rows
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineStatsSnapshot {
     pub execution_mode: ExecutionMode,
@@ -93,6 +299,8 @@ pub struct DashboardStatePayload {
     pub funding: Vec<FundingRateTick>,
     pub wallets: Vec<ExchangeWalletView>,
     pub recent_opportunities: Vec<ArbitrageOpportunity>,
+    #[serde(default)]
+    pub algorithm_stats: Vec<AlgorithmOpportunityStat>,
     pub recent_executions: Vec<ExecutionReport>,
     pub pnl_curve: Vec<PnlPoint>,
     // v1.0 ~ v3.0 Enterprise Domain, Partitioned Runtime & Distributed Worker Fleet Snapshots
@@ -125,6 +333,7 @@ struct TelemetryInner {
     last_latency_us: u64,
     total_latency_us: u64,
     recent_opportunities: VecDeque<ArbitrageOpportunity>,
+    algorithm_accumulators: std::collections::HashMap<&'static str, AlgorithmStatAccumulator>,
     recent_executions: VecDeque<ExecutionReport>,
     pnl_curve: VecDeque<PnlPoint>,
 }
@@ -304,13 +513,22 @@ impl ArbitrageEngine {
             recent_execs.push_back(e);
         }
 
-        let persisted_opps = db.load_recent_opportunities(35).unwrap_or_default();
+        let persisted_opps = db.load_recent_opportunities(2000).unwrap_or_default();
         let persisted_opp_total = db.count_opportunities().unwrap_or(0);
-        let mut recent_opps = VecDeque::with_capacity(40);
-        for opp in persisted_opps {
-            recent_opps.push_back(opp);
+        let mut recent_opps = VecDeque::with_capacity(64);
+        let mut initial_algo_acc: std::collections::HashMap<
+            &'static str,
+            AlgorithmStatAccumulator,
+        > = std::collections::HashMap::new();
+        for (idx, opp) in persisted_opps.into_iter().enumerate() {
+            let algo_key = classify_opportunity_algorithm_key(&opp);
+            initial_algo_acc.entry(algo_key).or_default().observe(&opp);
+            if idx < 60 {
+                recent_opps.push_back(opp);
+            }
         }
-        let initial_opps_detected = persisted_opp_total.max(recent_opps.len() as u64);
+        let hydrated_algo_total: u64 = initial_algo_acc.values().map(|a| a.count).sum();
+        let initial_opps_detected = persisted_opp_total.max(hydrated_algo_total);
 
         let now_ms = Utc::now().timestamp_millis();
         let mut initial_curve = VecDeque::with_capacity(200);
@@ -365,6 +583,7 @@ impl ArbitrageEngine {
                 last_latency_us: 0,
                 total_latency_us: 0,
                 recent_opportunities: recent_opps,
+                algorithm_accumulators: initial_algo_acc,
                 recent_executions: recent_execs,
                 pnl_curve: initial_curve,
             })),
@@ -690,6 +909,12 @@ impl ArbitrageEngine {
         self.telemetry.read().cumulative_pnl_usd
     }
 
+    /// 返回当前按捕获次数降序排列的 9 大套利算法机会对比统计榜。
+    pub fn algorithm_opportunity_stats(&self) -> Vec<AlgorithmOpportunityStat> {
+        let guard = self.telemetry.read();
+        build_algorithm_leaderboard(&guard.algorithm_accumulators)
+    }
+
     /// 接收分布式工作节点推送的实时套利信号，执行路由窗口去重、记录结构化日志并启动 50ms 衰减追踪；返回是否为新有效信号。
     pub fn ingest_remote_opportunity(&self, opp: ArbitrageOpportunity) -> bool {
         let now_ms = Utc::now().timestamp_millis();
@@ -714,7 +939,13 @@ impl ArbitrageEngine {
             return false;
         }
         guard.opportunities_detected += 1;
-        if guard.recent_opportunities.len() >= 35 {
+        let algo_key = classify_opportunity_algorithm_key(&opp);
+        guard
+            .algorithm_accumulators
+            .entry(algo_key)
+            .or_default()
+            .observe(&opp);
+        if guard.recent_opportunities.len() >= 60 {
             guard.recent_opportunities.pop_back();
         }
         guard.recent_opportunities.push_front(opp.clone());
@@ -826,6 +1057,7 @@ impl ArbitrageEngine {
         guard.last_latency_us = 0;
         guard.total_latency_us = 0;
         guard.recent_opportunities.clear();
+        guard.algorithm_accumulators.clear();
         guard.recent_executions.clear();
         guard.pnl_curve.clear();
         guard.pnl_curve.push_back(PnlPoint {
@@ -1311,7 +1543,13 @@ impl ArbitrageEngine {
                 });
                 if !recently_logged {
                     guard.opportunities_detected += 1;
-                    if guard.recent_opportunities.len() >= 35 {
+                    let algo_key = classify_opportunity_algorithm_key(opp);
+                    guard
+                        .algorithm_accumulators
+                        .entry(algo_key)
+                        .or_default()
+                        .observe(opp);
+                    if guard.recent_opportunities.len() >= 60 {
                         guard.recent_opportunities.pop_back();
                     }
                     guard.recent_opportunities.push_front(opp.clone());
@@ -1717,6 +1955,7 @@ impl ArbitrageEngine {
             funding: self.store.all_funding(),
             wallets: self.portfolio.snapshot_wallets(&self.store),
             recent_opportunities: guard.recent_opportunities.iter().cloned().collect(),
+            algorithm_stats: build_algorithm_leaderboard(&guard.algorithm_accumulators),
             recent_executions: guard.recent_executions.iter().cloned().collect(),
             pnl_curve: guard.pnl_curve.iter().cloned().collect(),
             accounts: self.account_registry.list(),

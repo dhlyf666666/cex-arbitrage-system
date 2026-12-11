@@ -1357,4 +1357,67 @@ impl InstrumentCatalog {
         rows.truncate(cap);
         (total, rows)
     }
+
+    /// 基于已同步的多交易所上架目录自动筛选高覆盖度、高活跃度多所共同上架 USDT 交易对（优先同时覆盖主流锚定所与二线目标所的活跃币种）。
+    pub fn recommend_multi_venue_active_pairs(
+        &self,
+        min_venues: usize,
+        max_pairs: usize,
+    ) -> Vec<AggregatedPairListing> {
+        const ACTIVE_BASES: &[&str] = &[
+            "BTC", "ETH", "SOL", "BNB", "XRP", "DOGE", "SUI", "ARB", "AVAX", "LINK", "ADA", "LTC",
+            "DOT", "NEAR", "APT", "OP", "TRX", "TON", "FIL", "ATOM", "UNI", "BCH", "PEPE", "WIF",
+            "ETC", "AAVE",
+        ];
+        const STABLE_BASES: &[&str] = &["USDC", "FDUSD", "DAI", "TUSD", "USDP", "BUSD", "USDE"];
+
+        let priority_set: HashSet<String> =
+            ACTIVE_BASES.iter().map(|b| format!("{}/USDT", b)).collect();
+        let (_, mut candidates) = self.query_aggregated_pairs(
+            &CatalogFilterQuery {
+                exchange: None,
+                instrument: None,
+                quote_asset: Some("USDT".to_string()),
+                keyword: None,
+                abnormal_only: false,
+                min_venues: min_venues.max(2),
+                limit: 600,
+            },
+            &priority_set,
+        );
+
+        candidates.retain(|item| !STABLE_BASES.contains(&item.base_asset.as_str()));
+        candidates.sort_by(|a, b| {
+            let score = |row: &AggregatedPairListing| -> (bool, bool, usize, usize) {
+                let has_tier1 = row
+                    .spot_exchanges
+                    .iter()
+                    .chain(&row.perp_exchanges)
+                    .any(|e| {
+                        matches!(e, ExchangeId::Binance | ExchangeId::Okx | ExchangeId::Bybit)
+                    });
+                let has_tier2 = row
+                    .spot_exchanges
+                    .iter()
+                    .chain(&row.perp_exchanges)
+                    .any(|e| matches!(e, ExchangeId::Hotcoin | ExchangeId::Astralx));
+                let active_idx = ACTIVE_BASES
+                    .iter()
+                    .position(|x| *x == row.base_asset)
+                    .unwrap_or(999);
+                let coverage = row.spot_exchanges.len() + row.perp_exchanges.len();
+                (
+                    has_tier1 && (has_tier2 || coverage >= 4),
+                    active_idx < 999,
+                    coverage,
+                    999usize.saturating_sub(active_idx),
+                )
+            };
+            score(b)
+                .cmp(&score(a))
+                .then_with(|| a.symbol.cmp(&b.symbol))
+        });
+        candidates.truncate(max_pairs.clamp(4, 60));
+        candidates
+    }
 }

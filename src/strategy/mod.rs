@@ -149,13 +149,11 @@ impl StrategyEngine {
 
         if !usdt_dirty.is_empty() {
             if sys_cfg.strategies.spatial.enabled {
-                let mut sub_cfg = sys_cfg.strategies.spatial.clone();
-                sub_cfg.symbols = usdt_dirty.clone();
                 match sandbox.execute_isolated("core-spatial", "Cross-CEX Spatial Engine", || {
-                    SpatialArbitrageStrategy::evaluate_with_config(
-                        &sub_cfg,
+                    SpatialArbitrageStrategy::evaluate_for_symbols(
+                        &sys_cfg,
+                        &usdt_dirty,
                         store,
-                        &sys_cfg.exchanges,
                         portfolio,
                         now_ms,
                     )
@@ -167,11 +165,10 @@ impl StrategyEngine {
             }
 
             if sys_cfg.strategies.funding.enabled {
-                let mut sub_cfg = sys_cfg.strategies.funding.clone();
-                sub_cfg.symbols = usdt_dirty.clone();
                 match sandbox.execute_isolated("core-funding", "Spot-Perp Funding Engine", || {
-                    FundingRateStrategy::evaluate_with_config(
-                        &sub_cfg,
+                    FundingRateStrategy::evaluate_for_symbols(
+                        &sys_cfg.strategies.funding,
+                        &usdt_dirty,
                         store,
                         &sys_cfg.exchanges,
                         now_ms,

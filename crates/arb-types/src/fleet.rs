@@ -133,13 +133,34 @@ impl StrategyAssignmentLease {
         if !self.enabled {
             return false;
         }
+        let rk = opp.route_key.as_str();
         let arch_matches = match opp.strategy {
-            StrategyKind::Spatial => matches!(
-                self.archetype_key.as_str(),
-                "spatial_taker_taker" | "spatial_maker_taker" | "vip_volume_rebalance_assist"
-            ),
-            StrategyKind::FundingRate => self.archetype_key == "derivatives_funding_lifecycle",
-            StrategyKind::Triangular => self.archetype_key == "auto_graph_triangular",
+            StrategyKind::Spatial => match self.archetype_key.as_str() {
+                "spatial_taker_taker" => {
+                    !rk.starts_with("maker_taker:")
+                        && !rk.starts_with("perp_spatial:")
+                        && !rk.starts_with("basis_mr:")
+                }
+                "spatial_maker_taker" => {
+                    rk.starts_with("maker_taker:") || rk.starts_with("spatial:")
+                }
+                "perp_spatial_taker" => rk.starts_with("perp_spatial:"),
+                "perp_basis_mean_reversion" => rk.starts_with("basis_mr:"),
+                "vip_volume_rebalance_assist" => {
+                    !rk.starts_with("maker_taker:") && !rk.starts_with("basis_mr:")
+                }
+                _ => false,
+            },
+            StrategyKind::FundingRate => match self.archetype_key.as_str() {
+                "derivatives_funding_lifecycle" => !rk.starts_with("cross_funding:"),
+                "cross_perp_funding_arb" => rk.starts_with("cross_funding:"),
+                _ => false,
+            },
+            StrategyKind::Triangular => match self.archetype_key.as_str() {
+                "auto_graph_triangular" => !rk.starts_with("stable_bridge:"),
+                "stablecoin_bridge_fx" => rk.starts_with("stable_bridge:"),
+                _ => false,
+            },
             StrategyKind::Dislocation => self.archetype_key == "dislocation_wick_sniper",
         };
         if !arch_matches {
@@ -158,11 +179,15 @@ impl StrategyAssignmentLease {
         }
 
         if let Some(primary_ex) = self.primary_exchange {
-            if !self.target_exchanges.is_empty()
+            let enforce_roles = !self.target_exchanges.is_empty()
                 && matches!(
-                    opp.strategy,
-                    StrategyKind::Spatial | StrategyKind::Dislocation
-                )
+                    self.archetype_key.as_str(),
+                    "spatial_taker_taker"
+                        | "spatial_maker_taker"
+                        | "vip_volume_rebalance_assist"
+                        | "dislocation_wick_sniper"
+                );
+            if enforce_roles
                 && !cross_exchange_legs_match_roles(
                     &self.archetype_key,
                     opp,

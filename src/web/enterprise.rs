@@ -1181,6 +1181,69 @@ pub async fn instantiate_preset(
     .into_response()
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct DeployObservationMatrixPayload {
+    pub max_usdt_pairs: Option<usize>,
+}
+
+/// 查询 9 大套利算法的机会捕获数量、占比、平均净利（bps）与累计预期收益对比榜。
+pub async fn get_algorithm_opportunity_stats(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    if let Err(err) = resolve_request_session(&headers, &engine) {
+        return err.into_response();
+    }
+    Json(json!({
+        "ok": true,
+        "algorithm_stats": engine.algorithm_opportunity_stats(),
+    }))
+    .into_response()
+}
+
+/// 一键部署多算法全币池影子观测矩阵：自动从已同步目录开启高活跃多所共同交易对并部署 9 大非 VIP 算法的 `ShadowPaper` 零下单观测实例。
+pub async fn deploy_observation_matrix(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    payload: Option<Json<DeployObservationMatrixPayload>>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    let max_pairs = payload
+        .and_then(|Json(p)| p.max_usdt_pairs)
+        .unwrap_or(24)
+        .clamp(8, 36);
+    let report = engine.rule_engine.deploy_observation_matrix(
+        &engine.catalog,
+        &engine.account_registry,
+        max_pairs,
+    );
+    let (added_subs, removed_subs) = engine.reconcile_subscriptions();
+    engine.audit_store.record(
+        sess.username,
+        "strategies",
+        "deploy_observation_matrix",
+        format!(
+            "Deployed 9-algorithm ShadowPaper observation matrix across {} USDT pairs + {} cross/stable pairs (subs +{} / -{})",
+            report.usdt_symbols_activated.len(),
+            report.cross_and_stable_symbols_activated.len(),
+            added_subs.len(),
+            removed_subs.len()
+        ),
+        engine.config_mgr.version(),
+    );
+    Json(json!({
+        "ok": true,
+        "report": report,
+        "rules": engine.rule_engine.list_rules(),
+        "instances": engine.rule_engine.list_instances(),
+        "subscriptions": engine.sub_governor.snapshot(),
+    }))
+    .into_response()
+}
+
 // --- 5. Dynamic Market Data Subscription & Sharding Governor ---
 
 pub async fn get_subscriptions(
