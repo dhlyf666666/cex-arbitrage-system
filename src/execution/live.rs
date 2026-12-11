@@ -1777,3 +1777,768 @@ async fn fetch_hyperliquid_wallet_balances(
     };
     Ok(parse_hyperliquid_balances(&perp_resp, spot_resp.as_ref()))
 }
+
+const CRED_VERIFY_MAX_TOP_ASSETS: usize = 4;
+const BYBIT_RET_UNIFIED_MISMATCH: i64 = 10001;
+const BINANCE_ERR_TIMESTAMP_DRIFT: i64 = -1021;
+const BINANCE_ERR_INVALID_SIGNATURE: i64 = -1022;
+const BINANCE_ERR_INVALID_KEY_OR_IP: i64 = -2015;
+const ETH_ADDRESS_HEX_LEN: usize = 40;
+const PRIVKEY_HEX_LEN: usize = 64;
+
+/// 单个交易所账户 API 密钥连通性、签名鉴权、交易权限与实时余额的校验结果快照。
+#[derive(Debug, Clone, Serialize)]
+pub struct CredentialVerifyReport {
+    pub exchange: ExchangeId,
+    pub environment: String,
+    pub authenticated: bool,
+    pub spot_ready: bool,
+    pub perp_ready: bool,
+    pub withdraw_enabled_warning: bool,
+    pub latency_ms: u64,
+    pub balance_summary: String,
+    pub balances: HashMap<String, Decimal>,
+    pub summary: String,
+    pub detail: String,
+}
+
+impl CredentialVerifyReport {
+    fn failed(q: &WalletBalanceQuery<'_>, latency_ms: u64, summary: &str, detail: String) -> Self {
+        Self {
+            exchange: q.exchange,
+            environment: env_tag(q.is_testnet),
+            authenticated: false,
+            spot_ready: false,
+            perp_ready: false,
+            withdraw_enabled_warning: false,
+            latency_ms,
+            balance_summary: String::new(),
+            balances: HashMap::new(),
+            summary: summary.to_string(),
+            detail,
+        }
+    }
+}
+
+fn env_tag(is_testnet: bool) -> String {
+    if is_testnet {
+        "exchange_testnet".to_string()
+    } else {
+        "mainnet".to_string()
+    }
+}
+
+/// 将资产余额映射表格式化为按优先稳定币与金额排序的精简摘要（最多展示前 4 项非零资产）。
+pub fn format_verified_balance_summary(balances: &HashMap<String, Decimal>) -> String {
+    if balances.is_empty() {
+        return "0.00（当前账户暂无非零资产）".to_string();
+    }
+    let priority = |coin: &str| -> u8 {
+        match coin {
+            "USDT" => 0,
+            "USDC" => 1,
+            "FDUSD" => 2,
+            "BNB" | "OKB" | "HYPE" => 3,
+            "BTC" | "ETH" | "SOL" => 4,
+            _ => 5,
+        }
+    };
+    let mut items: Vec<(&String, &Decimal)> =
+        balances.iter().filter(|(_, v)| **v > Decimal::ZERO).collect();
+    items.sort_by(|(a_c, a_v), (b_c, b_v)| {
+        priority(a_c.as_str())
+            .cmp(&priority(b_c.as_str()))
+            .then_with(|| b_v.cmp(a_v))
+    });
+    let parts: Vec<String> = items
+        .iter()
+        .take(CRED_VERIFY_MAX_TOP_ASSETS)
+        .map(|(coin, val)| format!("{} {}", val.round_dp(4).normalize(), coin))
+        .collect();
+    if items.len() > CRED_VERIFY_MAX_TOP_ASSETS {
+        format!("{} 等 {} 项资产", parts.join(" · "), items.len())
+    } else {
+        parts.join(" · ")
+    }
+}
+
+/// 从交易所非 2xx 或业务错误 JSON 中提取可读错误码与原因描述。
+pub fn extract_exchange_api_error(status: reqwest::StatusCode, body_text: &str) -> (Option<i64>, String) {
+    if let Ok(val) = serde_json::from_str::<Value>(body_text) {
+        let code_num = val
+            .get("code")
+            .or_else(|| val.get("retCode"))
+            .and_then(|c| c.as_i64().or_else(|| c.as_str()?.parse::<i64>().ok()));
+        let code_str = val
+            .get("code")
+            .or_else(|| val.get("retCode"))
+            .and_then(|c| {
+                c.as_str()
+                    .map(String::from)
+                    .or_else(|| c.as_i64().map(|n| n.to_string()))
+            });
+        let msg = val
+            .get("msg")
+            .or_else(|| val.get("retMsg"))
+            .or_else(|| val.get("message"))
+            .or_else(|| val.get("err-msg"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if code_str.is_some() || !msg.is_empty() {
+            let label = match (code_str, msg.is_empty()) {
+                (Some(c), false) => format!("[{}] {}", c, msg),
+                (Some(c), true) => format!("错误码 {}", c),
+                (None, false) => msg.to_string(),
+                (None, true) => format!("HTTP {}", status.as_u16()),
+            };
+            return (code_num, label);
+        }
+    }
+    let snippet: String = body_text.trim().chars().take(140).collect();
+    let fallback = if snippet.is_empty() {
+        format!("HTTP {}", status)
+    } else {
+        format!("HTTP {}: {}", status.as_u16(), snippet)
+    };
+    (None, fallback)
+}
+
+/// 对单个交易所账户发起零下单、只读签名的真实密钥连通性、权限范围与实时余额校验。
+pub async fn verify_exchange_credentials(
+    client: &Client,
+    query: &WalletBalanceQuery<'_>,
+) -> CredentialVerifyReport {
+    let started = Instant::now();
+    if let Some(missing_msg) = check_required_credential_fields(query) {
+        return CredentialVerifyReport::failed(query, 0, "密钥未填写完整", missing_msg);
+    }
+    match query.exchange {
+        ExchangeId::Binance => verify_binance_credentials(client, query, started).await,
+        ExchangeId::Hyperliquid => verify_hyperliquid_credentials(client, query, started).await,
+        ExchangeId::Okx => verify_okx_credentials(client, query, started).await,
+        ExchangeId::Bybit => verify_bybit_credentials(client, query, started).await,
+        ExchangeId::Astralx => verify_astralx_credentials(client, query, started).await,
+        ExchangeId::Hotcoin => verify_hotcoin_credentials(client, query, started).await,
+    }
+}
+
+fn check_required_credential_fields(q: &WalletBalanceQuery<'_>) -> Option<String> {
+    let has_key = !q.api_key.trim().is_empty();
+    let has_sec = !q.api_secret.trim().is_empty();
+    let has_pass = !q.passphrase.trim().is_empty();
+    match q.exchange {
+        ExchangeId::Astralx if !has_key => {
+            Some("AstralX 需填写 API Key（支持单 Key HMAC 模式）".to_string())
+        }
+        ExchangeId::Hyperliquid => {
+            let clean_key = q.api_key.trim().trim_start_matches("0x").trim_start_matches("0X");
+            let clean_sec = q.api_secret.trim().trim_start_matches("0x").trim_start_matches("0X");
+            if clean_key.len() == PRIVKEY_HEX_LEN && clean_sec.len() == ETH_ADDRESS_HEX_LEN {
+                return Some(
+                    "检测到 API Key 与 API Secret 填反了：API Key 请填 42 位 0x 主钱包地址，API Secret 请填 64 位 API Wallet 私钥"
+                        .to_string(),
+                );
+            }
+            if !has_sec {
+                return Some("Hyperliquid 需在 API Secret 填写 API Wallet (Agent) 64 位十六进制私钥，并在 API Key 填写主钱包 0x 地址".to_string());
+            }
+            None
+        }
+        ExchangeId::Okx if !(has_key && has_sec && has_pass) => {
+            Some("OKX 需同时填写 API Key、API Secret 与 Passphrase 口令".to_string())
+        }
+        ExchangeId::Binance | ExchangeId::Bybit | ExchangeId::Hotcoin if !(has_key && has_sec) => {
+            Some(format!("{} 需同时填写 API Key 与 API Secret 私钥", q.exchange))
+        }
+        _ => None,
+    }
+}
+
+async fn send_binance_signed_get(
+    client: &Client,
+    base_url: &str,
+    path: &str,
+    q: &WalletBalanceQuery<'_>,
+    offset_ms: i64,
+) -> Result<(reqwest::StatusCode, String)> {
+    let ts = Utc::now().timestamp_millis() + offset_ms;
+    let qs = format!("recvWindow={}&timestamp={}", BALANCE_RECV_WINDOW_MS, ts);
+    let sig = sign_binance_query(q.api_secret.trim(), &qs);
+    let url = format!("{}{}?{}&signature={}", base_url, path, qs, sig);
+    let resp = client
+        .get(&url)
+        .header("X-MBX-APIKEY", q.api_key.trim())
+        .send()
+        .await?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    Ok((status, text))
+}
+
+fn format_binance_error_hint(code: Option<i64>, raw: &str) -> String {
+    match code {
+        Some(BINANCE_ERR_INVALID_KEY_OR_IP) => format!(
+            "{}（请确认 API Key 有效、已开启对应现货/合约权限，且 IP 白名单已填入 35.79.169.171 与 52.220.93.147）",
+            raw
+        ),
+        Some(BINANCE_ERR_INVALID_SIGNATURE) => {
+            format!("{}（API Secret 签名校验失败，请核对私钥是否复制完整且无多余空格）", raw)
+        }
+        Some(BINANCE_ERR_TIMESTAMP_DRIFT) => {
+            format!("{}（服务器时钟偏移超出时间窗，请先点击『测速校准』）", raw)
+        }
+        _ => raw.to_string(),
+    }
+}
+
+async fn probe_binance_withdraw_flag(
+    client: &Client,
+    q: &WalletBalanceQuery<'_>,
+    offset_ms: i64,
+) -> bool {
+    if q.is_testnet {
+        return false;
+    }
+    let Ok((status, body)) = send_binance_signed_get(
+        client,
+        "https://api.binance.com",
+        "/sapi/v1/account/apiRestrictions",
+        q,
+        offset_ms,
+    )
+    .await
+    else {
+        return false;
+    };
+    if !status.is_success() {
+        return false;
+    }
+    serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|v| v.get("enableWithdrawals").and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
+async fn verify_binance_credentials(
+    client: &Client,
+    q: &WalletBalanceQuery<'_>,
+    started: Instant,
+) -> CredentialVerifyReport {
+    let spot_base = if q.is_testnet {
+        "https://testnet.binance.vision"
+    } else {
+        "https://api.binance.com"
+    };
+    let perp_base = if q.is_testnet {
+        "https://testnet.binancefuture.com"
+    } else {
+        "https://fapi.binance.com"
+    };
+    let spot_res = send_binance_signed_get(client, spot_base, "/api/v3/account", q, q.clock_offset_ms).await;
+    let perp_res = send_binance_signed_get(client, perp_base, "/fapi/v2/balance", q, q.clock_offset_ms).await;
+    let withdraw_warn = probe_binance_withdraw_flag(client, q, q.clock_offset_ms).await;
+    let latency_ms = (started.elapsed().as_millis() as u64).max(1);
+
+    let mut balances = HashMap::new();
+    let (spot_ready, spot_note) = match spot_res {
+        Ok((st, body)) if st.is_success() => {
+            if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                parse_binance_spot_balances(&v, &mut balances);
+            }
+            (true, "现货权限正常".to_string())
+        }
+        Ok((st, body)) => {
+            let (code, msg) = extract_exchange_api_error(st, &body);
+            (false, format!("现货受限: {}", format_binance_error_hint(code, &msg)))
+        }
+        Err(e) => (false, format!("现货网络异常: {}", e)),
+    };
+    let (perp_ready, perp_note) = match perp_res {
+        Ok((st, body)) if st.is_success() => {
+            if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                parse_binance_futures_balances(&v, &mut balances);
+            }
+            (true, "U本位永续合约权限正常".to_string())
+        }
+        Ok((st, body)) => {
+            let (code, msg) = extract_exchange_api_error(st, &body);
+            (false, format!("U本位合约受限: {}", format_binance_error_hint(code, &msg)))
+        }
+        Err(e) => (false, format!("U本位合约网络异常: {}", e)),
+    };
+
+    if !spot_ready && !perp_ready {
+        return CredentialVerifyReport::failed(
+            q,
+            latency_ms,
+            "Binance 密钥鉴权失败",
+            format!("{}；{}", perp_note, spot_note),
+        );
+    }
+    let bal_summary = format_verified_balance_summary(&balances);
+    let summary = match (spot_ready, perp_ready) {
+        (true, true) => "Binance 密钥验证通过（现货 + U本位合约均就绪）",
+        (false, true) => "Binance 密钥验证通过（U本位合约就绪，现货未启用）",
+        (true, false) => "Binance 现货通过，但 U本位合约未开通（请在币安勾选允许合约）",
+        (false, false) => unreachable!(),
+    };
+    CredentialVerifyReport {
+        exchange: q.exchange,
+        environment: env_tag(q.is_testnet),
+        authenticated: true,
+        spot_ready,
+        perp_ready,
+        withdraw_enabled_warning: withdraw_warn,
+        latency_ms,
+        balance_summary: bal_summary.clone(),
+        balances,
+        summary: summary.to_string(),
+        detail: format!("{} · {} · 资产: {}", perp_note, spot_note, bal_summary),
+    }
+}
+
+async fn verify_hyperliquid_agent_authorization(
+    client: &Client,
+    info_url: &str,
+    user_addr: &str,
+    agent_addr: &str,
+) -> Result<String> {
+    if user_addr.eq_ignore_ascii_case(agent_addr) {
+        return Ok("主钱包直签模式".to_string());
+    }
+    let resp = client
+        .post(info_url)
+        .json(&json!({ "type": "extraAgents", "user": user_addr }))
+        .send()
+        .await?;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        let (_, msg) = extract_exchange_api_error(status, &body);
+        anyhow::bail!("查询 Hyperliquid extraAgents 授权列表失败: {}", msg);
+    }
+    let arr: Vec<Value> = serde_json::from_str(&body).unwrap_or_default();
+    let now_ms = Utc::now().timestamp_millis();
+    let short_agent = shorten_eth_addr(agent_addr);
+    let short_user = shorten_eth_addr(user_addr);
+    let Some(matched) = arr.iter().find(|item| {
+        item.get("address")
+            .and_then(Value::as_str)
+            .is_some_and(|a| a.trim().eq_ignore_ascii_case(agent_addr))
+    }) else {
+        anyhow::bail!(
+            "API 子钱包 ({}) 未在主钱包 ({}) 的链上授权列表中，请在 app.hyperliquid.xyz/API 点击 Authorize 签名授权，并确认 API Key 填的是主钱包 0x 地址",
+            short_agent,
+            short_user
+        );
+    };
+    let valid_until = matched.get("validUntil").and_then(Value::as_i64).unwrap_or(0);
+    if valid_until > 0 && valid_until <= now_ms {
+        anyhow::bail!(
+            "API 子钱包 ({}) 授权已过期，请在 app.hyperliquid.xyz/API 重新生成并签名授权",
+            short_agent
+        );
+    }
+    let agent_name = matched
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("API Wallet");
+    Ok(format!("子钱包 {} ({}) 链上授权有效", agent_name, short_agent))
+}
+
+fn shorten_eth_addr(addr: &str) -> String {
+    let t = addr.trim();
+    if t.len() <= 12 {
+        return t.to_string();
+    }
+    format!("{}...{}", &t[..6], &t[t.len() - 4..])
+}
+
+fn resolve_hyperliquid_verify_addresses(
+    q: &WalletBalanceQuery<'_>,
+    started: Instant,
+) -> std::result::Result<(String, String), Box<CredentialVerifyReport>> {
+    let signer = HyperliquidEip712Signer::from_private_key_hex(q.api_secret.trim()).map_err(|e| {
+        Box::new(CredentialVerifyReport::failed(
+            q,
+            started.elapsed().as_millis() as u64,
+            "Hyperliquid 私钥格式错误",
+            format!("API Secret 不是有效的 64 位十六进制私钥: {}", e),
+        ))
+    })?;
+    let agent_addr = signer.address_hex().to_string();
+    let user_addr = if q.api_key.trim().is_empty() {
+        agent_addr.clone()
+    } else {
+        normalize_eth_address(q.api_key.trim()).map_err(|e| {
+            Box::new(CredentialVerifyReport::failed(
+                q,
+                started.elapsed().as_millis() as u64,
+                "Hyperliquid 主钱包地址格式错误",
+                format!("API Key 请填写 42 位 0x 开头的以太坊/Arbitrum 主钱包地址: {}", e),
+            ))
+        })?
+    };
+    Ok((user_addr, agent_addr))
+}
+
+async fn verify_hyperliquid_credentials(
+    client: &Client,
+    q: &WalletBalanceQuery<'_>,
+    started: Instant,
+) -> CredentialVerifyReport {
+    let (user_addr, agent_addr) = match resolve_hyperliquid_verify_addresses(q, started) {
+        Ok(pair) => pair,
+        Err(report) => return *report,
+    };
+    let base = if q.is_testnet {
+        "https://api.hyperliquid-testnet.xyz"
+    } else {
+        "https://api.hyperliquid.xyz"
+    };
+    let info_url = format!("{}/info", base);
+    let agent_note = match verify_hyperliquid_agent_authorization(
+        client,
+        &info_url,
+        &user_addr,
+        &agent_addr,
+    )
+    .await
+    {
+        Ok(note) => note,
+        Err(err) => {
+            return CredentialVerifyReport::failed(
+                q,
+                (started.elapsed().as_millis() as u64).max(1),
+                "Hyperliquid 子钱包未授权或已过期",
+                err.to_string(),
+            );
+        }
+    };
+
+    let normalized_q = WalletBalanceQuery {
+        exchange: q.exchange,
+        is_testnet: q.is_testnet,
+        api_key: &user_addr,
+        api_secret: q.api_secret.trim(),
+        passphrase: q.passphrase,
+        clock_offset_ms: q.clock_offset_ms,
+    };
+    match fetch_hyperliquid_wallet_balances(client, &normalized_q).await {
+        Ok(balances) => {
+            let latency_ms = (started.elapsed().as_millis() as u64).max(1);
+            let bal_summary = format_verified_balance_summary(&balances);
+            CredentialVerifyReport {
+                exchange: q.exchange,
+                environment: env_tag(q.is_testnet),
+                authenticated: true,
+                spot_ready: true,
+                perp_ready: true,
+                withdraw_enabled_warning: false,
+                latency_ms,
+                balance_summary: bal_summary.clone(),
+                balances,
+                summary: "Hyperliquid 密钥与链上交易授权验证通过".to_string(),
+                detail: format!(
+                    "主钱包 {} · {} · 资产: {}",
+                    shorten_eth_addr(&user_addr),
+                    agent_note,
+                    bal_summary
+                ),
+            }
+        }
+        Err(err) => CredentialVerifyReport::failed(
+            q,
+            (started.elapsed().as_millis() as u64).max(1),
+            "Hyperliquid 账户状态查询失败",
+            err.to_string(),
+        ),
+    }
+}
+
+async fn verify_okx_credentials(
+    client: &Client,
+    q: &WalletBalanceQuery<'_>,
+    started: Instant,
+) -> CredentialVerifyReport {
+    let path = "/api/v5/account/balance";
+    let adjusted = Utc::now() + chrono::Duration::milliseconds(q.clock_offset_ms);
+    let iso_ts = adjusted.to_rfc3339_opts(SecondsFormat::Millis, true);
+    let sig = sign_okx_request(q.api_secret.trim(), &iso_ts, "GET", path, "");
+    let mut req = client
+        .get(format!("https://www.okx.com{}", path))
+        .header("OK-ACCESS-KEY", q.api_key.trim())
+        .header("OK-ACCESS-SIGN", sig)
+        .header("OK-ACCESS-TIMESTAMP", &iso_ts)
+        .header("OK-ACCESS-PASSPHRASE", q.passphrase.trim());
+    if q.is_testnet {
+        req = req.header("x-simulated-trading", "1");
+    }
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return CredentialVerifyReport::failed(
+                q,
+                (started.elapsed().as_millis() as u64).max(1),
+                "OKX 网络连接失败",
+                e.to_string(),
+            );
+        }
+    };
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    let latency_ms = (started.elapsed().as_millis() as u64).max(1);
+    let Ok(val) = serde_json::from_str::<Value>(&body) else {
+        let (_, msg) = extract_exchange_api_error(status, &body);
+        return CredentialVerifyReport::failed(q, latency_ms, "OKX 密钥鉴权失败", msg);
+    };
+    match parse_okx_balances(&val) {
+        Ok(balances) if status.is_success() => {
+            let bal_summary = format_verified_balance_summary(&balances);
+            CredentialVerifyReport {
+                exchange: q.exchange,
+                environment: env_tag(q.is_testnet),
+                authenticated: true,
+                spot_ready: true,
+                perp_ready: true,
+                withdraw_enabled_warning: false,
+                latency_ms,
+                balance_summary: bal_summary.clone(),
+                balances,
+                summary: "OKX 统一账户密钥验证通过".to_string(),
+                detail: format!("现货与永续合约权限正常 · 资产: {}", bal_summary),
+            }
+        }
+        _ => {
+            let (_, msg) = extract_exchange_api_error(status, &body);
+            CredentialVerifyReport::failed(
+                q,
+                latency_ms,
+                "OKX 密钥鉴权失败",
+                format!("{}（请核对 Key / Secret / Passphrase 及 IP 白名单）", msg),
+            )
+        }
+    }
+}
+
+async fn send_bybit_balance_request(
+    client: &Client,
+    base: &str,
+    account_type: &str,
+    q: &WalletBalanceQuery<'_>,
+) -> Result<(reqwest::StatusCode, String)> {
+    let payload = format!("accountType={}", account_type);
+    let ts = Utc::now().timestamp_millis() + q.clock_offset_ms;
+    let sig = sign_bybit_v5_request(
+        q.api_secret.trim(),
+        ts,
+        q.api_key.trim(),
+        BALANCE_RECV_WINDOW_MS,
+        &payload,
+    );
+    let url = format!("{}/v5/account/wallet-balance?{}", base, payload);
+    let resp = client
+        .get(&url)
+        .header("X-BAPI-API-KEY", q.api_key.trim())
+        .header("X-BAPI-SIGN", sig)
+        .header("X-BAPI-TIMESTAMP", ts.to_string())
+        .header("X-BAPI-RECV-WINDOW", BALANCE_RECV_WINDOW_MS.to_string())
+        .send()
+        .await?;
+    Ok((resp.status(), resp.text().await.unwrap_or_default()))
+}
+
+async fn verify_bybit_credentials(
+    client: &Client,
+    q: &WalletBalanceQuery<'_>,
+    started: Instant,
+) -> CredentialVerifyReport {
+    let base = if q.is_testnet {
+        "https://api-testnet.bybit.com"
+    } else {
+        "https://api.bybit.com"
+    };
+    let (mut status, mut body) = match send_bybit_balance_request(client, base, "UNIFIED", q).await {
+        Ok(res) => res,
+        Err(e) => {
+            return CredentialVerifyReport::failed(
+                q,
+                (started.elapsed().as_millis() as u64).max(1),
+                "Bybit 网络连接失败",
+                e.to_string(),
+            );
+        }
+    };
+    let (code_opt, _) = extract_exchange_api_error(status, &body);
+    if code_opt == Some(BYBIT_RET_UNIFIED_MISMATCH) {
+        if let Ok(fallback) = send_bybit_balance_request(client, base, "CONTRACT", q).await {
+            status = fallback.0;
+            body = fallback.1;
+        }
+    }
+    let latency_ms = (started.elapsed().as_millis() as u64).max(1);
+    let Ok(val) = serde_json::from_str::<Value>(&body) else {
+        let (_, msg) = extract_exchange_api_error(status, &body);
+        return CredentialVerifyReport::failed(q, latency_ms, "Bybit 密钥鉴权失败", msg);
+    };
+    match parse_bybit_balances(&val) {
+        Ok(balances) if status.is_success() => {
+            let bal_summary = format_verified_balance_summary(&balances);
+            CredentialVerifyReport {
+                exchange: q.exchange,
+                environment: env_tag(q.is_testnet),
+                authenticated: true,
+                spot_ready: true,
+                perp_ready: true,
+                withdraw_enabled_warning: false,
+                latency_ms,
+                balance_summary: bal_summary.clone(),
+                balances,
+                summary: "Bybit V5 密钥验证通过".to_string(),
+                detail: format!("现货与永续合约权限正常 · 资产: {}", bal_summary),
+            }
+        }
+        _ => {
+            let (_, msg) = extract_exchange_api_error(status, &body);
+            CredentialVerifyReport::failed(
+                q,
+                latency_ms,
+                "Bybit 密钥鉴权失败",
+                format!("{}（请核对 API Key / Secret 及 IP 白名单）", msg),
+            )
+        }
+    }
+}
+
+async fn verify_astralx_credentials(
+    client: &Client,
+    q: &WalletBalanceQuery<'_>,
+    started: Instant,
+) -> CredentialVerifyReport {
+    let ts = Utc::now().timestamp_millis() + q.clock_offset_ms;
+    let mut params = BTreeMap::new();
+    params.insert("recvWindow".to_string(), BALANCE_RECV_WINDOW_MS.to_string());
+    params.insert("timestamp".to_string(), ts.to_string());
+    let effective_secret = if q.api_secret.trim().is_empty() {
+        q.api_key.trim()
+    } else {
+        q.api_secret.trim()
+    };
+    let (qs, sig) = sign_astralx_query(&params, effective_secret);
+    let url = format!("https://www.astralx.com/openapi/account?{}&signature={}", qs, sig);
+    let resp = match client.get(&url).header("APIKEY-HEADER", q.api_key.trim()).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return CredentialVerifyReport::failed(
+                q,
+                (started.elapsed().as_millis() as u64).max(1),
+                "AstralX 网络连接失败",
+                e.to_string(),
+            );
+        }
+    };
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    let latency_ms = (started.elapsed().as_millis() as u64).max(1);
+    let Ok(val) = serde_json::from_str::<Value>(&body) else {
+        let (_, msg) = extract_exchange_api_error(status, &body);
+        return CredentialVerifyReport::failed(q, latency_ms, "AstralX 密钥鉴权失败", msg);
+    };
+    match parse_astralx_balances(&val) {
+        Ok(balances) if status.is_success() => {
+            let bal_summary = format_verified_balance_summary(&balances);
+            CredentialVerifyReport {
+                exchange: q.exchange,
+                environment: env_tag(q.is_testnet),
+                authenticated: true,
+                spot_ready: true,
+                perp_ready: true,
+                withdraw_enabled_warning: false,
+                latency_ms,
+                balance_summary: bal_summary.clone(),
+                balances,
+                summary: "AstralX OpenAPI 密钥验证通过".to_string(),
+                detail: format!("账户鉴权正常 · 资产: {}", bal_summary),
+            }
+        }
+        _ => {
+            let (_, msg) = extract_exchange_api_error(status, &body);
+            CredentialVerifyReport::failed(
+                q,
+                latency_ms,
+                "AstralX 密钥鉴权失败",
+                format!("{}（请确认 API Key 有效且 IP 白名单已放行）", msg),
+            )
+        }
+    }
+}
+
+async fn verify_hotcoin_credentials(
+    client: &Client,
+    q: &WalletBalanceQuery<'_>,
+    started: Instant,
+) -> CredentialVerifyReport {
+    let adjusted = Utc::now() + chrono::Duration::milliseconds(q.clock_offset_ms);
+    let ts_iso = adjusted.to_rfc3339_opts(SecondsFormat::Secs, true);
+    let mut params = BTreeMap::new();
+    params.insert("AccessKeyId".to_string(), q.api_key.trim().to_string());
+    params.insert("SignatureMethod".to_string(), "HmacSHA256".to_string());
+    params.insert("SignatureVersion".to_string(), "2".to_string());
+    params.insert("Timestamp".to_string(), ts_iso);
+    let path = "/v1/balance";
+    let (canonical_query, sig_b64) =
+        sign_hotcoin_v2("GET", "api.hotcoinfin.com", path, &params, q.api_secret.trim());
+    let url = format!(
+        "https://api.hotcoinfin.com{}?{}&Signature={}",
+        path,
+        canonical_query,
+        hotcoin_percent_encode(&sig_b64)
+    );
+    let resp = match client.get(&url).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return CredentialVerifyReport::failed(
+                q,
+                (started.elapsed().as_millis() as u64).max(1),
+                "Hotcoin 网络连接失败",
+                e.to_string(),
+            );
+        }
+    };
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    let latency_ms = (started.elapsed().as_millis() as u64).max(1);
+    let Ok(val) = serde_json::from_str::<Value>(&body) else {
+        let (_, msg) = extract_exchange_api_error(status, &body);
+        return CredentialVerifyReport::failed(q, latency_ms, "Hotcoin 密钥鉴权失败", msg);
+    };
+    match parse_hotcoin_balances(&val) {
+        Ok(balances) if status.is_success() => {
+            let bal_summary = format_verified_balance_summary(&balances);
+            CredentialVerifyReport {
+                exchange: q.exchange,
+                environment: env_tag(q.is_testnet),
+                authenticated: true,
+                spot_ready: true,
+                perp_ready: true,
+                withdraw_enabled_warning: false,
+                latency_ms,
+                balance_summary: bal_summary.clone(),
+                balances,
+                summary: "Hotcoin 密钥验证通过".to_string(),
+                detail: format!("账户鉴权正常 · 资产: {}", bal_summary),
+            }
+        }
+        _ => {
+            let (_, msg) = extract_exchange_api_error(status, &body);
+            CredentialVerifyReport::failed(
+                q,
+                latency_ms,
+                "Hotcoin 密钥鉴权失败",
+                format!("{}（请核对 AccessKey / SecretKey 及 IP 白名单）", msg),
+            )
+        }
+    }
+}

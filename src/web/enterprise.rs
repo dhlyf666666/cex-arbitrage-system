@@ -620,6 +620,206 @@ pub async fn diagnose_account(
     }
 }
 
+/// 交易所账户密钥实时验证入参（支持直接测试已保存账户，或在弹窗中测试尚未保存的新输入密钥）。
+#[derive(Debug, Default, Deserialize)]
+pub struct TestAccountCredentialsPayload {
+    pub account_id: Option<String>,
+    pub exchange: Option<ExchangeId>,
+    pub environment: Option<crate::accounts::AccountEnvironment>,
+    pub raw_api_key: Option<String>,
+    pub raw_api_secret: Option<String>,
+    pub raw_passphrase: Option<String>,
+}
+
+struct ResolvedCredentialTestInput {
+    acc_id: Option<String>,
+    existing: Option<crate::accounts::ExchangeAccount>,
+    exchange: ExchangeId,
+    environment: crate::accounts::AccountEnvironment,
+    api_key: String,
+    api_secret: String,
+    passphrase: String,
+    has_unsaved_override: bool,
+}
+
+fn resolve_credential_test_input(
+    req: TestAccountCredentialsPayload,
+    engine: &ArbitrageEngine,
+) -> Result<ResolvedCredentialTestInput, String> {
+    let acc_id = req
+        .account_id
+        .as_deref()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+    let existing = acc_id
+        .as_deref()
+        .and_then(|id| engine.account_registry.get(id));
+    let Some(exchange) = req.exchange.or_else(|| existing.as_ref().map(|a| a.exchange)) else {
+        return Err("缺少目标交易所标识或有效的账户 ID".to_string());
+    };
+    let environment = req
+        .environment
+        .or_else(|| existing.as_ref().map(|a| a.environment))
+        .unwrap_or(crate::accounts::AccountEnvironment::Mainnet);
+
+    let (saved_k, saved_s, saved_p) = acc_id
+        .as_deref()
+        .filter(|_| existing.as_ref().is_some_and(|e| e.exchange == exchange))
+        .and_then(|id| engine.account_registry.decrypt_credentials(id).ok())
+        .unwrap_or_default();
+    let pick = |typed: Option<String>, saved: String| -> (String, bool) {
+        match typed.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            Some(v) => (v, true),
+            None => (saved, false),
+        }
+    };
+    let (api_key, typed_k) = pick(req.raw_api_key, saved_k);
+    let (api_secret, typed_s) = pick(req.raw_api_secret, saved_s);
+    let (passphrase, typed_p) = pick(req.raw_passphrase, saved_p);
+
+    Ok(ResolvedCredentialTestInput {
+        acc_id,
+        existing,
+        exchange,
+        environment,
+        api_key,
+        api_secret,
+        passphrase,
+        has_unsaved_override: typed_k || typed_s || typed_p,
+    })
+}
+
+fn build_local_paper_unconfigured_response(
+    exchange: ExchangeId,
+    engine: &ArbitrageEngine,
+) -> axum::response::Response {
+    Json(json!({
+        "ok": true,
+        "report": {
+            "exchange": exchange,
+            "environment": "local_paper",
+            "authenticated": false,
+            "spot_ready": false,
+            "perp_ready": false,
+            "withdraw_enabled_warning": false,
+            "latency_ms": 0,
+            "balance_summary": "",
+            "balances": {},
+            "summary": "当前为本地模拟盘（未配置 API 密钥）",
+            "detail": "模拟盘使用虚拟资金运行无需密钥；如需测试实盘密钥，请将运行环境切换为「正式实盘主网」并填入密钥后再点测试。"
+        },
+        "accounts": engine.account_registry.list()
+    }))
+    .into_response()
+}
+
+fn persist_saved_account_verify_result(
+    engine: &ArbitrageEngine,
+    input: &ResolvedCredentialTestInput,
+    report: &crate::execution::live::CredentialVerifyReport,
+) {
+    if input.has_unsaved_override || input.existing.is_none() {
+        return;
+    }
+    let Some(ref id) = input.acc_id else {
+        return;
+    };
+    let status_badge = if report.authenticated {
+        format!("AUTH_OK ({}ms · {})", report.latency_ms, report.balance_summary)
+    } else {
+        format!("AUTH_ERR ({})", report.summary)
+    };
+    engine.account_registry.update_credential_verify_status(
+        id,
+        status_badge,
+        report.withdraw_enabled_warning,
+    );
+    if report.authenticated {
+        let bg_engine = engine.clone();
+        tokio::spawn(async move {
+            bg_engine.sync_live_exchange_balances().await;
+        });
+    }
+    engine.publish_rcu_snapshot();
+}
+
+/// 校验交易所账户的 API Key / Secret / Passphrase 签名鉴权、交易权限与实时余额（零真实下单，绝不回传明文密钥）。
+pub async fn test_account_credentials(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<TestAccountCredentialsPayload>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    if !sess.role.can_manage_accounts_and_users() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "error": "RBAC Denied: only SuperAdmin may test exchange API credentials"
+            })),
+        )
+            .into_response();
+    }
+    let input = match resolve_credential_test_input(req, &engine) {
+        Ok(v) => v,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": msg })))
+                .into_response();
+        }
+    };
+    if input.environment == crate::accounts::AccountEnvironment::LocalPaper
+        && input.api_key.trim().is_empty()
+        && input.api_secret.trim().is_empty()
+    {
+        return build_local_paper_unconfigured_response(input.exchange, &engine);
+    }
+
+    let mut clock_offset_ms = input.existing.as_ref().map_or(0, |a| a.clock_offset_ms);
+    if let Some(ref id) = input.acc_id {
+        if input.existing.is_some() && clock_offset_ms == 0 {
+            if let Ok(diag) = engine.probe_account_region(id).await {
+                clock_offset_ms = diag.server_clock_offset_ms;
+            }
+        }
+    }
+    let client = reqwest::Client::builder()
+        .tcp_nodelay(true)
+        .timeout(std::time::Duration::from_millis(5_000))
+        .build()
+        .unwrap_or_default();
+    let is_testnet = input.environment == crate::accounts::AccountEnvironment::ExchangeTestnet;
+    let query = crate::execution::live::WalletBalanceQuery {
+        exchange: input.exchange,
+        is_testnet,
+        api_key: &input.api_key,
+        api_secret: &input.api_secret,
+        passphrase: &input.passphrase,
+        clock_offset_ms,
+    };
+    let report = crate::execution::live::verify_exchange_credentials(&client, &query).await;
+    persist_saved_account_verify_result(&engine, &input, &report);
+
+    engine.audit_store.record(
+        sess.username,
+        "accounts",
+        "test_account_credentials",
+        format!(
+            "Tested credentials for account={:?} ({}, env={:?}): auth_ok={}, latency={}ms",
+            input.acc_id, input.exchange, input.environment, report.authenticated, report.latency_ms
+        ),
+        engine.config_mgr.version(),
+    );
+    Json(json!({
+        "ok": true,
+        "report": report,
+        "accounts": engine.account_registry.list()
+    }))
+    .into_response()
+}
+
 // --- 3. Instrument Catalog, Live Exchange Sync & Wallet Health ---
 
 #[derive(Debug, Default, Deserialize)]

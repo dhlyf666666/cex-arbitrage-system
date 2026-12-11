@@ -237,6 +237,10 @@ pub fn build_router(engine: ArbitrageEngine) -> Router {
             delete(enterprise::delete_account),
         )
         .route(
+            "/api/admin/accounts/test-credentials",
+            post(enterprise::test_account_credentials),
+        )
+        .route(
             "/api/admin/accounts/:id/diagnostics",
             post(enterprise::diagnose_account),
         )

@@ -5752,3 +5752,101 @@ async fn test_hlp_vault_four_day_lockup_guard_and_protected_nav() {
         Decimal::ZERO
     );
 }
+
+#[tokio::test]
+async fn test_exchange_credential_verify_guards_and_http_endpoint() {
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Request, StatusCode};
+    use cex_arbitrage_system::execution::live::{
+        extract_exchange_api_error, format_verified_balance_summary, verify_exchange_credentials,
+        WalletBalanceQuery,
+    };
+    use cex_arbitrage_system::web::build_router;
+    use std::collections::HashMap;
+    use tower::ServiceExt;
+
+    // 1. Balance summary sorting & error code extraction
+    let mut bals = HashMap::new();
+    bals.insert("DOGE".to_string(), dec!(50));
+    bals.insert("USDC".to_string(), dec!(100.25));
+    bals.insert("USDT".to_string(), dec!(98.5));
+    assert_eq!(
+        format_verified_balance_summary(&bals),
+        "98.5 USDT · 100.25 USDC · 50 DOGE"
+    );
+
+    let (code, msg) = extract_exchange_api_error(
+        reqwest::StatusCode::UNAUTHORIZED,
+        r#"{"code":-2015,"msg":"Invalid API-key, IP, or permissions for action."}"#,
+    );
+    assert_eq!(code, Some(-2015));
+    assert!(msg.contains("[-2015]"));
+
+    // 2. Hyperliquid swapped API Key (64-hex privkey) & API Secret (40-hex 0x address) detection
+    let client = reqwest::Client::new();
+    let swapped_q = WalletBalanceQuery {
+        exchange: ExchangeId::Hyperliquid,
+        is_testnet: false,
+        api_key: "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        api_secret: "0x1111111111111111111111111111111111111111",
+        passphrase: "",
+        clock_offset_ms: 0,
+    };
+    let swapped_rep = verify_exchange_credentials(&client, &swapped_q).await;
+    assert!(!swapped_rep.authenticated);
+    assert!(swapped_rep.detail.contains("填反"));
+
+    // 3. HTTP endpoint `POST /api/admin/accounts/test-credentials` RBAC + LocalPaper & validation guard
+    let engine = ArbitrageEngine::new(SystemConfig::default());
+    let sess = engine
+        .rbac
+        .login_for_portal_with_client("admin", "admin123", "admin", "test")
+        .expect("admin login");
+    let app = build_router(engine);
+
+    let req_paper = Request::builder()
+        .method("POST")
+        .uri("/api/admin/accounts/test-credentials")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {}", sess.token))
+        .body(Body::from(
+            serde_json::json!({
+                "exchange": "binance",
+                "environment": "local_paper"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let resp_paper = app.clone().oneshot(req_paper).await.unwrap();
+    assert_eq!(resp_paper.status(), StatusCode::OK);
+    let body_bytes = to_bytes(resp_paper.into_body(), usize::MAX).await.unwrap();
+    let body_json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(body_json["ok"], true);
+    assert_eq!(body_json["report"]["authenticated"], false);
+    assert_eq!(body_json["report"]["environment"], "local_paper");
+
+    let req_missing = Request::builder()
+        .method("POST")
+        .uri("/api/admin/accounts/test-credentials")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {}", sess.token))
+        .body(Body::from(
+            serde_json::json!({
+                "exchange": "okx",
+                "environment": "mainnet",
+                "raw_api_key": "k1",
+                "raw_api_secret": "s1"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let resp_missing = app.oneshot(req_missing).await.unwrap();
+    assert_eq!(resp_missing.status(), StatusCode::OK);
+    let mb = to_bytes(resp_missing.into_body(), usize::MAX).await.unwrap();
+    let mj: serde_json::Value = serde_json::from_slice(&mb).unwrap();
+    assert_eq!(mj["report"]["authenticated"], false);
+    assert!(mj["report"]["detail"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Passphrase"));
+}

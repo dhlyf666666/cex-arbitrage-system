@@ -1095,10 +1095,28 @@ impl AccountRegistry {
                     slot.region_detect_source = "fleet_rtt".to_string();
                 }
             }
-            if slot.last_health_status.starts_with("ONLINE") {
+            if slot.last_health_status.starts_with("ONLINE (") {
                 slot.last_health_status =
                     format!("ONLINE ({}ms, drift {:+}ms)", rtt_ms, slot.clock_offset_ms);
             }
+        }
+    }
+
+    /// 将已保存账户的密钥连通性与提币权限校验结果写回注册表并同步持久化。
+    pub fn update_credential_verify_status(
+        &self,
+        account_id: &str,
+        status_note: String,
+        withdraw_warn: bool,
+    ) {
+        let mut updated_opt = None;
+        if let Some(slot) = self.accounts.write().get_mut(account_id) {
+            slot.last_health_status = status_note;
+            slot.withdraw_permission_warning = withdraw_warn;
+            updated_opt = Some(slot.clone());
+        }
+        if let Some(ref updated) = updated_opt {
+            self.persist_account(updated);
         }
     }
 
