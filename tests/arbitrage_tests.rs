@@ -5175,8 +5175,7 @@ fn test_pure_rust_gbdt_auto_trainer_parquet_roundtrip_oos_promotion_and_rejectio
         LabeledFeatureRow,
     };
 
-    let win_dir =
-        std::env::temp_dir().join(format!("arb_gbdt_oos_pass_{}", uuid::Uuid::new_v4()));
+    let win_dir = std::env::temp_dir().join(format!("arb_gbdt_oos_pass_{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&win_dir).unwrap();
 
     // 1. Write 2 multi-batch Snappy Parquet RowGroups (360 rows) with a learnable microstructure relationship
@@ -5216,22 +5215,11 @@ fn test_pure_rust_gbdt_auto_trainer_parquet_roundtrip_oos_promotion_and_rejectio
             net_short_15m_bps: -signal_edge - 9.0,
         });
     }
-    let pq_path = append_rows_to_daily_parquet(
-        &win_dir,
-        "2026-12-11",
-        1,
-        &mut cursor,
-        &all_rows[..180],
-    )
-    .unwrap();
-    let _ = append_rows_to_daily_parquet(
-        &win_dir,
-        "2026-12-11",
-        1,
-        &mut cursor,
-        &all_rows[180..],
-    )
-    .unwrap();
+    let pq_path =
+        append_rows_to_daily_parquet(&win_dir, "2026-12-11", 1, &mut cursor, &all_rows[..180])
+            .unwrap();
+    let _ = append_rows_to_daily_parquet(&win_dir, "2026-12-11", 1, &mut cursor, &all_rows[180..])
+        .unwrap();
 
     // Verify columnar Snappy Parquet reader recovers all 360 rows & exact feature projections
     let decoded = read_parquet_compact_samples(&pq_path).unwrap();
@@ -5242,7 +5230,11 @@ fn test_pure_rust_gbdt_auto_trainer_parquet_roundtrip_oos_promotion_and_rejectio
     // 2. Train Histogram GBDT with Purged 15m Embargo -> must pass OOS gate and hot-load v1
     let trainer = QuantAutoTrainer::new_with_options(win_dir.clone(), true, 300, 5_000, 900_000);
     let snap = trainer.run_training_sync(1_780_010_000_000).unwrap();
-    assert!(snap.gate_passed, "Learnable pattern must pass OOS gate: {}", snap.gate_summary);
+    assert!(
+        snap.gate_passed,
+        "Learnable pattern must pass OOS gate: {}",
+        snap.gate_summary
+    );
     assert_eq!(snap.active_generation, 1);
     assert!(snap.last_oos_avg_net_bps > 4.0);
     assert!(snap.last_oos_win_rate_pct > 70.0);
@@ -5278,4 +5270,96 @@ fn test_pure_rust_gbdt_auto_trainer_parquet_roundtrip_oos_promotion_and_rejectio
 
     let _ = std::fs::remove_dir_all(&win_dir);
     let _ = std::fs::remove_dir_all(&lose_dir);
+}
+
+#[test]
+fn test_concurrent_dashboard_snapshot_and_telemetry_write_never_deadlocks() {
+    use cex_arbitrage_system::types::{
+        ArbitrageOpportunity, PlannedLeg, Side, WorkerRegisterRequest,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let engine = ArbitrageEngine::new(SystemConfig::paper_sandbox_default());
+    engine
+        .fleet
+        .register_worker(
+            WorkerRegisterRequest {
+                node_id: "worker-sg-deadlock-test".to_string(),
+                hostname: "sg-01".to_string(),
+                region: "ap-southeast-1".to_string(),
+                zone: "az2".to_string(),
+                listen_addr: "127.0.0.1:9091".to_string(),
+                worker_shards: 2,
+                venue_latencies: vec![],
+                tags: vec![],
+                binary_version: "4.0.0".to_string(),
+            },
+            &engine,
+        )
+        .unwrap();
+
+    let finished = Arc::new(AtomicBool::new(false));
+    let done_flag = Arc::clone(&finished);
+    let eng_main = engine.clone();
+
+    let runner = std::thread::spawn(move || {
+        std::thread::scope(|s| {
+            for reader_idx in 0..3 {
+                let eng_r = eng_main.clone();
+                s.spawn(move || {
+                    for iter in 0..160 {
+                        let snap = eng_r.dashboard_snapshot();
+                        assert_eq!(snap.fleet.online_workers_count, 1);
+                        if (reader_idx + iter) % 32 == 0 {
+                            std::thread::yield_now();
+                        }
+                    }
+                });
+            }
+            for writer_idx in 0..2 {
+                let eng_w = eng_main.clone();
+                s.spawn(move || {
+                    for iter in 0..220 {
+                        let opp = ArbitrageOpportunity {
+                            id: uuid::Uuid::new_v4(),
+                            strategy: StrategyKind::Spatial,
+                            route_key: format!("maker_taker:BNB/USDT:w{}:i{}", writer_idx, iter),
+                            summary: "Concurrent test signal".to_string(),
+                            gross_edge_bps: dec!(12.0),
+                            estimated_fees_bps: dec!(8.0),
+                            net_edge_bps: dec!(4.0),
+                            notional_usd: dec!(1500),
+                            expected_profit_usd: dec!(0.60),
+                            annualized_yield_pct: None,
+                            legs: vec![PlannedLeg {
+                                leg_index: 0,
+                                exchange: ExchangeId::Binance,
+                                symbol: "BNB/USDT".to_string(),
+                                instrument: InstrumentType::Spot,
+                                side: Side::Buy,
+                                expected_price: dec!(600),
+                                quantity: dec!(2.5),
+                            }],
+                            detected_at_ms: Utc::now().timestamp_millis(),
+                        };
+                        let _ = eng_w.ingest_remote_opportunity(opp);
+                    }
+                });
+            }
+        });
+        done_flag.store(true, Ordering::SeqCst);
+    });
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    while !finished.load(Ordering::SeqCst) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Deadlock detected between dashboard_snapshot() and ingest_remote_opportunity()!"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    runner.join().unwrap();
+    assert!(engine.dashboard_snapshot().stats.opportunities_detected > 0);
 }

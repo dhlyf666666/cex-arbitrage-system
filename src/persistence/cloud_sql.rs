@@ -203,6 +203,8 @@ pub fn sanitize_mysql_url(raw: &str) -> String {
     parsed.to_string()
 }
 
+const CLOUD_QUERY_EXECUTION_TIMEOUT_SECS: u64 = 20;
+
 fn run_on_db_runtime<F, T>(rt: &tokio::runtime::Runtime, fut: F) -> T
 where
     F: std::future::Future<Output = T> + Send,
@@ -325,12 +327,23 @@ impl CloudSqlPool {
         self.max_connections
     }
 
-    fn block_on<F, T>(&self, fut: F) -> T
+    /// 在独立数据库异步运行时上执行 SQL Future，并施加硬上限超时守卫防止跨洋半开 TCP 连接永久挂起线程。
+    fn block_on<F, T>(&self, fut: F) -> Result<T>
     where
-        F: std::future::Future<Output = T> + Send,
+        F: std::future::Future<Output = Result<T>> + Send,
         T: Send,
     {
-        run_on_db_runtime(self.rt.get(), fut)
+        let timeout_dur = Duration::from_secs(CLOUD_QUERY_EXECUTION_TIMEOUT_SECS);
+        run_on_db_runtime(self.rt.get(), async move {
+            match tokio::time::timeout(timeout_dur, fut).await {
+                Ok(res) => res,
+                Err(_) => anyhow::bail!(
+                    "cloud SQL query timed out after {}s ({})",
+                    CLOUD_QUERY_EXECUTION_TIMEOUT_SECS,
+                    self.masked_endpoint
+                ),
+            }
+        })
     }
 
     fn init_schema(&self) -> Result<()> {

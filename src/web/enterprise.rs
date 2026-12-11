@@ -1877,7 +1877,7 @@ pub async fn prometheus_metrics(
         .into_response()
 }
 
-/// 健康自检接口：本机探针直接放行，经外网反向代理访问时要求携带有效会话或集群令牌以防主机细节泄露。
+/// 健康自检接口：本机探针直接放行，经外网反向代理访问时要求携带有效会话或集群令牌，并在阻塞池执行数据库巡检防占用异步工作线程。
 pub async fn get_runtime_diagnostics_public(
     headers: HeaderMap,
     State(engine): State<ArbitrageEngine>,
@@ -1889,10 +1889,18 @@ pub async fn get_runtime_diagnostics_public(
         )
             .into_response();
     }
-    Json(engine.collect_runtime_diagnostics()).into_response()
+    let eng_bg = engine.clone();
+    match tokio::task::spawn_blocking(move || eng_bg.collect_runtime_diagnostics()).await {
+        Ok(report) => Json(report).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": format!("Diagnostics task error: {}", err) })),
+        )
+            .into_response(),
+    }
 }
 
-/// 管理端认证版全链路运行诊断报告接口，返回包含告警与组件建议的完整自检快照。
+/// 管理端认证版全链路运行诊断报告接口，在阻塞线程池采集数据库与系统自检快照，返回包含告警与组件建议的完整状态。
 pub async fn get_runtime_diagnostics_admin(
     headers: HeaderMap,
     State(engine): State<ArbitrageEngine>,
@@ -1900,12 +1908,21 @@ pub async fn get_runtime_diagnostics_admin(
     if let Err(err) = resolve_request_session(&headers, &engine) {
         return err.into_response();
     }
-    Json(json!({
-        "ok": true,
-        "diagnostics": engine.collect_runtime_diagnostics(),
-        "alpha_decay": engine.backtest_lab.decay_summary(),
-    }))
-    .into_response()
+    let eng_bg = engine.clone();
+    let decay = engine.backtest_lab.decay_summary();
+    match tokio::task::spawn_blocking(move || eng_bg.collect_runtime_diagnostics()).await {
+        Ok(report) => Json(json!({
+            "ok": true,
+            "diagnostics": report,
+            "alpha_decay": decay,
+        }))
+        .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": format!("Diagnostics task error: {}", err) })),
+        )
+            .into_response(),
+    }
 }
 
 // --- 11. v2.0 Cluster Sharding, Strategy Fault Sandbox & 500-Pair Stress Benchmark APIs ---

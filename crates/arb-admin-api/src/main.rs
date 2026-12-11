@@ -55,7 +55,8 @@ struct CliArgs {
     purge_demo_data: bool,
 }
 
-#[tokio::main]
+/// 启动控制面异步网关，固定分配 6 个 Tokio 工作线程以保障 2 核云主机上高并发内部遥测与外部管理请求互不饥饿。
+#[tokio::main(worker_threads = 6)]
 async fn main() -> Result<()> {
     let _ = dotenvy::dotenv();
     let filter = EnvFilter::try_from_default_env()

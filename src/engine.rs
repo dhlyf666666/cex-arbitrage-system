@@ -296,6 +296,26 @@ fn build_algorithm_leaderboard(
     rows
 }
 
+/// 控制面 `EngineTelemetry` 短临界区快照副本，用于在释放读锁后安全组装大盘状态。
+struct TelemetrySnapshotSlice {
+    opportunities_detected: u64,
+    trades_filled: u64,
+    trades_rolled_back: u64,
+    cumulative_pnl_usd: Decimal,
+    cumulative_fees_usd: Decimal,
+    peak_pnl_usd: Decimal,
+    max_drawdown_usd: Decimal,
+    last_latency_us: u64,
+    avg_latency_us: u64,
+    win_rate_pct: Decimal,
+    profit_factor: Decimal,
+    edge_capture_ratio_pct: Decimal,
+    recent_opportunities: Vec<ArbitrageOpportunity>,
+    algorithm_stats: Vec<AlgorithmOpportunityStat>,
+    recent_executions: Vec<ExecutionReport>,
+    pnl_curve: Vec<PnlPoint>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineStatsSnapshot {
     pub execution_mode: ExecutionMode,
@@ -1905,6 +1925,52 @@ impl ArbitrageEngine {
         }
     }
 
+    /// 在极短临界区内拷贝控制面遥测指标与近期队列并立即释放 `telemetry` 读锁，防止后续跨模块快照产生重入死锁。
+    fn read_telemetry_snapshot_slice(&self) -> TelemetrySnapshotSlice {
+        let guard = self.telemetry.read();
+        let total_execs = guard.trades_filled + guard.trades_rolled_back;
+        let avg_latency_us = guard.total_latency_us.checked_div(total_execs).unwrap_or(0);
+        let win_rate_pct = if total_execs > 0 {
+            ((Decimal::from(guard.winning_trades) / Decimal::from(total_execs)) * dec!(100))
+                .round_dp(1)
+        } else {
+            Decimal::ZERO
+        };
+        let profit_factor = if guard.gross_losses_usd > Decimal::ZERO {
+            (guard.gross_wins_usd / guard.gross_losses_usd).round_dp(2)
+        } else if guard.gross_wins_usd > Decimal::ZERO {
+            dec!(99.99)
+        } else {
+            Decimal::ZERO
+        };
+        let edge_capture_ratio_pct = if guard.cumulative_expected_profit_usd > Decimal::ZERO {
+            ((guard.cumulative_pnl_usd / guard.cumulative_expected_profit_usd) * dec!(100))
+                .round_dp(1)
+        } else {
+            Decimal::ZERO
+        };
+
+        TelemetrySnapshotSlice {
+            opportunities_detected: guard.opportunities_detected,
+            trades_filled: guard.trades_filled,
+            trades_rolled_back: guard.trades_rolled_back,
+            cumulative_pnl_usd: guard.cumulative_pnl_usd,
+            cumulative_fees_usd: guard.cumulative_fees_usd,
+            peak_pnl_usd: guard.peak_pnl_usd,
+            max_drawdown_usd: guard.max_drawdown_usd.round_dp(4),
+            last_latency_us: guard.last_latency_us,
+            avg_latency_us,
+            win_rate_pct,
+            profit_factor,
+            edge_capture_ratio_pct,
+            recent_opportunities: guard.recent_opportunities.iter().cloned().collect(),
+            algorithm_stats: build_algorithm_leaderboard(&guard.algorithm_accumulators),
+            recent_executions: guard.recent_executions.iter().cloned().collect(),
+            pnl_curve: guard.pnl_curve.iter().cloned().collect(),
+        }
+    }
+
+    /// 组装无锁嵌套的全量管理端与观测端实时状态快照。
     pub fn dashboard_snapshot(&self) -> DashboardStatePayload {
         let now_ms = Utc::now().timestamp_millis();
         let cfg = self.config_mgr.get();
@@ -1913,74 +1979,13 @@ impl ArbitrageEngine {
             &self.store,
             cfg.strategies.funding.auto_exit_annualized_yield_pct,
         );
-
-        let (
-            opportunities_detected,
-            trades_filled,
-            trades_rolled_back,
-            cumulative_pnl_usd,
-            cumulative_fees_usd,
-            peak_pnl_usd,
-            max_drawdown_usd,
-            last_latency_us,
-            avg_lat,
-            win_rate_pct,
-            profit_factor,
-            edge_capture_ratio_pct,
-            recent_opportunities,
-            algorithm_stats,
-            recent_executions,
-            pnl_curve,
-        ) = {
-            let guard = self.telemetry.read();
-            let total_execs = guard.trades_filled + guard.trades_rolled_back;
-            let avg_lat = guard.total_latency_us.checked_div(total_execs).unwrap_or(0);
-            let win_rate_pct = if total_execs > 0 {
-                ((Decimal::from(guard.winning_trades) / Decimal::from(total_execs)) * dec!(100))
-                    .round_dp(1)
-            } else {
-                Decimal::ZERO
-            };
-            let profit_factor = if guard.gross_losses_usd > Decimal::ZERO {
-                (guard.gross_wins_usd / guard.gross_losses_usd).round_dp(2)
-            } else if guard.gross_wins_usd > Decimal::ZERO {
-                dec!(99.99)
-            } else {
-                Decimal::ZERO
-            };
-            let edge_capture_ratio_pct = if guard.cumulative_expected_profit_usd > Decimal::ZERO {
-                ((guard.cumulative_pnl_usd / guard.cumulative_expected_profit_usd) * dec!(100))
-                    .round_dp(1)
-            } else {
-                Decimal::ZERO
-            };
-            (
-                guard.opportunities_detected,
-                guard.trades_filled,
-                guard.trades_rolled_back,
-                guard.cumulative_pnl_usd,
-                guard.cumulative_fees_usd,
-                guard.peak_pnl_usd,
-                guard.max_drawdown_usd.round_dp(4),
-                guard.last_latency_us,
-                avg_lat,
-                win_rate_pct,
-                profit_factor,
-                edge_capture_ratio_pct,
-                guard.recent_opportunities.iter().cloned().collect(),
-                build_algorithm_leaderboard(&guard.algorithm_accumulators),
-                guard.recent_executions.iter().cloned().collect(),
-                guard.pnl_curve.iter().cloned().collect(),
-            )
-        };
-
+        let tel = self.read_telemetry_snapshot_slice();
         let inventory_skew = InventoryRebalancer::analyze(
             &self.portfolio,
             &self.store,
             &enabled_exchanges,
             cfg.risk.max_inventory_skew_pct,
         );
-
         let active_rule_syms: Vec<String> = self
             .rule_engine
             .list_rules()
@@ -1989,9 +1994,7 @@ impl ArbitrageEngine {
             .map(|r| r.symbol)
             .collect();
         let discovered_triangles = discover_triangular_cycles(&active_rule_syms, &["USDT"]);
-
-        let online_workers = self.fleet.online_worker_count();
-        let effective_paused = if online_workers > 0 {
+        let effective_paused = if self.fleet.online_worker_count() > 0 {
             self.fleet.is_cluster_paused()
         } else {
             self.is_paused()
@@ -2004,29 +2007,26 @@ impl ArbitrageEngine {
             engine_paused: effective_paused,
             uptime_secs: ((now_ms - self.started_at_ms) / 1000).max(0),
             market_updates_total: self.store.total_updates() + self.fleet.total_worker_ticks(),
-            opportunities_detected,
-            trades_filled,
-            trades_rolled_back,
-            cumulative_pnl_usd,
-            cumulative_fees_usd,
-            peak_pnl_usd,
-            max_drawdown_usd,
-            win_rate_pct,
-            profit_factor,
-            edge_capture_ratio_pct,
+            opportunities_detected: tel.opportunities_detected,
+            trades_filled: tel.trades_filled,
+            trades_rolled_back: tel.trades_rolled_back,
+            cumulative_pnl_usd: tel.cumulative_pnl_usd,
+            cumulative_fees_usd: tel.cumulative_fees_usd,
+            peak_pnl_usd: tel.peak_pnl_usd,
+            max_drawdown_usd: tel.max_drawdown_usd,
+            win_rate_pct: tel.win_rate_pct,
+            profit_factor: tel.profit_factor,
+            edge_capture_ratio_pct: tel.edge_capture_ratio_pct,
             open_positions_count: self.position_mgr.open_count(),
             unacknowledged_alerts_count: self.alert_mgr.unacknowledged_count(),
-            last_latency_us,
-            avg_latency_us: avg_lat,
+            last_latency_us: tel.last_latency_us,
+            avg_latency_us: tel.avg_latency_us,
             enabled_strategies: self.strategy_engine.enabled_strategies(),
             enabled_exchanges: enabled_exchanges.clone(),
         };
 
         let mut capped_books = self.store.all_books();
-        let cap = self.cluster.rcu_broadcaster.serialized_books_cap();
-        if capped_books.len() > cap {
-            capped_books.truncate(cap);
-        }
+        capped_books.truncate(self.cluster.rcu_broadcaster.serialized_books_cap());
 
         DashboardStatePayload {
             stats,
@@ -2040,10 +2040,10 @@ impl ArbitrageEngine {
             books: capped_books,
             funding: self.store.all_funding(),
             wallets: self.portfolio.snapshot_wallets(&self.store),
-            recent_opportunities,
-            algorithm_stats,
-            recent_executions,
-            pnl_curve,
+            recent_opportunities: tel.recent_opportunities,
+            algorithm_stats: tel.algorithm_stats,
+            recent_executions: tel.recent_executions,
+            pnl_curve: tel.pnl_curve,
             accounts: self.account_registry.list(),
             rules: self.rule_engine.list_rules(),
             instances: self.rule_engine.list_instances(),
