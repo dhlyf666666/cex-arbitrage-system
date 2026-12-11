@@ -211,7 +211,6 @@ enum AstralxConnectOutcome {
 /// 单个交易对发送订阅帧后的确认结果。
 enum AstralxPairSubOutcome {
     Subscribed,
-    RejectedInPlace,
     SocketClosed,
     Shutdown,
 }
@@ -414,7 +413,6 @@ pub async fn run_astralx_feed(
             &active_symbols,
             instrument,
             &deps,
-            &mut unsupported_ex_syms,
             current_key.as_deref(),
             &mut shutdown,
         )
@@ -531,7 +529,7 @@ async fn subscribe_single_astralx_pair(
                 }
                 let (acked, invalid) = inspect_sub_ack_frame(&text, &sub_id);
                 if invalid {
-                    return Ok(AstralxPairSubOutcome::RejectedInPlace);
+                    return Ok(AstralxPairSubOutcome::SocketClosed);
                 }
                 if acked {
                     break;
@@ -564,7 +562,6 @@ async fn connect_astralx_once(
     symbols: &[String],
     instrument: InstrumentType,
     deps: &AstralxFeedDeps,
-    unsupported_ex_syms: &mut HashSet<String>,
     api_key: Option<&str>,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<AstralxConnectOutcome> {
@@ -594,14 +591,6 @@ async fn connect_astralx_once(
         {
             AstralxPairSubOutcome::Subscribed => {
                 subscribed_count += 1;
-            }
-            AstralxPairSubOutcome::RejectedInPlace => {
-                if let Some(ref cat) = deps.catalog {
-                    cat.mark_pair_unlisted(ExchangeId::Astralx, s, instrument);
-                }
-                if unsupported_ex_syms.insert(ex_sym.clone()) {
-                    info!(exchange = "astralx", instrument = %instrument, symbol = %ex_sym, "AstralX 未上架该交易对 (500015)，已在当前连接原位跳过");
-                }
             }
             AstralxPairSubOutcome::SocketClosed => {
                 let _ = ws.close(None).await;
