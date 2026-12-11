@@ -288,6 +288,10 @@ pub fn build_router(engine: ArbitrageEngine) -> Router {
             get(enterprise::get_quant_feature_store),
         )
         .route(
+            "/api/admin/quant/auto-train",
+            post(enterprise::trigger_quant_auto_train),
+        )
+        .route(
             "/api/admin/quant/feature-store/download/:file_name",
             get(enterprise::download_quant_parquet_file),
         )

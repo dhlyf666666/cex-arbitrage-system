@@ -221,6 +221,24 @@ impl ClusterFleetCoordinator {
         }
     }
 
+    /// 向当前所有在线工作节点广播一条一次性内部控制指令（如触发节点本地样本库立即重训模型）。
+    pub fn broadcast_worker_command(&self, cmd: &str) -> usize {
+        let online_ids: Vec<String> = self
+            .nodes
+            .iter()
+            .filter(|e| e.value().status == WorkerNodeStatus::Online)
+            .map(|e| e.key().clone())
+            .collect();
+        let count = online_ids.len();
+        for nid in online_ids {
+            self.pending_scenarios
+                .entry(nid)
+                .or_default()
+                .push(cmd.to_string());
+        }
+        count
+    }
+
     pub fn online_worker_count(&self) -> usize {
         self.nodes
             .iter()
@@ -278,7 +296,8 @@ impl ClusterFleetCoordinator {
             | StrategyArchetype::VipVolumeRebalanceAssist
             | StrategyArchetype::QuantCrossSectionalMomentum
             | StrategyArchetype::QuantMicroObiReversal
-            | StrategyArchetype::QuantVolatilityBreakout => ExchangeId::Binance,
+            | StrategyArchetype::QuantVolatilityBreakout
+            | StrategyArchetype::QuantSelfEvolvingMl => ExchangeId::Binance,
         }
     }
 
@@ -794,6 +813,7 @@ impl ClusterFleetCoordinator {
                         | StrategyArchetype::QuantCrossSectionalMomentum
                         | StrategyArchetype::QuantMicroObiReversal
                         | StrategyArchetype::QuantVolatilityBreakout
+                        | StrategyArchetype::QuantSelfEvolvingMl
                 )
         });
 
@@ -1136,6 +1156,7 @@ impl ClusterFleetCoordinator {
                                 | StrategyArchetype::PerpBasisMeanReversion
                                 | StrategyArchetype::VipVolumeRebalanceAssist
                                 | StrategyArchetype::QuantCrossSectionalMomentum
+                                | StrategyArchetype::QuantSelfEvolvingMl
                         ),
                         StrategyKind::FundingRate => matches!(
                             inst.archetype,

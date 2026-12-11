@@ -147,6 +147,8 @@ pub enum StrategyArchetype {
     QuantMicroObiReversal,
     /// 15-minute volatility channel breakout + multi-venue consensus & orderbook thrust CTA
     QuantVolatilityBreakout,
+    /// Pure-Rust self-evolving Histogram GBDT ML model gated by Purged Walk-Forward OOS net return
+    QuantSelfEvolvingMl,
 }
 
 impl StrategyArchetype {
@@ -185,6 +187,7 @@ impl StrategyArchetype {
             Self::QuantCrossSectionalMomentum => "quant_xs_momentum",
             Self::QuantMicroObiReversal => "quant_obi_reversal",
             Self::QuantVolatilityBreakout => "quant_vol_breakout",
+            Self::QuantSelfEvolvingMl => "quant_ml_gbdt",
         }
     }
 }
@@ -476,6 +479,7 @@ impl StrategyInstance {
                 StrategyArchetype::PerpSpatialTaker => rk.starts_with("perp_spatial:"),
                 StrategyArchetype::PerpBasisMeanReversion => rk.starts_with("basis_mr:"),
                 StrategyArchetype::QuantCrossSectionalMomentum => rk.starts_with("quant_xs:"),
+                StrategyArchetype::QuantSelfEvolvingMl => rk.starts_with("quant_ml:"),
                 StrategyArchetype::VipVolumeRebalanceAssist => {
                     !rk.starts_with("maker_taker:")
                         && !rk.starts_with("basis_mr:")
@@ -1237,6 +1241,18 @@ impl RuleAndInstanceEngine {
                 default_notional_usd: dec!(1000),
                 risk_profile: "DIRECTIONAL_CTA".to_string(),
             },
+            StrategyPresetTemplate {
+                template_id: "tpl-quant-ml-gbdt".to_string(),
+                title_zh: "量化机器学习自进化 GBDT 模板".to_string(),
+                title_en: "Quant Self-Evolving Histogram GBDT ML".to_string(),
+                description_zh: "服务端纯 Rust 流式训练 17 维微观特征直方图梯度提升树，仅在 15m 隔离带样本外盲测扣费净利为正时自动热更新发单。".to_string(),
+                description_en: "Pure-Rust streaming Histogram GBDT trained on 17 microstructure features, hot-loaded only after passing Purged Walk-Forward OOS net-edge gates.".to_string(),
+                archetype: StrategyArchetype::QuantSelfEvolvingMl,
+                recommended_depth: DepthTier::L2Top20,
+                min_net_spread_bps: dec!(6.0),
+                default_notional_usd: dec!(1000),
+                risk_profile: "AUTO_ML_OOS_GATED".to_string(),
+            },
         ]
     }
 
@@ -1493,7 +1509,10 @@ impl RuleAndInstanceEngine {
                 "perp_spatial_taker" | "perp_basis_mean_reversion" | "cross_perp_funding_arb" => {
                     (perp_ex.len() >= 2, perp_ex)
                 }
-                "quant_xs_momentum" | "quant_obi_reversal" | "quant_vol_breakout" => {
+                "quant_xs_momentum"
+                | "quant_obi_reversal"
+                | "quant_vol_breakout"
+                | "quant_ml_gbdt" => {
                     (!perp_ex.is_empty(), perp_ex)
                 }
                 "auto_graph_triangular" | "stablecoin_bridge_fx" => (!spot_ex.is_empty(), spot_ex),
@@ -1872,6 +1891,14 @@ impl RuleAndInstanceEngine {
                 archetype: StrategyArchetype::QuantVolatilityBreakout,
                 symbols: usdt_symbols,
                 min_bps: dec!(8.0),
+                notional_usd: dec!(1000),
+            },
+            ObservationSeedSpec {
+                id: "obs-quant-ml-gbdt",
+                name: "观测-量化机器学习自进化 GBDT",
+                archetype: StrategyArchetype::QuantSelfEvolvingMl,
+                symbols: usdt_symbols,
+                min_bps: dec!(6.0),
                 notional_usd: dec!(1000),
             },
         ];

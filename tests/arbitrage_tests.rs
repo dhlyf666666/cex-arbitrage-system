@@ -4779,12 +4779,12 @@ async fn test_nine_algorithm_leaderboard_hydration_and_observation_matrix_deploy
         }
 
         let stats = engine.algorithm_opportunity_stats();
-        assert_eq!(stats.len(), 12);
+        assert_eq!(stats.len(), 13);
         assert_eq!(stats[0].algorithm_key, "cross_funding");
         assert_eq!(stats[0].opportunities_count, 2);
         assert_eq!(stats[0].avg_net_edge_bps, dec!(16.50));
 
-        // Deploy 12-algorithm (9 Arbitrage + 3 Quant) ShadowPaper observation matrix via Admin HTTP API
+        // Deploy 13-algorithm (9 Arbitrage + 3 Rule Quant + 1 Auto-GBDT) ShadowPaper observation matrix via Admin HTTP API
         let app = build_router(engine.clone());
         let admin_auth = login_bearer(&app, "/api/auth/login", "admin", "admin123").await;
         let dep_res = app
@@ -4809,8 +4809,8 @@ async fn test_nine_algorithm_leaderboard_hydration_and_observation_matrix_deploy
             .unwrap();
         assert_eq!(
             deployed_ids.len(),
-            12,
-            "All 12 non-VIP arbitrage & quant algorithms must be deployed in ShadowPaper stage"
+            13,
+            "All 13 non-VIP arbitrage, rule-quant & auto-GBDT algorithms must be deployed in ShadowPaper stage"
         );
     }
 
@@ -4820,7 +4820,7 @@ async fn test_nine_algorithm_leaderboard_hydration_and_observation_matrix_deploy
         let cfg_mgr2 = ConfigManager::new(cfg, Some(&tmp_dir));
         let engine2 = ArbitrageEngine::try_new_with_persistence(cfg_mgr2, Some(&tmp_dir)).unwrap();
         let snap2 = engine2.dashboard_snapshot();
-        assert_eq!(snap2.algorithm_stats.len(), 12);
+        assert_eq!(snap2.algorithm_stats.len(), 13);
         assert_eq!(snap2.algorithm_stats[0].algorithm_key, "cross_funding");
         assert_eq!(snap2.algorithm_stats[0].opportunities_count, 2);
         assert_eq!(snap2.stats.opportunities_detected, 5);
@@ -5165,4 +5165,117 @@ async fn test_embedded_snappy_parquet_feature_store_and_three_quant_strategies()
     assert_eq!(&raw_bytes[raw_bytes.len() - 4..], b"PAR1");
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_pure_rust_gbdt_auto_trainer_parquet_roundtrip_oos_promotion_and_rejection_gate() {
+    use cex_arbitrage_system::quant::ml_trainer::QuantAutoTrainer;
+    use cex_arbitrage_system::quant::parquet_writer::{
+        append_rows_to_daily_parquet, read_parquet_compact_samples, ActiveParquetDayCursor,
+        LabeledFeatureRow,
+    };
+
+    let win_dir =
+        std::env::temp_dir().join(format!("arb_gbdt_oos_pass_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&win_dir).unwrap();
+
+    // 1. Write 2 multi-batch Snappy Parquet RowGroups (360 rows) with a learnable microstructure relationship
+    let mut cursor = ActiveParquetDayCursor::default();
+    let mut all_rows = Vec::with_capacity(360);
+    for i in 0..360usize {
+        let phase = ((i % 12) as f32 - 5.5) / 5.5;
+        let obi10 = (phase * 0.55).clamp(-0.9, 0.9);
+        let zscore = -phase * 2.4;
+        let signal_edge = obi10 * 32.0 - zscore * 4.5;
+        all_rows.push(LabeledFeatureRow {
+            timestamp_ms: 1_780_000_000_000 + (i as i64) * 15_000,
+            symbol: "SOL/USDT".to_string(),
+            primary_exchange: "binance".to_string(),
+            mid_price_usd: 150.0 + phase,
+            spread_bps: 1.2,
+            obi_top1: obi10 * 0.8,
+            obi_top5: obi10 * 0.9,
+            obi_top10: obi10,
+            book_pressure_bps: obi10 * 3.0,
+            depth_top5_usd_log: 5.1,
+            ret_15s_bps: -phase * 6.0,
+            ret_1m_bps: -phase * 14.0,
+            ret_5m_bps: -phase * 18.0,
+            ret_15m_bps: -phase * 10.0,
+            realized_vol_5m_bps: 8.5,
+            zscore_5m: zscore,
+            xs_momentum_rank: 0.5 + 0.3 * obi10,
+            lead_lag_div_bps: obi10 * 2.0,
+            spot_perp_basis_bps: 1.5,
+            funding_rate_bps: 0.8,
+            cross_funding_spread_bps: 1.2,
+            fwd_ret_1m_bps: signal_edge * 0.3,
+            fwd_ret_5m_bps: signal_edge * 0.6,
+            fwd_ret_15m_bps: signal_edge,
+            net_long_15m_bps: signal_edge - 9.0,
+            net_short_15m_bps: -signal_edge - 9.0,
+        });
+    }
+    let pq_path = append_rows_to_daily_parquet(
+        &win_dir,
+        "2026-12-11",
+        1,
+        &mut cursor,
+        &all_rows[..180],
+    )
+    .unwrap();
+    let _ = append_rows_to_daily_parquet(
+        &win_dir,
+        "2026-12-11",
+        1,
+        &mut cursor,
+        &all_rows[180..],
+    )
+    .unwrap();
+
+    // Verify columnar Snappy Parquet reader recovers all 360 rows & exact feature projections
+    let decoded = read_parquet_compact_samples(&pq_path).unwrap();
+    assert_eq!(decoded.len(), 360);
+    assert!((decoded[7].features[3] - all_rows[7].obi_top10).abs() < 1e-5);
+    assert!((decoded[250].net_long_15m_bps - all_rows[250].net_long_15m_bps).abs() < 1e-5);
+
+    // 2. Train Histogram GBDT with Purged 15m Embargo -> must pass OOS gate and hot-load v1
+    let trainer = QuantAutoTrainer::new_with_options(win_dir.clone(), true, 300, 5_000, 900_000);
+    let snap = trainer.run_training_sync(1_780_010_000_000).unwrap();
+    assert!(snap.gate_passed, "Learnable pattern must pass OOS gate: {}", snap.gate_summary);
+    assert_eq!(snap.active_generation, 1);
+    assert!(snap.last_oos_avg_net_bps > 4.0);
+    assert!(snap.last_oos_win_rate_pct > 70.0);
+    assert!(!snap.top_features.is_empty());
+
+    let model = trainer.active_model().expect("Model v1 must be hot-loaded");
+    assert!(model.predict_long_bps(&decoded[11].features) > model.entry_threshold_bps);
+    assert!(model.predict_short_bps(&decoded[0].features) > model.entry_threshold_bps);
+
+    // Reload from disk in a brand-new trainer -> persists active v1 across restarts
+    let reloaded = QuantAutoTrainer::new_with_options(win_dir.clone(), true, 300, 5_000, 900_000);
+    assert_eq!(reloaded.active_model().unwrap().generation, 1);
+
+    // 3. Negative-edge / fee-losing dataset MUST be rejected by OOS gate (zero model deployed)
+    let lose_dir =
+        std::env::temp_dir().join(format!("arb_gbdt_oos_reject_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&lose_dir).unwrap();
+    let mut lose_cursor = ActiveParquetDayCursor::default();
+    let mut bad_rows = all_rows.clone();
+    // Flip OOS labels in the last 35% so training relationship fails out-of-sample
+    for r in &mut bad_rows[220..] {
+        r.net_long_15m_bps = -18.0;
+        r.net_short_15m_bps = -18.0;
+    }
+    let _ = append_rows_to_daily_parquet(&lose_dir, "2026-12-11", 1, &mut lose_cursor, &bad_rows)
+        .unwrap();
+    let bad_trainer =
+        QuantAutoTrainer::new_with_options(lose_dir.clone(), true, 300, 5_000, 900_000);
+    let bad_snap = bad_trainer.run_training_sync(1_780_010_000_000).unwrap();
+    assert!(!bad_snap.gate_passed, "OOS losing model must be blocked");
+    assert_eq!(bad_snap.active_generation, 0);
+    assert!(bad_trainer.active_model().is_none());
+
+    let _ = std::fs::remove_dir_all(&win_dir);
+    let _ = std::fs::remove_dir_all(&lose_dir);
 }

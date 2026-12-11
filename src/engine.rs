@@ -83,7 +83,7 @@ struct AlgorithmDescriptor {
     archetype_key: &'static str,
 }
 
-const CANONICAL_ALGORITHMS: [AlgorithmDescriptor; 12] = [
+const CANONICAL_ALGORITHMS: [AlgorithmDescriptor; 13] = [
     AlgorithmDescriptor {
         key: "cross_funding",
         label_zh: "跨所双永续费率差",
@@ -156,9 +156,15 @@ const CANONICAL_ALGORITHMS: [AlgorithmDescriptor; 12] = [
         label_en: "Quant Volatility Breakout",
         archetype_key: "quant_vol_breakout",
     },
+    AlgorithmDescriptor {
+        key: "quant_ml",
+        label_zh: "量化-机器学习自进化 GBDT",
+        label_en: "Quant Self-Evolving GBDT",
+        archetype_key: "quant_ml_gbdt",
+    },
 ];
 
-/// 根据机会 `route_key` 前缀与策略枚举精确归属到 12 大套利与规则量化算法标识。
+/// 根据机会 `route_key` 前缀与策略枚举精确归属到 13 大套利、规则量化与机器学习算法标识。
 pub fn classify_opportunity_algorithm_key(opp: &ArbitrageOpportunity) -> &'static str {
     let rk = opp.route_key.as_str();
     if rk.starts_with("quant_xs:") {
@@ -167,6 +173,8 @@ pub fn classify_opportunity_algorithm_key(opp: &ArbitrageOpportunity) -> &'stati
         "quant_obi"
     } else if rk.starts_with("quant_breakout:") {
         "quant_breakout"
+    } else if rk.starts_with("quant_ml:") {
+        "quant_ml"
     } else if rk.starts_with("maker_taker:") {
         "maker_taker"
     } else if rk.starts_with("perp_spatial:") {
@@ -572,6 +580,10 @@ impl ArbitrageEngine {
             drawdown_usd: Decimal::ZERO,
         });
 
+        let quant_engine = QuantAlphaEngine::new();
+        let feature_collector = QuantFeatureCollector::from_env();
+        quant_engine.bind_auto_trainer(feature_collector.auto_trainer().clone());
+
         let engine = Self {
             config_mgr,
             db,
@@ -592,8 +604,8 @@ impl ArbitrageEngine {
             fleet,
             store,
             sim_controller,
-            quant_engine: QuantAlphaEngine::new(),
-            feature_collector: QuantFeatureCollector::from_env(),
+            quant_engine,
+            feature_collector,
             remote_feature_store: Arc::new(RwLock::new(None)),
             strategy_engine,
             risk_engine,
@@ -959,7 +971,7 @@ impl ArbitrageEngine {
             let rk = opp.route_key.as_str();
             let (win_ms, jump_bps) = if rk.starts_with("quant_xs:") {
                 (180_000i64, dec!(4.0))
-            } else if rk.starts_with("quant_breakout:") {
+            } else if rk.starts_with("quant_breakout:") || rk.starts_with("quant_ml:") {
                 (60_000i64, dec!(3.5))
             } else if rk.starts_with("quant_obi:") {
                 (20_000i64, dec!(2.5))

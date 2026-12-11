@@ -1244,7 +1244,7 @@ pub async fn deploy_observation_matrix(
     .into_response()
 }
 
-/// 查询嵌入式列式 Parquet 量化特征库落盘状态与三套规则量化策略到期验真统计。
+/// 查询嵌入式列式 Parquet 量化特征库落盘状态、GBDT 自动训练门禁指标与规则量化到期验真统计。
 pub async fn get_quant_feature_store(
     headers: HeaderMap,
     State(engine): State<ArbitrageEngine>,
@@ -1257,6 +1257,68 @@ pub async fn get_quant_feature_store(
         "feature_store": engine.feature_store_status(),
     }))
     .into_response()
+}
+
+/// 手动立即触发一轮服务端 GBDT 模型训练与 15m 隔离带样本外门禁校验（在线节点自动下发重训指令）。
+pub async fn trigger_quant_auto_train(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    let operator = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    let notified_workers = engine.fleet.broadcast_worker_command("retrain_quant_ml");
+    if notified_workers > 0 {
+        engine.audit_store.record(
+            operator.username,
+            "strategies",
+            "trigger_quant_auto_train",
+            format!(
+                "Dispatched GBDT auto-train & OOS gate validation to {} online worker(s)",
+                notified_workers
+            ),
+            engine.config_mgr.version(),
+        );
+        return Json(json!({
+            "ok": true,
+            "dispatched_to_workers": notified_workers,
+            "message": format!("已向 {} 台执行节点下发训练指令，数秒内将通过心跳返回最新门禁结果", notified_workers),
+            "feature_store": engine.feature_store_status(),
+        }))
+        .into_response();
+    }
+
+    let collector = engine.feature_collector.clone();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    match tokio::task::spawn_blocking(move || collector.trigger_manual_retrain(now_ms)).await {
+        Ok(Ok(ml_status)) => {
+            engine.audit_store.record(
+                operator.username,
+                "strategies",
+                "trigger_quant_auto_train",
+                format!("Manual GBDT training completed: {}", ml_status.gate_summary),
+                engine.config_mgr.version(),
+            );
+            Json(json!({
+                "ok": true,
+                "dispatched_to_workers": 0,
+                "ml_auto_train": ml_status,
+                "feature_store": engine.feature_store_status(),
+            }))
+            .into_response()
+        }
+        Ok(Err(err)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 /// 下载指定按日归档的 Snappy 列式 Apache Parquet 量化特征样本文件（供本地 LightGBM / XGBoost 离线训练）。
