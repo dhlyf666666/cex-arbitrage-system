@@ -795,7 +795,9 @@ impl AccountRegistry {
             .filter(|v| !v.is_empty())
         {
             Some(raw_s) => self.cipher.encrypt(raw_s)?,
-            None => base.map(|e| e.encrypted_api_secret.clone()).unwrap_or_default(),
+            None => base
+                .map(|e| e.encrypted_api_secret.clone())
+                .unwrap_or_default(),
         };
         let p = match payload
             .raw_passphrase
@@ -804,7 +806,9 @@ impl AccountRegistry {
             .filter(|v| !v.is_empty())
         {
             Some(raw_p) => self.cipher.encrypt(raw_p)?,
-            None => base.map(|e| e.encrypted_passphrase.clone()).unwrap_or_default(),
+            None => base
+                .map(|e| e.encrypted_passphrase.clone())
+                .unwrap_or_default(),
         };
         Ok((k, s, p))
     }

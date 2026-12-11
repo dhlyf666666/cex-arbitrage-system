@@ -208,6 +208,10 @@ pub fn build_router(engine: ArbitrageEngine) -> Router {
         )
         .route("/api/admin/catalog", get(enterprise::get_catalog))
         .route(
+            "/api/admin/catalog/pairs",
+            get(enterprise::search_catalog_pairs),
+        )
+        .route(
             "/api/admin/catalog/spec",
             put(enterprise::upsert_catalog_spec),
         )

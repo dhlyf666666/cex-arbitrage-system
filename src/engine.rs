@@ -246,7 +246,7 @@ impl ArbitrageEngine {
             Some(db.clone()),
             initial_cfg.seed_demo_data,
         );
-        let catalog = InstrumentCatalog::new();
+        let catalog = InstrumentCatalog::new_with_db(Some(db.clone()));
         let sub_governor = SubscriptionGovernor::default();
         let rule_engine = RuleAndInstanceEngine::new_with_db_and_seed(
             Some(db.clone()),
@@ -560,14 +560,90 @@ impl ArbitrageEngine {
             );
         }
         let sub_cfg = self.sub_governor.config();
-        let desired = self.rule_engine.build_desired_subscription_set(
+        let mut desired = self.rule_engine.build_desired_subscription_set(
             &self.account_registry,
             sub_cfg.default_depth_tier,
             sub_cfg.default_push_speed,
         );
+        desired.retain(|topic| {
+            self.catalog
+                .is_pair_listed(topic.exchange, &topic.symbol, topic.instrument)
+        });
         let total_catalog = self.catalog.list_specs().len();
         self.sub_governor
             .reconcile_desired_topics(desired, total_catalog)
+    }
+
+    /// 解析指定交易所用于同步币种充提状态或鉴权行情目录的解密 API 凭证。
+    pub fn resolve_venue_sync_credentials(
+        &self,
+        exchange: ExchangeId,
+    ) -> Option<crate::catalog::sync::VenueSyncCredentials> {
+        if let Some(acc) = self.account_registry.primary_for_exchange(exchange) {
+            if !acc.encrypted_api_key.is_empty() {
+                if let Ok((k, s, p)) = self.account_registry.decrypt_credentials(&acc.account_id) {
+                    return Some(crate::catalog::sync::VenueSyncCredentials {
+                        api_key: k,
+                        api_secret: s,
+                        passphrase: p,
+                    });
+                }
+            }
+        }
+        let v = self.credential_vault.get();
+        let (k, s, p) = match exchange {
+            ExchangeId::Binance => (v.binance_key, v.binance_secret, None),
+            ExchangeId::Okx => (v.okx_key, v.okx_secret, v.okx_passphrase),
+            ExchangeId::Bybit => (v.bybit_key, v.bybit_secret, None),
+            ExchangeId::Astralx => (v.astralx_key, v.astralx_secret, None),
+            ExchangeId::Hotcoin => (v.hotcoin_key, v.hotcoin_secret, None),
+        };
+        k.map(|api_key| crate::catalog::sync::VenueSyncCredentials {
+            api_key,
+            api_secret: s.unwrap_or_default(),
+            passphrase: p.unwrap_or_default(),
+        })
+    }
+
+    /// 同步单个交易所或并发全量同步 5 家交易所的活跃币对、下单精度及单币种充提状态，并立即重算行情订阅集合。
+    pub async fn sync_exchange_catalog(
+        &self,
+        target: Option<ExchangeId>,
+    ) -> Vec<crate::catalog::VenueCatalogSyncStatus> {
+        let targets: Vec<ExchangeId> = match target {
+            Some(ex) => vec![ex],
+            None => ExchangeId::ALL.to_vec(),
+        };
+        let futs = targets.into_iter().map(|ex| {
+            let creds = self.resolve_venue_sync_credentials(ex);
+            let cat = self.catalog.clone();
+            let st = self.store.clone();
+            async move { cat.sync_single_venue(ex, creds.as_ref(), Some(&st)).await }
+        });
+        let statuses = futures_util::future::join_all(futs).await;
+        let _ = self.reconcile_subscriptions();
+        self.publish_rcu_snapshot();
+        statuses
+    }
+
+    /// 提取当前所有套利规则涉及的交易对与基础/计价币种集合，用于目录检索置顶排序。
+    pub fn active_rule_symbols_and_assets(
+        &self,
+    ) -> (
+        std::collections::HashSet<String>,
+        std::collections::HashSet<String>,
+    ) {
+        let mut syms = std::collections::HashSet::new();
+        let mut assets = std::collections::HashSet::new();
+        for r in self.rule_engine.list_rules() {
+            let s = r.symbol.to_uppercase();
+            if let Some((b, q)) = crate::types::split_symbol(&s) {
+                assets.insert(b.to_string());
+                assets.insert(q.to_string());
+            }
+            syms.insert(s);
+        }
+        (syms, assets)
     }
 
     /// Evaluates total portfolio NAV drawdown using `total_protected_nav_usd` (`wallet_equity + in_flight_usd`)

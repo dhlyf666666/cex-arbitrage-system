@@ -4280,3 +4280,150 @@ fn test_astralx_single_api_key_masked_status_preserve_and_clear_credentials() {
         assert!(engine.credential_vault.get().astralx_key.is_none());
     }
 }
+
+#[test]
+fn test_catalog_snapshot_persistence_unlisted_pair_filtering_and_aggregated_matrix() {
+    use cex_arbitrage_system::catalog::{
+        CatalogFilterQuery, InstrumentCatalog, InstrumentSpec, PersistedVenueCatalog,
+        VenueCatalogSyncStatus,
+    };
+    use cex_arbitrage_system::persistence::RelationalStore;
+    use cex_arbitrage_system::types::AssetWalletStatus;
+    use std::collections::HashSet;
+
+    let tmp_dir = std::env::temp_dir().join(format!("arb_cat_snap_{}", uuid::Uuid::new_v4()));
+    let db = RelationalStore::open(Some(&tmp_dir)).expect("open temp sqlite");
+
+    // Persist a synced Binance catalog containing PEPE/USDT Spot+Perp (not in builtin 12) and excluding FDUSD/USDT Perp
+    let snap = PersistedVenueCatalog {
+        exchange: ExchangeId::Binance,
+        status: VenueCatalogSyncStatus {
+            exchange: ExchangeId::Binance,
+            synced: true,
+            last_sync_ms: 1796929000000,
+            spot_pairs_count: 2,
+            perp_pairs_count: 1,
+            coins_count: 3,
+            wallet_auth_synced: true,
+            sync_source: "binance_rest+sapi_capital".to_string(),
+            last_error: None,
+        },
+        specs: vec![
+            InstrumentSpec {
+                exchange: ExchangeId::Binance,
+                symbol: "BTC/USDT".to_string(),
+                instrument: InstrumentType::Spot,
+                base_asset: "BTC".to_string(),
+                quote_asset: "USDT".to_string(),
+                price_tick: dec!(0.01),
+                qty_step: dec!(0.00001),
+                min_qty: dec!(0.00001),
+                min_notional_usd: dec!(5),
+                contract_multiplier: dec!(1),
+                funding_interval_hours: 8,
+                deposit_enabled: true,
+                withdraw_enabled: true,
+                quote_deposit_enabled: true,
+                quote_withdraw_enabled: true,
+            },
+            InstrumentSpec {
+                exchange: ExchangeId::Binance,
+                symbol: "PEPE/USDT".to_string(),
+                instrument: InstrumentType::Spot,
+                base_asset: "PEPE".to_string(),
+                quote_asset: "USDT".to_string(),
+                price_tick: dec!(0.00000001),
+                qty_step: dec!(1),
+                min_qty: dec!(1),
+                min_notional_usd: dec!(5),
+                contract_multiplier: dec!(1),
+                funding_interval_hours: 8,
+                deposit_enabled: true,
+                withdraw_enabled: false,
+                quote_deposit_enabled: true,
+                quote_withdraw_enabled: true,
+            },
+            InstrumentSpec {
+                exchange: ExchangeId::Binance,
+                symbol: "PEPE/USDT".to_string(),
+                instrument: InstrumentType::Perp,
+                base_asset: "PEPE".to_string(),
+                quote_asset: "USDT".to_string(),
+                price_tick: dec!(0.0000001),
+                qty_step: dec!(100),
+                min_qty: dec!(100),
+                min_notional_usd: dec!(5),
+                contract_multiplier: dec!(1),
+                funding_interval_hours: 8,
+                deposit_enabled: true,
+                withdraw_enabled: false,
+                quote_deposit_enabled: true,
+                quote_withdraw_enabled: true,
+            },
+        ],
+        wallets: vec![
+            AssetWalletStatus {
+                exchange: ExchangeId::Binance,
+                asset: "USDT".to_string(),
+                deposit_enabled: true,
+                withdraw_enabled: true,
+                open_chains: vec!["TRC20".to_string(), "ARBITRUM".to_string()],
+            },
+            AssetWalletStatus {
+                exchange: ExchangeId::Binance,
+                asset: "BTC".to_string(),
+                deposit_enabled: true,
+                withdraw_enabled: true,
+                open_chains: vec!["BTC".to_string()],
+            },
+            AssetWalletStatus {
+                exchange: ExchangeId::Binance,
+                asset: "PEPE".to_string(),
+                deposit_enabled: true,
+                withdraw_enabled: false,
+                open_chains: vec![],
+            },
+        ],
+        unlisted_symbols: vec![],
+    };
+    db.upsert_catalog_snapshot_json(
+        "binance",
+        1796929000000,
+        &serde_json::to_string(&snap).unwrap(),
+    )
+    .unwrap();
+
+    // Cold-boot InstrumentCatalog from DB and verify synced pairs, unlisted filtering & AstralX mark_pair_unlisted persistence
+    let cat = InstrumentCatalog::new_with_db(Some(db.clone()));
+    assert!(cat.is_pair_listed(ExchangeId::Binance, "PEPE/USDT", InstrumentType::Spot));
+    assert!(cat.is_pair_listed(ExchangeId::Binance, "PEPE/USDT", InstrumentType::Perp));
+    assert!(!cat.is_pair_listed(ExchangeId::Binance, "ETH/BTC", InstrumentType::Spot));
+    assert_eq!(
+        cat.filter_listed_symbols(
+            ExchangeId::Binance,
+            &["PEPE/USDT".to_string(), "ETH/BTC".to_string()],
+            InstrumentType::Spot
+        ),
+        vec!["PEPE/USDT".to_string()]
+    );
+    assert!(!cat.is_asset_withdraw_enabled(ExchangeId::Binance, "PEPE"));
+
+    cat.mark_pair_unlisted(ExchangeId::Astralx, "ETH/BTC", InstrumentType::Spot);
+    let cold_cat = InstrumentCatalog::new_with_db(Some(db));
+    assert!(!cold_cat.is_pair_listed(ExchangeId::Astralx, "ETH/BTC", InstrumentType::Spot));
+
+    let (matched_cnt, agg) = cold_cat.query_aggregated_pairs(
+        &CatalogFilterQuery {
+            keyword: Some("PEPE".to_string()),
+            min_venues: 1,
+            limit: 20,
+            ..Default::default()
+        },
+        &HashSet::new(),
+    );
+    assert_eq!(matched_cnt, 1);
+    assert_eq!(agg[0].symbol, "PEPE/USDT");
+    assert_eq!(agg[0].spot_exchanges, vec![ExchangeId::Binance]);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

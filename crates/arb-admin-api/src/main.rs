@@ -10,7 +10,7 @@ use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 use cex_arbitrage_system::engine::ArbitrageEngine;
-use cex_arbitrage_system::market::spawn_market_feeds;
+use cex_arbitrage_system::market::{spawn_market_feeds, MarketFeedContext};
 use cex_arbitrage_system::persistence::ConfigManager;
 use cex_arbitrage_system::types::NodeRole;
 use cex_arbitrage_system::web::build_router;
@@ -101,10 +101,14 @@ async fn main() -> Result<()> {
 
     let feed_handles = if !args.no_reference_feed {
         spawn_market_feeds(
-            &config_mgr,
-            &engine.store,
-            &engine.sim_controller,
-            Some(engine.credential_vault.clone()),
+            MarketFeedContext {
+                config_mgr: config_mgr.clone(),
+                store: engine.store.clone(),
+                sim_controller: engine.sim_controller.clone(),
+                vault: Some(engine.credential_vault.clone()),
+                catalog: Some(engine.catalog.clone()),
+                rule_engine: Some(engine.rule_engine.clone()),
+            },
             &shutdown_rx,
         )
     } else {
@@ -186,6 +190,32 @@ async fn main() -> Result<()> {
         }
     });
 
+    // 后台启动 4 秒后执行一次全量 5 大交易所币对与币种充提同步，随后每 1 小时自动定时同步并持久化
+    let cat_engine = engine.clone();
+    let mut cat_shutdown = shutdown_rx.clone();
+    let cat_sync_handle = tokio::spawn(async move {
+        tokio::select! {
+            _ = cat_shutdown.changed() => return,
+            _ = tokio::time::sleep(Duration::from_secs(4)) => {
+                let statuses = cat_engine.sync_exchange_catalog(None).await;
+                let ok_venues = statuses.iter().filter(|s| s.last_error.is_none()).count();
+                info!(ok_venues = ok_venues, "启动期自动同步各交易所全量币对与币种目录完成");
+            }
+        }
+        let mut hourly = tokio::time::interval(Duration::from_secs(3600));
+        hourly.tick().await;
+        loop {
+            tokio::select! {
+                _ = cat_shutdown.changed() => break,
+                _ = hourly.tick() => {
+                    let statuses = cat_engine.sync_exchange_catalog(None).await;
+                    let ok_venues = statuses.iter().filter(|s| s.last_error.is_none()).count();
+                    info!(ok_venues = ok_venues, "每小时定时同步各交易所全量币对与币种目录完成");
+                }
+            }
+        }
+    });
+
     let admin_addr: SocketAddr = format!("{}:{}", args.host, args.port).parse()?;
     let admin_listener = TcpListener::bind(admin_addr).await?;
     info!(
@@ -205,6 +235,7 @@ async fn main() -> Result<()> {
     let _ = rcu_handle.await;
     let _ = probe_handle.await;
     let _ = diag_handle.await;
+    let _ = cat_sync_handle.await;
     for h in feed_handles {
         let _ = h.await;
     }

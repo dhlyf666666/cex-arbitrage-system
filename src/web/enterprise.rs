@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::accounts::UpsertAccountPayload;
 use crate::backtest::BacktestRequest;
-use crate::catalog::InstrumentSpec;
+use crate::catalog::{CatalogFilterQuery, InstrumentSpec};
 use crate::engine::ArbitrageEngine;
 use crate::risk::MasterRiskCeiling;
 use crate::rules::{
@@ -18,7 +18,7 @@ use crate::rules::{
 };
 use crate::security::UserRole;
 use crate::subscription::SubscriptionGovernorConfig;
-use crate::types::ExchangeId;
+use crate::types::{ExchangeId, InstrumentType};
 use crate::web::admin::{
     build_role_permissions_json, extract_provided_token, require_mutation_session,
     resolve_request_session,
@@ -463,9 +463,14 @@ pub async fn upsert_account(
             );
             let bg_engine = engine.clone();
             let bg_acc_id = acc.account_id.clone();
+            let bg_exchange = acc.exchange;
+            let bg_has_key = acc.has_api_key;
             tokio::spawn(async move {
                 let _ = bg_engine.probe_account_region(&bg_acc_id).await;
                 bg_engine.sync_live_exchange_balances().await;
+                if bg_has_key {
+                    let _ = bg_engine.sync_exchange_catalog(Some(bg_exchange)).await;
+                }
             });
             (
                 StatusCode::OK,
@@ -557,18 +562,105 @@ pub async fn diagnose_account(
 
 // --- 3. Instrument Catalog, Live Exchange Sync & Wallet Health ---
 
+#[derive(Debug, Default, Deserialize)]
+pub struct CatalogQueryParams {
+    pub q: Option<String>,
+    pub exchange: Option<String>,
+    pub quote: Option<String>,
+    pub instrument: Option<String>,
+    #[serde(default)]
+    pub abnormal_only: bool,
+    pub min_venues: Option<usize>,
+    pub limit: Option<usize>,
+}
+
+/// 将 HTTP 查询参数解析为 `CatalogFilterQuery`。
+fn parse_catalog_filter(params: &CatalogQueryParams, default_limit: usize) -> CatalogFilterQuery {
+    let ex = params
+        .exchange
+        .as_deref()
+        .and_then(|s| match s.trim().to_lowercase().as_str() {
+            "binance" => Some(ExchangeId::Binance),
+            "okx" => Some(ExchangeId::Okx),
+            "bybit" => Some(ExchangeId::Bybit),
+            "astralx" => Some(ExchangeId::Astralx),
+            "hotcoin" => Some(ExchangeId::Hotcoin),
+            _ => None,
+        });
+    let inst = params
+        .instrument
+        .as_deref()
+        .and_then(|s| match s.trim().to_lowercase().as_str() {
+            "spot" => Some(InstrumentType::Spot),
+            "perp" => Some(InstrumentType::Perp),
+            _ => None,
+        });
+    CatalogFilterQuery {
+        keyword: params.q.clone(),
+        exchange: ex,
+        quote_asset: params.quote.clone(),
+        instrument: inst,
+        abnormal_only: params.abnormal_only,
+        min_venues: params.min_venues.unwrap_or(1).max(1),
+        limit: params.limit.unwrap_or(default_limit).clamp(20, 1500),
+    }
+}
+
+/// 统一组装管理后台目录响应载荷（包含 5 所同步状态、分页规格、单币充提与跨所聚合币对矩阵）。
+fn build_catalog_payload(
+    engine: &ArbitrageEngine,
+    filter: &CatalogFilterQuery,
+) -> serde_json::Value {
+    let (rule_syms, rule_assets) = engine.active_rule_symbols_and_assets();
+    let (total_specs, specs) = engine.catalog.query_specs(filter, &rule_syms);
+    let (total_wallets, wallets) = engine.catalog.query_asset_wallets(filter, &rule_assets);
+    let mut pair_filter = filter.clone();
+    pair_filter.limit = filter.limit.min(400);
+    let (total_pairs, agg_pairs) = engine
+        .catalog
+        .query_aggregated_pairs(&pair_filter, &rule_syms);
+    json!({
+        "ok": true,
+        "venue_sync_statuses": engine.catalog.list_venue_sync_statuses(),
+        "total_specs_count": total_specs,
+        "total_wallets_count": total_wallets,
+        "total_pairs_count": total_pairs,
+        "specs": specs,
+        "asset_wallets": wallets,
+        "aggregated_pairs": agg_pairs,
+        "chains": engine.catalog.list_chains(),
+    })
+}
+
 pub async fn get_catalog(
     headers: HeaderMap,
+    Query(params): Query<CatalogQueryParams>,
     State(engine): State<ArbitrageEngine>,
 ) -> impl IntoResponse {
     if let Err(err) = resolve_request_session(&headers, &engine) {
         return err.into_response();
     }
+    let filter = parse_catalog_filter(&params, 400);
+    Json(build_catalog_payload(&engine, &filter)).into_response()
+}
+
+/// 检索跨交易所聚合后的交易对及各所现货/永续上架矩阵（供新增币对与策略选币弹窗实时搜索）。
+pub async fn search_catalog_pairs(
+    headers: HeaderMap,
+    Query(params): Query<CatalogQueryParams>,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    if let Err(err) = resolve_request_session(&headers, &engine) {
+        return err.into_response();
+    }
+    let filter = parse_catalog_filter(&params, 150);
+    let (rule_syms, _) = engine.active_rule_symbols_and_assets();
+    let (total, pairs) = engine.catalog.query_aggregated_pairs(&filter, &rule_syms);
     Json(json!({
         "ok": true,
-        "specs": engine.catalog.list_specs(),
-        "asset_wallets": engine.catalog.list_asset_wallets(),
-        "chains": engine.catalog.list_chains(),
+        "total_pairs_count": total,
+        "aggregated_pairs": pairs,
+        "venue_sync_statuses": engine.catalog.list_venue_sync_statuses(),
     }))
     .into_response()
 }
@@ -599,49 +691,96 @@ pub async fn upsert_catalog_spec(
         ),
         engine.config_mgr.version(),
     );
-    Json(json!({
-        "ok": true,
-        "specs": engine.catalog.list_specs(),
-        "asset_wallets": engine.catalog.list_asset_wallets(),
-    }))
-    .into_response()
+    let filter = CatalogFilterQuery {
+        limit: 400,
+        min_venues: 1,
+        ..Default::default()
+    };
+    Json(build_catalog_payload(&engine, &filter)).into_response()
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct SyncCatalogQuery {
+    pub exchange: Option<String>,
+}
+
+/// 触发单个交易所或全部 5 家交易所的实时交易对、合约面值与单币种充提状态同步并持久化。
 pub async fn sync_catalog_live(
     headers: HeaderMap,
+    Query(query): Query<SyncCatalogQuery>,
     State(engine): State<ArbitrageEngine>,
 ) -> impl IntoResponse {
     let sess = match require_mutation_session(&headers, &engine) {
         Ok(s) => s,
         Err(err) => return err.into_response(),
     };
-    match engine.catalog.sync_live_exchange_specs().await {
-        Ok(count) => {
-            engine.audit_store.record(
-                sess.username,
-                "catalog",
-                "sync_live_specs",
-                format!(
-                    "Synchronized {} live instrument precision specs from exchanges",
-                    count
-                ),
-                engine.config_mgr.version(),
-            );
-            Json(json!({
-                "ok": true,
-                "synced_count": count,
-                "specs": engine.catalog.list_specs(),
-                "asset_wallets": engine.catalog.list_asset_wallets(),
-                "message": format!("Synced {} live tick/lot specs from OKX V5 & Binance Vision REST", count)
-            }))
-            .into_response()
+    let target_ex =
+        query
+            .exchange
+            .as_deref()
+            .and_then(|s| match s.trim().to_lowercase().as_str() {
+                "binance" => Some(ExchangeId::Binance),
+                "okx" => Some(ExchangeId::Okx),
+                "bybit" => Some(ExchangeId::Bybit),
+                "astralx" => Some(ExchangeId::Astralx),
+                "hotcoin" => Some(ExchangeId::Hotcoin),
+                _ => None,
+            });
+
+    let statuses = engine.sync_exchange_catalog(target_ex).await;
+    if target_ex.is_some() {
+        if let Some(err_msg) = statuses.first().and_then(|s| s.last_error.clone()) {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "ok": false,
+                    "error": err_msg,
+                    "venue_sync_statuses": engine.catalog.list_venue_sync_statuses(),
+                })),
+            )
+                .into_response();
         }
-        Err(err) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "ok": false, "error": err.to_string() })),
-        )
-            .into_response(),
     }
+
+    let ok_list: Vec<_> = statuses.iter().filter(|s| s.last_error.is_none()).collect();
+    let spot_sum: usize = ok_list.iter().map(|s| s.spot_pairs_count).sum();
+    let perp_sum: usize = ok_list.iter().map(|s| s.perp_pairs_count).sum();
+    let coin_sum: usize = ok_list.iter().map(|s| s.coins_count).sum();
+    let msg = match target_ex {
+        Some(ex) => format!(
+            "已完成 {} 币对与币种同步：现货 {} 个、永续 {} 个、币种 {} 个",
+            ex.as_str().to_uppercase(),
+            spot_sum,
+            perp_sum,
+            coin_sum
+        ),
+        None => format!(
+            "已完成 {}/{} 家交易所同步：累计现货 {} 个、永续 {} 个、币种记录 {} 项",
+            ok_list.len(),
+            statuses.len(),
+            spot_sum,
+            perp_sum,
+            coin_sum
+        ),
+    };
+
+    engine.audit_store.record(
+        sess.username,
+        "catalog",
+        "sync_live_specs",
+        msg.clone(),
+        engine.config_mgr.version(),
+    );
+
+    let filter = CatalogFilterQuery {
+        limit: 400,
+        min_venues: 1,
+        ..Default::default()
+    };
+    let mut payload = build_catalog_payload(&engine, &filter);
+    payload["synced_count"] = json!(spot_sum + perp_sum);
+    payload["message"] = json!(msg);
+    Json(payload).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -677,13 +816,18 @@ pub async fn set_wallet_transfer_status(
         ),
         engine.config_mgr.version(),
     );
-    Json(json!({
-        "ok": true,
-        "specs": engine.catalog.list_specs(),
-        "asset_wallets": engine.catalog.list_asset_wallets(),
-        "message": format!("Updated {} {} wallet transfer health", req.exchange, req.symbol_or_asset)
-    }))
-    .into_response()
+    let filter = CatalogFilterQuery {
+        limit: 400,
+        min_venues: 1,
+        ..Default::default()
+    };
+    let mut payload = build_catalog_payload(&engine, &filter);
+    payload["message"] = json!(format!(
+        "已更新 {} 币种 {} 充提状态",
+        req.exchange.as_str().to_uppercase(),
+        req.symbol_or_asset
+    ));
+    Json(payload).into_response()
 }
 
 // --- 4. Granular Symbol Routing Rules, Strategy Instances & Presets ---

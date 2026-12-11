@@ -366,6 +366,11 @@ impl CloudSqlPool {
                         updated_at_ms BIGINT NOT NULL,
                         payload_json TEXT NOT NULL
                     );
+                    CREATE TABLE IF NOT EXISTS exchange_catalog_snapshots (
+                        exchange VARCHAR(32) PRIMARY KEY,
+                        updated_at_ms BIGINT NOT NULL,
+                        payload_json TEXT NOT NULL
+                    );
                 ";
                 sqlx::raw_sql(batched_pg_ddl)
                     .execute(pool)
@@ -434,6 +439,11 @@ impl CloudSqlPool {
                     "CREATE TABLE IF NOT EXISTS strategy_instances (
                         instance_id VARCHAR(128) PRIMARY KEY,
                         archetype VARCHAR(64) NOT NULL,
+                        updated_at_ms BIGINT NOT NULL,
+                        payload_json LONGTEXT NOT NULL
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+                    "CREATE TABLE IF NOT EXISTS exchange_catalog_snapshots (
+                        exchange VARCHAR(32) PRIMARY KEY,
                         updated_at_ms BIGINT NOT NULL,
                         payload_json LONGTEXT NOT NULL
                     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
@@ -1267,6 +1277,75 @@ impl CloudSqlPool {
             CloudDriverPool::Mysql(pool) => self.block_on(async {
                 let rows = sqlx::query(
                     "SELECT payload_json FROM exchange_accounts ORDER BY account_id ASC",
+                )
+                .fetch_all(pool)
+                .await?;
+                Ok(rows
+                    .into_iter()
+                    .filter_map(|r| r.try_get::<String, _>(0).ok())
+                    .collect())
+            }),
+        }
+    }
+
+    /// 持久化单个交易所最新同步的全量币对与币种目录快照至云数据库（PostgreSQL / MySQL）。
+    pub fn upsert_catalog_snapshot_json(
+        &self,
+        exchange: &str,
+        updated_at_ms: i64,
+        payload_json: &str,
+    ) -> Result<()> {
+        match &self.backend {
+            CloudDriverPool::Postgres(pool) => self.block_on(async {
+                sqlx::query(
+                    "INSERT INTO exchange_catalog_snapshots (exchange, updated_at_ms, payload_json)
+                     VALUES ($1, $2, $3)
+                     ON CONFLICT (exchange) DO UPDATE SET
+                        updated_at_ms = EXCLUDED.updated_at_ms,
+                        payload_json = EXCLUDED.payload_json",
+                )
+                .bind(exchange)
+                .bind(updated_at_ms)
+                .bind(payload_json)
+                .execute(pool)
+                .await?;
+                Ok(())
+            }),
+            CloudDriverPool::Mysql(pool) => self.block_on(async {
+                sqlx::query(
+                    "INSERT INTO exchange_catalog_snapshots (exchange, updated_at_ms, payload_json)
+                     VALUES (?, ?, ?)
+                     ON DUPLICATE KEY UPDATE
+                        updated_at_ms = VALUES(updated_at_ms),
+                        payload_json = VALUES(payload_json)",
+                )
+                .bind(exchange)
+                .bind(updated_at_ms)
+                .bind(payload_json)
+                .execute(pool)
+                .await?;
+                Ok(())
+            }),
+        }
+    }
+
+    /// 加载所有交易所已持久化的币对与币种目录快照 JSON 列表。
+    pub fn load_catalog_snapshots_json(&self) -> Result<Vec<String>> {
+        match &self.backend {
+            CloudDriverPool::Postgres(pool) => self.block_on(async {
+                let rows = sqlx::query(
+                    "SELECT payload_json FROM exchange_catalog_snapshots ORDER BY exchange ASC",
+                )
+                .fetch_all(pool)
+                .await?;
+                Ok(rows
+                    .into_iter()
+                    .filter_map(|r| r.try_get::<String, _>(0).ok())
+                    .collect())
+            }),
+            CloudDriverPool::Mysql(pool) => self.block_on(async {
+                let rows = sqlx::query(
+                    "SELECT payload_json FROM exchange_catalog_snapshots ORDER BY exchange ASC",
                 )
                 .fetch_all(pool)
                 .await?;

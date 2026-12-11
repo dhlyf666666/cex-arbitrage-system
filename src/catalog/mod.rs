@@ -1,16 +1,21 @@
-use std::collections::HashMap;
-use std::str::FromStr;
+pub mod sync;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
+use chrono::Utc;
 use parking_lot::RwLock;
 use reqwest::Client;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
+use crate::catalog::sync::{fetch_venue_live_catalog, VenueSyncCredentials};
+use crate::market::store::MarketStore;
+use crate::persistence::RelationalStore;
 use crate::types::{split_symbol, AssetWalletStatus, ExchangeId, InstrumentType};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -252,11 +257,63 @@ fn asset_priority_rank(asset: &str) -> u8 {
     }
 }
 
+/// 单个交易所的币对与币种目录同步状态摘要。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VenueCatalogSyncStatus {
+    pub exchange: ExchangeId,
+    pub synced: bool,
+    pub last_sync_ms: i64,
+    pub spot_pairs_count: usize,
+    pub perp_pairs_count: usize,
+    pub coins_count: usize,
+    pub wallet_auth_synced: bool,
+    pub sync_source: String,
+    pub last_error: Option<String>,
+}
+
+/// 持久化至数据库 `exchange_catalog_snapshots` 表的单交易所完整目录快照。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersistedVenueCatalog {
+    pub exchange: ExchangeId,
+    pub status: VenueCatalogSyncStatus,
+    pub specs: Vec<InstrumentSpec>,
+    pub wallets: Vec<AssetWalletStatus>,
+    #[serde(default)]
+    pub unlisted_symbols: Vec<(String, InstrumentType)>,
+}
+
+/// 跨交易所聚合后的单一交易对上架矩阵项（用于后台选币搜索与跨所可套利矩阵展示）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AggregatedPairListing {
+    pub symbol: String,
+    pub base_asset: String,
+    pub quote_asset: String,
+    pub spot_exchanges: Vec<ExchangeId>,
+    pub perp_exchanges: Vec<ExchangeId>,
+}
+
+/// 目录分页筛选查询参数。
+#[derive(Debug, Default, Clone)]
+pub struct CatalogFilterQuery {
+    pub keyword: Option<String>,
+    pub exchange: Option<ExchangeId>,
+    pub quote_asset: Option<String>,
+    pub instrument: Option<InstrumentType>,
+    pub abnormal_only: bool,
+    pub min_venues: usize,
+    pub limit: usize,
+}
+
 #[derive(Clone)]
 pub struct InstrumentCatalog {
     specs: Arc<RwLock<HashMap<SpecKey, InstrumentSpec>>>,
     wallets: Arc<RwLock<HashMap<WalletKey, (bool, bool)>>>,
+    wallet_chains: Arc<RwLock<HashMap<WalletKey, Vec<String>>>>,
     chains: Arc<RwLock<Vec<ChainNetworkRoute>>>,
+    venue_sync: Arc<RwLock<HashMap<ExchangeId, VenueCatalogSyncStatus>>>,
+    unlisted_overrides: Arc<RwLock<HashSet<SpecKey>>>,
+    catalog_epoch: Arc<AtomicU64>,
+    db: Option<RelationalStore>,
     http: Client,
 }
 
@@ -268,18 +325,56 @@ impl Default for InstrumentCatalog {
 
 impl InstrumentCatalog {
     pub fn new() -> Self {
+        Self::new_with_db(None)
+    }
+
+    /// 初始化交易对与币种目录：先写入内置兜底规格，再从持久化数据库加载各交易所最新同步快照。
+    pub fn new_with_db(db: Option<RelationalStore>) -> Self {
         let http = Client::builder()
-            .timeout(Duration::from_secs(4))
+            .timeout(Duration::from_secs(12))
             .build()
             .expect("http client");
         let cat = Self {
             specs: Arc::new(RwLock::new(HashMap::new())),
             wallets: Arc::new(RwLock::new(HashMap::new())),
+            wallet_chains: Arc::new(RwLock::new(HashMap::new())),
             chains: Arc::new(RwLock::new(Vec::new())),
+            venue_sync: Arc::new(RwLock::new(HashMap::new())),
+            unlisted_overrides: Arc::new(RwLock::new(HashSet::new())),
+            catalog_epoch: Arc::new(AtomicU64::new(1)),
+            db,
             http,
         };
         cat.seed_builtin_catalog();
+        cat.load_persisted_snapshots();
         cat
+    }
+
+    /// 返回目录修订版本号（每次同步完成或记录未上架币对时自增，供行情守护线程实时感知订阅变更）。
+    pub fn epoch(&self) -> u64 {
+        self.catalog_epoch.load(Ordering::Relaxed)
+    }
+
+    /// 从持久化数据库恢复各交易所上次同步的全量币对与币种目录快照。
+    fn load_persisted_snapshots(&self) {
+        let Some(ref store) = self.db else {
+            return;
+        };
+        let Ok(rows) = store.load_catalog_snapshots_json() else {
+            return;
+        };
+        for raw in rows {
+            let Ok(snap) = serde_json::from_str::<PersistedVenueCatalog>(&raw) else {
+                continue;
+            };
+            {
+                let mut unl = self.unlisted_overrides.write();
+                for (sym, inst) in snap.unlisted_symbols {
+                    unl.insert((snap.exchange, sym, inst));
+                }
+            }
+            self.apply_venue_snapshot(snap.exchange, snap.specs, snap.wallets, snap.status, false);
+        }
     }
 
     fn seed_builtin_catalog(&self) {
@@ -536,6 +631,8 @@ impl InstrumentCatalog {
                 }
             }
         }
+        drop(guard);
+        self.persist_venue_snapshot(exchange);
     }
 
     /// Replaces all per-coin wallet deposit/withdrawal overrides (used by `arb-worker` heartbeat sync).
@@ -657,16 +754,23 @@ impl InstrumentCatalog {
 
     pub fn list_asset_wallets(&self) -> Vec<AssetWalletStatus> {
         let chains = self.chains.read();
+        let dyn_chains = self.wallet_chains.read();
         let mut list: Vec<AssetWalletStatus> = self
             .wallets
             .read()
             .iter()
             .map(|((ex, asset), (dep, wd))| {
-                let open_chains = chains
-                    .iter()
-                    .filter(|c| c.asset.eq_ignore_ascii_case(asset) && c.is_open_on(*ex))
-                    .map(|c| c.chain.clone())
-                    .collect();
+                let mut open_chains = dyn_chains
+                    .get(&(*ex, asset.clone()))
+                    .cloned()
+                    .unwrap_or_default();
+                if open_chains.is_empty() {
+                    open_chains = chains
+                        .iter()
+                        .filter(|c| c.asset.eq_ignore_ascii_case(asset) && c.is_open_on(*ex))
+                        .map(|c| c.chain.clone())
+                        .collect();
+                }
                 AssetWalletStatus {
                     exchange: *ex,
                     asset: asset.clone(),
@@ -730,144 +834,527 @@ impl InstrumentCatalog {
             .cloned()
     }
 
-    /// Syncs live tick_size & lot_size metadata from reachable exchange public REST endpoints (Binance Vision & OKX V5).
+    /// 判断某个交易对在指定交易所的现货或永续市场是否真实已上架（未执行过同步的交易所默认放行以兼容离线测试）。
+    pub fn is_pair_listed(
+        &self,
+        exchange: ExchangeId,
+        symbol: &str,
+        instrument: InstrumentType,
+    ) -> bool {
+        let sym = symbol.trim().to_uppercase();
+        if self
+            .unlisted_overrides
+            .read()
+            .contains(&(exchange, sym.clone(), instrument))
+        {
+            return false;
+        }
+        let sync_guard = self.venue_sync.read();
+        if let Some(st) = sync_guard.get(&exchange) {
+            if st.synced {
+                let market_synced = match instrument {
+                    InstrumentType::Spot => st.spot_pairs_count > 0,
+                    InstrumentType::Perp => st.perp_pairs_count > 0,
+                };
+                if market_synced {
+                    return self.specs.read().contains_key(&(exchange, sym, instrument));
+                }
+            }
+        }
+        true
+    }
+
+    /// 过滤并返回指定交易所已真实上架的交易对列表，供行情订阅与策略分片路由调用。
+    pub fn filter_listed_symbols(
+        &self,
+        exchange: ExchangeId,
+        symbols: &[String],
+        instrument: InstrumentType,
+    ) -> Vec<String> {
+        symbols
+            .iter()
+            .filter(|s| self.is_pair_listed(exchange, s, instrument))
+            .cloned()
+            .collect()
+    }
+
+    /// 记录运行期发现的某交易所未上架币对（如 AstralX `500015`），从目录移除并持久化避免重启后重复报错。
+    pub fn mark_pair_unlisted(
+        &self,
+        exchange: ExchangeId,
+        symbol: &str,
+        instrument: InstrumentType,
+    ) {
+        let sym = symbol.trim().to_uppercase();
+        let inserted = self
+            .unlisted_overrides
+            .write()
+            .insert((exchange, sym.clone(), instrument));
+        let removed = self
+            .specs
+            .write()
+            .remove(&(exchange, sym, instrument))
+            .is_some();
+        if inserted || removed {
+            self.catalog_epoch.fetch_add(1, Ordering::Relaxed);
+            self.persist_venue_snapshot(exchange);
+        }
+    }
+
+    /// 返回全部 5 家交易所的最新目录同步状态摘要。
+    pub fn list_venue_sync_statuses(&self) -> Vec<VenueCatalogSyncStatus> {
+        let guard = self.venue_sync.read();
+        let specs = self.specs.read();
+        let wallets = self.wallets.read();
+        ExchangeId::ALL
+            .into_iter()
+            .map(|ex| {
+                if let Some(st) = guard.get(&ex) {
+                    st.clone()
+                } else {
+                    let spot_n = specs
+                        .keys()
+                        .filter(|(e, _, i)| *e == ex && *i == InstrumentType::Spot)
+                        .count();
+                    let perp_n = specs
+                        .keys()
+                        .filter(|(e, _, i)| *e == ex && *i == InstrumentType::Perp)
+                        .count();
+                    let coin_n = wallets.keys().filter(|(e, _)| *e == ex).count();
+                    VenueCatalogSyncStatus {
+                        exchange: ex,
+                        synced: false,
+                        last_sync_ms: 0,
+                        spot_pairs_count: spot_n,
+                        perp_pairs_count: perp_n,
+                        coins_count: coin_n,
+                        wallet_auth_synced: false,
+                        sync_source: "builtin_seed".to_string(),
+                        last_error: None,
+                    }
+                }
+            })
+            .collect()
+    }
+
+    /// 将单个交易所同步回来的全量规格与币种原子替换写入内存，保留人工暂停充提开关并可选持久化入库。
+    fn apply_venue_snapshot(
+        &self,
+        exchange: ExchangeId,
+        mut new_specs: Vec<InstrumentSpec>,
+        new_wallets: Vec<AssetWalletStatus>,
+        status: VenueCatalogSyncStatus,
+        persist: bool,
+    ) {
+        let preserve_manual = !status.wallet_auth_synced;
+        {
+            let mut w_guard = self.wallets.write();
+            let mut wc_guard = self.wallet_chains.write();
+            let existing_paused: HashMap<String, (bool, bool)> = if preserve_manual {
+                w_guard
+                    .iter()
+                    .filter(|((ex, _), (d, w))| *ex == exchange && (!*d || !*w))
+                    .map(|((_, a), flags)| (a.clone(), *flags))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
+            w_guard.retain(|(ex, _), _| *ex != exchange);
+            wc_guard.retain(|(ex, _), _| *ex != exchange);
+            for w in new_wallets {
+                let flags = existing_paused
+                    .get(&w.asset)
+                    .copied()
+                    .unwrap_or((w.deposit_enabled, w.withdraw_enabled));
+                w_guard.insert((exchange, w.asset.clone()), flags);
+                if !w.open_chains.is_empty() {
+                    wc_guard.insert((exchange, w.asset), w.open_chains);
+                }
+            }
+            for sp in &mut new_specs {
+                if let Some((bd, bw)) = w_guard.get(&(exchange, sp.base_asset.clone())) {
+                    sp.deposit_enabled = *bd;
+                    sp.withdraw_enabled = *bw;
+                }
+                if let Some((qd, qw)) = w_guard.get(&(exchange, sp.quote_asset.clone())) {
+                    sp.quote_deposit_enabled = *qd;
+                    sp.quote_withdraw_enabled = *qw;
+                }
+            }
+        }
+        {
+            let unl = self.unlisted_overrides.read();
+            let mut s_guard = self.specs.write();
+            s_guard.retain(|(ex, _, _), _| *ex != exchange);
+            for sp in new_specs {
+                if !unl.contains(&(exchange, sp.symbol.clone(), sp.instrument)) {
+                    s_guard.insert((exchange, sp.symbol.clone(), sp.instrument), sp);
+                }
+            }
+        }
+        self.venue_sync.write().insert(exchange, status);
+        self.catalog_epoch.fetch_add(1, Ordering::Relaxed);
+        if persist {
+            self.persist_venue_snapshot(exchange);
+        }
+    }
+
+    /// 将指定交易所当前内存中的币对、币种与同步状态序列化写入持久化数据库。
+    fn persist_venue_snapshot(&self, exchange: ExchangeId) {
+        let Some(ref store) = self.db else {
+            return;
+        };
+        let specs: Vec<InstrumentSpec> = self
+            .specs
+            .read()
+            .values()
+            .filter(|s| s.exchange == exchange)
+            .cloned()
+            .collect();
+        let wallets: Vec<AssetWalletStatus> = self
+            .list_asset_wallets()
+            .into_iter()
+            .filter(|w| w.exchange == exchange)
+            .collect();
+        let unlisted_symbols: Vec<(String, InstrumentType)> = self
+            .unlisted_overrides
+            .read()
+            .iter()
+            .filter(|(ex, _, _)| *ex == exchange)
+            .map(|(_, s, i)| (s.clone(), *i))
+            .collect();
+        let status = self
+            .venue_sync
+            .read()
+            .get(&exchange)
+            .cloned()
+            .unwrap_or_else(|| VenueCatalogSyncStatus {
+                exchange,
+                synced: false,
+                last_sync_ms: Utc::now().timestamp_millis(),
+                spot_pairs_count: specs
+                    .iter()
+                    .filter(|s| s.instrument == InstrumentType::Spot)
+                    .count(),
+                perp_pairs_count: specs
+                    .iter()
+                    .filter(|s| s.instrument == InstrumentType::Perp)
+                    .count(),
+                coins_count: wallets.len(),
+                wallet_auth_synced: false,
+                sync_source: "manual_override".to_string(),
+                last_error: None,
+            });
+        let snap = PersistedVenueCatalog {
+            exchange,
+            status,
+            specs,
+            wallets,
+            unlisted_symbols,
+        };
+        if let Ok(raw_json) = serde_json::to_string(&snap) {
+            let _ = store.upsert_catalog_snapshot_json(
+                exchange.as_str(),
+                Utc::now().timestamp_millis(),
+                &raw_json,
+            );
+        }
+    }
+
+    /// 同步单个交易所的全量现货+永续币对与币种充提状态，并更新同步状态与数据库快照。
+    pub async fn sync_single_venue(
+        &self,
+        exchange: ExchangeId,
+        creds: Option<&VenueSyncCredentials>,
+        store: Option<&MarketStore>,
+    ) -> VenueCatalogSyncStatus {
+        let existing_specs: Vec<InstrumentSpec> = self
+            .specs
+            .read()
+            .values()
+            .filter(|s| s.exchange == exchange)
+            .cloned()
+            .collect();
+        let unlisted_snapshot = self.unlisted_overrides.read().clone();
+
+        match fetch_venue_live_catalog(
+            &self.http,
+            exchange,
+            creds,
+            store,
+            &existing_specs,
+            &unlisted_snapshot,
+        )
+        .await
+        {
+            Ok(fetched) => {
+                let spot_n = fetched
+                    .specs
+                    .iter()
+                    .filter(|s| s.instrument == InstrumentType::Spot)
+                    .count();
+                let perp_n = fetched
+                    .specs
+                    .iter()
+                    .filter(|s| s.instrument == InstrumentType::Perp)
+                    .count();
+                let st = VenueCatalogSyncStatus {
+                    exchange,
+                    synced: true,
+                    last_sync_ms: Utc::now().timestamp_millis(),
+                    spot_pairs_count: spot_n,
+                    perp_pairs_count: perp_n,
+                    coins_count: fetched.wallets.len(),
+                    wallet_auth_synced: fetched.wallet_auth_synced,
+                    sync_source: fetched.sync_source,
+                    last_error: None,
+                };
+                self.apply_venue_snapshot(
+                    exchange,
+                    fetched.specs,
+                    fetched.wallets,
+                    st.clone(),
+                    true,
+                );
+                st
+            }
+            Err(err) => {
+                let mut prev = self
+                    .list_venue_sync_statuses()
+                    .into_iter()
+                    .find(|s| s.exchange == exchange)
+                    .expect("exchange status");
+                prev.last_error = Some(err.to_string());
+                self.venue_sync.write().insert(exchange, prev.clone());
+                prev
+            }
+        }
+    }
+
+    /// 兼容旧接口：并发同步所有无需私密凭证即可拉取的公开交易所目录，返回本次同步的规格总条数。
     pub async fn sync_live_exchange_specs(&self) -> Result<usize> {
-        let mut updated_count = 0usize;
+        let mut total = 0usize;
+        for ex in [
+            ExchangeId::Binance,
+            ExchangeId::Okx,
+            ExchangeId::Bybit,
+            ExchangeId::Hotcoin,
+        ] {
+            let st = self.sync_single_venue(ex, None, None).await;
+            if st.last_error.is_none() {
+                total += st.spot_pairs_count + st.perp_pairs_count;
+            }
+        }
+        Ok(total)
+    }
 
-        // 1. Sync OKX Spot instruments
-        if let Ok(resp) = self
-            .http
-            .get("https://www.okx.com/api/v5/public/instruments?instType=SPOT")
-            .send()
-            .await
-        {
-            if let Ok(val) = resp.json::<Value>().await {
-                if let Some(arr) = val["data"].as_array() {
-                    let mut guard = self.specs.write();
-                    for item in arr {
-                        let base = item["baseCcy"].as_str().unwrap_or("");
-                        let quote = item["quoteCcy"].as_str().unwrap_or("");
-                        let sym = format!("{}/{}", base, quote);
-                        if let Some(slot) =
-                            guard.get_mut(&(ExchangeId::Okx, sym, InstrumentType::Spot))
-                        {
-                            if let Some(tk) = item["tickSz"]
-                                .as_str()
-                                .and_then(|s| Decimal::from_str(s).ok())
-                            {
-                                if tk > Decimal::ZERO {
-                                    slot.price_tick = tk;
-                                }
-                            }
-                            if let Some(lot) = item["lotSz"]
-                                .as_str()
-                                .and_then(|s| Decimal::from_str(s).ok())
-                            {
-                                if lot > Decimal::ZERO {
-                                    slot.qty_step = lot;
-                                }
-                            }
-                            if let Some(min_sz) = item["minSz"]
-                                .as_str()
-                                .and_then(|s| Decimal::from_str(s).ok())
-                            {
-                                if min_sz > Decimal::ZERO {
-                                    slot.min_qty = min_sz;
-                                }
-                            }
-                            updated_count += 1;
-                        }
+    /// 按关键字、交易所、计价币与市场类型检索币对精度表（优先置顶已配置套利规则币对与主流币种）。
+    pub fn query_specs(
+        &self,
+        query: &CatalogFilterQuery,
+        priority_symbols: &HashSet<String>,
+    ) -> (usize, Vec<InstrumentSpec>) {
+        let kw = query
+            .keyword
+            .as_deref()
+            .map(|s| s.trim().to_uppercase())
+            .filter(|s| !s.is_empty());
+        let quote_f = query
+            .quote_asset
+            .as_deref()
+            .map(|s| s.trim().to_uppercase())
+            .filter(|s| !s.is_empty() && s != "ALL");
+        let cap = query.limit.clamp(1, 1500);
+
+        let mut matched: Vec<InstrumentSpec> = self
+            .specs
+            .read()
+            .values()
+            .filter(|s| {
+                if let Some(ex) = query.exchange {
+                    if s.exchange != ex {
+                        return false;
+                    }
+                }
+                if let Some(inst) = query.instrument {
+                    if s.instrument != inst {
+                        return false;
+                    }
+                }
+                if let Some(ref qf) = quote_f {
+                    if s.quote_asset != *qf {
+                        return false;
+                    }
+                }
+                if let Some(ref k) = kw {
+                    if !s.symbol.contains(k)
+                        && !s.base_asset.contains(k)
+                        && !s.exchange.as_str().to_uppercase().contains(k)
+                    {
+                        return false;
+                    }
+                }
+                true
+            })
+            .cloned()
+            .collect();
+
+        let total = matched.len();
+        matched.sort_by(|a, b| {
+            let pa = !priority_symbols.contains(&a.symbol);
+            let pb = !priority_symbols.contains(&b.symbol);
+            pa.cmp(&pb)
+                .then_with(|| {
+                    asset_priority_rank(&a.base_asset).cmp(&asset_priority_rank(&b.base_asset))
+                })
+                .then_with(|| a.symbol.cmp(&b.symbol))
+                .then_with(|| a.exchange.cmp(&b.exchange))
+                .then_with(|| (a.instrument as u8).cmp(&(b.instrument as u8)))
+        });
+        matched.truncate(cap);
+        (total, matched)
+    }
+
+    /// 按关键字、交易所与异常状态检索单币种钱包充提表（优先置顶充提异常币种、活跃规则关联币种与主流币）。
+    pub fn query_asset_wallets(
+        &self,
+        query: &CatalogFilterQuery,
+        priority_assets: &HashSet<String>,
+    ) -> (usize, Vec<AssetWalletStatus>) {
+        let kw = query
+            .keyword
+            .as_deref()
+            .map(|s| s.trim().to_uppercase())
+            .filter(|s| !s.is_empty());
+        let cap = query.limit.clamp(1, 1500);
+
+        let mut matched: Vec<AssetWalletStatus> = self
+            .list_asset_wallets()
+            .into_iter()
+            .filter(|w| {
+                if let Some(ex) = query.exchange {
+                    if w.exchange != ex {
+                        return false;
+                    }
+                }
+                if query.abnormal_only && w.deposit_enabled && w.withdraw_enabled {
+                    return false;
+                }
+                if let Some(ref k) = kw {
+                    if !w.asset.contains(k) && !w.exchange.as_str().to_uppercase().contains(k) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+
+        let total = matched.len();
+        matched.sort_by(|a, b| {
+            let abn_a = a.deposit_enabled && a.withdraw_enabled;
+            let abn_b = b.deposit_enabled && b.withdraw_enabled;
+            let pri_a = !priority_assets.contains(&a.asset);
+            let pri_b = !priority_assets.contains(&b.asset);
+            abn_a
+                .cmp(&abn_b)
+                .then_with(|| pri_a.cmp(&pri_b))
+                .then_with(|| asset_priority_rank(&a.asset).cmp(&asset_priority_rank(&b.asset)))
+                .then_with(|| a.asset.cmp(&b.asset))
+                .then_with(|| a.exchange.cmp(&b.exchange))
+        });
+        matched.truncate(cap);
+        (total, matched)
+    }
+
+    /// 聚合并检索跨交易所交易对上架矩阵（支持按关键字、计价币及最少共同上架交易所家数过滤）。
+    pub fn query_aggregated_pairs(
+        &self,
+        query: &CatalogFilterQuery,
+        priority_symbols: &HashSet<String>,
+    ) -> (usize, Vec<AggregatedPairListing>) {
+        let kw = query
+            .keyword
+            .as_deref()
+            .map(|s| s.trim().to_uppercase())
+            .filter(|s| !s.is_empty());
+        let quote_f = query
+            .quote_asset
+            .as_deref()
+            .map(|s| s.trim().to_uppercase())
+            .filter(|s| !s.is_empty() && s != "ALL");
+        let min_v = query.min_venues.max(1);
+        let cap = query.limit.clamp(1, 1000);
+
+        let mut agg: BTreeMap<String, AggregatedPairListing> = BTreeMap::new();
+        for sp in self.specs.read().values() {
+            if !self.is_pair_listed(sp.exchange, &sp.symbol, sp.instrument) {
+                continue;
+            }
+            if let Some(ref qf) = quote_f {
+                if sp.quote_asset != *qf {
+                    continue;
+                }
+            }
+            if let Some(ref k) = kw {
+                if !sp.symbol.contains(k) && !sp.base_asset.contains(k) {
+                    continue;
+                }
+            }
+            let entry = agg
+                .entry(sp.symbol.clone())
+                .or_insert_with(|| AggregatedPairListing {
+                    symbol: sp.symbol.clone(),
+                    base_asset: sp.base_asset.clone(),
+                    quote_asset: sp.quote_asset.clone(),
+                    spot_exchanges: Vec::new(),
+                    perp_exchanges: Vec::new(),
+                });
+            match sp.instrument {
+                InstrumentType::Spot => {
+                    if !entry.spot_exchanges.contains(&sp.exchange) {
+                        entry.spot_exchanges.push(sp.exchange);
+                    }
+                }
+                InstrumentType::Perp => {
+                    if !entry.perp_exchanges.contains(&sp.exchange) {
+                        entry.perp_exchanges.push(sp.exchange);
                     }
                 }
             }
         }
 
-        // 2. Sync Binance Vision Spot exchangeInfo for tracked pairs
-        if let Ok(resp) = self
-            .http
-            .get("https://data-api.binance.vision/api/v3/exchangeInfo?symbols=%5B%22BTCUSDT%22,%22ETHUSDT%22,%22SOLUSDT%22,%22XRPUSDT%22,%22ARBUSDT%22,%22DOGEUSDT%22%5D")
-            .send()
-            .await
-        {
-            if let Ok(val) = resp.json::<Value>().await {
-                if let Some(arr) = val["symbols"].as_array() {
-                    let mut guard = self.specs.write();
-                    for item in arr {
-                        let base = item["baseAsset"].as_str().unwrap_or("");
-                        let quote = item["quoteAsset"].as_str().unwrap_or("");
-                        let sym = format!("{}/{}", base, quote);
-                        if let Some(slot) =
-                            guard.get_mut(&(ExchangeId::Binance, sym, InstrumentType::Spot))
-                        {
-                            if let Some(filters) = item["filters"].as_array() {
-                                for f in filters {
-                                    match f["filterType"].as_str() {
-                                        Some("PRICE_FILTER") => {
-                                            if let Some(tk) = f["tickSize"]
-                                                .as_str()
-                                                .and_then(|s| Decimal::from_str(s).ok())
-                                            {
-                                                if tk > Decimal::ZERO {
-                                                    slot.price_tick = tk.normalize();
-                                                }
-                                            }
-                                        }
-                                        Some("LOT_SIZE") => {
-                                            if let Some(st) = f["stepSize"]
-                                                .as_str()
-                                                .and_then(|s| Decimal::from_str(s).ok())
-                                            {
-                                                if st > Decimal::ZERO {
-                                                    slot.qty_step = st.normalize();
-                                                }
-                                            }
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                            updated_count += 1;
-                        }
+        let mut rows: Vec<AggregatedPairListing> = agg
+            .into_values()
+            .filter(|item| {
+                let mut uniq = item.spot_exchanges.clone();
+                for p in &item.perp_exchanges {
+                    if !uniq.contains(p) {
+                        uniq.push(*p);
                     }
                 }
-            }
-        }
+                uniq.len() >= min_v
+            })
+            .map(|mut item| {
+                item.spot_exchanges.sort();
+                item.perp_exchanges.sort();
+                item
+            })
+            .collect();
 
-        // 3. 同步 Hotcoin Global 现货交易对精度规则 (/v1/common/symbols)
-        if let Ok(resp) = self
-            .http
-            .get("https://api.hotcoinfin.com/v1/common/symbols")
-            .send()
-            .await
-        {
-            if let Ok(val) = resp.json::<Value>().await {
-                if let Some(arr) = val["data"].as_array() {
-                    let mut guard = self.specs.write();
-                    for item in arr {
-                        let raw_sym = item["symbol"].as_str().unwrap_or("");
-                        let Some((b, q)) = raw_sym.split_once('_') else {
-                            continue;
-                        };
-                        let sym = format!("{}/{}", b.to_uppercase(), q.to_uppercase());
-                        if let Some(slot) =
-                            guard.get_mut(&(ExchangeId::Hotcoin, sym, InstrumentType::Spot))
-                        {
-                            if let Some(pp) = item["pricePrecision"].as_u64() {
-                                let scale = (pp as u32).min(10);
-                                slot.price_tick = Decimal::new(1, scale);
-                            }
-                            if let Some(ap) = item["amountPrecision"].as_u64() {
-                                let scale = (ap as u32).min(10);
-                                slot.qty_step = Decimal::new(1, scale);
-                                slot.min_qty = slot.qty_step;
-                            }
-                            updated_count += 1;
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(updated_count)
+        let total = rows.len();
+        rows.sort_by(|a, b| {
+            let pa = !priority_symbols.contains(&a.symbol);
+            let pb = !priority_symbols.contains(&b.symbol);
+            let va = a.spot_exchanges.len() + a.perp_exchanges.len();
+            let vb = b.spot_exchanges.len() + b.perp_exchanges.len();
+            pa.cmp(&pb)
+                .then_with(|| vb.cmp(&va))
+                .then_with(|| {
+                    asset_priority_rank(&a.base_asset).cmp(&asset_priority_rank(&b.base_asset))
+                })
+                .then_with(|| a.symbol.cmp(&b.symbol))
+        });
+        rows.truncate(cap);
+        (total, rows)
     }
 }

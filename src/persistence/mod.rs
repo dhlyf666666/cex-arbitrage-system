@@ -166,6 +166,12 @@ impl LocalSqliteBackend {
                 updated_at_ms INTEGER NOT NULL,
                 payload_json TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS exchange_catalog_snapshots (
+                exchange TEXT PRIMARY KEY,
+                updated_at_ms INTEGER NOT NULL,
+                payload_json TEXT NOT NULL
+            );
             ",
         )?;
         Ok(())
@@ -872,6 +878,42 @@ impl RelationalStore {
                 let guard = sq.conn.lock();
                 let mut stmt = guard.prepare(
                     "SELECT payload_json FROM exchange_accounts ORDER BY account_id ASC",
+                )?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                Ok(rows.flatten().collect())
+            }
+        }
+    }
+
+    /// 持久化单个交易所最新同步的全量币对精度与币种充提目录快照（支持 PostgreSQL / MySQL / SQLite）。
+    pub fn upsert_catalog_snapshot_json(
+        &self,
+        exchange: &str,
+        updated_at_ms: i64,
+        payload_json: &str,
+    ) -> Result<()> {
+        match self.clone_active() {
+            Ok(pool) => pool.upsert_catalog_snapshot_json(exchange, updated_at_ms, payload_json),
+            Err(sq) => {
+                let guard = sq.conn.lock();
+                guard.execute(
+                    "INSERT OR REPLACE INTO exchange_catalog_snapshots (exchange, updated_at_ms, payload_json)
+                     VALUES (?1, ?2, ?3)",
+                    params![exchange, updated_at_ms, payload_json],
+                )?;
+                Ok(())
+            }
+        }
+    }
+
+    /// 加载所有交易所已持久化的币对与币种目录快照 JSON 列表。
+    pub fn load_catalog_snapshots_json(&self) -> Result<Vec<String>> {
+        match self.clone_active() {
+            Ok(pool) => pool.load_catalog_snapshots_json(),
+            Err(sq) => {
+                let guard = sq.conn.lock();
+                let mut stmt = guard.prepare(
+                    "SELECT payload_json FROM exchange_catalog_snapshots ORDER BY exchange ASC",
                 )?;
                 let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
                 Ok(rows.flatten().collect())
