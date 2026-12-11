@@ -340,6 +340,8 @@ struct TelemetryInner {
 
 const SIGNAL_DEDUP_WINDOW_MS: i64 = 1_500;
 const SIGNAL_EDGE_JUMP_BPS: Decimal = dec!(0.5);
+const FUNDING_SIGNAL_DEDUP_WINDOW_MS: i64 = 120_000;
+const FUNDING_SIGNAL_EDGE_JUMP_BPS: Decimal = dec!(3.0);
 const ALERT_DEDUP_COOLDOWN_MS: i64 = 600_000;
 const MIN_UPTIME_FOR_FEED_CHECK_SECS: i64 = 25;
 
@@ -919,10 +921,15 @@ impl ArbitrageEngine {
     pub fn ingest_remote_opportunity(&self, opp: ArbitrageOpportunity) -> bool {
         let now_ms = Utc::now().timestamp_millis();
         {
+            let (win_ms, jump_bps) = if opp.strategy == StrategyKind::FundingRate {
+                (FUNDING_SIGNAL_DEDUP_WINDOW_MS, FUNDING_SIGNAL_EDGE_JUMP_BPS)
+            } else {
+                (SIGNAL_DEDUP_WINDOW_MS, SIGNAL_EDGE_JUMP_BPS)
+            };
             let mut dedup = self.signal_dedup.lock();
             if let Some(&(prev_ms, prev_bps)) = dedup.get(&opp.route_key) {
-                let within_window = now_ms.saturating_sub(prev_ms) < SIGNAL_DEDUP_WINDOW_MS;
-                let no_edge_jump = (opp.net_edge_bps - prev_bps) < SIGNAL_EDGE_JUMP_BPS;
+                let within_window = now_ms.saturating_sub(prev_ms) < win_ms;
+                let no_edge_jump = (opp.net_edge_bps - prev_bps) < jump_bps;
                 if within_window && no_edge_jump {
                     return false;
                 }
