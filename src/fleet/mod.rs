@@ -1093,26 +1093,18 @@ impl ClusterFleetCoordinator {
         drop(node);
 
         let sys_cfg = engine.config_mgr.get();
-        let all_instances = engine.rule_engine.list_instances();
         let mut accepted_opps = 0u64;
 
-        // 汇总工作节点上报的去重有效套利机会，并同步累加 ShadowPaper 策略的实盘试跑信号计数与 50ms 衰减统计
+        // 汇总工作节点上报的去重有效套利机会，并同步归因至各实盘与影子策略实例的运行态遥测
         for opp in req.opportunities {
             if engine.ingest_remote_opportunity(opp.clone()) {
                 accepted_opps += 1;
-                for inst in &all_instances {
-                    if inst.enabled
-                        && inst.stage == crate::rules::InstanceLifecycleStage::ShadowPaper
-                        && leased_inst_ids.contains(&inst.instance_id)
-                        && inst.matches_opportunity(&opp, Some(&engine.account_registry))
-                    {
-                        engine.rule_engine.record_instance_pnl(
-                            &inst.instance_id,
-                            Decimal::ZERO,
-                            true,
-                        );
-                    }
-                }
+                engine.rule_engine.observe_opportunity_for_instances(
+                    &opp,
+                    Some(&engine.account_registry),
+                    Some(&leased_inst_ids),
+                    true,
+                );
             }
         }
         if accepted_opps > 0 {
@@ -1162,50 +1154,12 @@ impl ClusterFleetCoordinator {
                 );
             }
 
-            let primary_sym = exec
-                .leg_results
-                .first()
-                .map(|l| l.symbol.as_str())
-                .unwrap_or("");
-            if let Some(matched_inst) = all_instances.iter().find(|inst| {
-                leased_inst_ids.contains(&inst.instance_id)
-                    && (primary_sym.is_empty() || inst.symbols.iter().any(|s| s == primary_sym))
-                    && match exec.strategy {
-                        StrategyKind::Spatial => matches!(
-                            inst.archetype,
-                            StrategyArchetype::SpatialTakerTaker
-                                | StrategyArchetype::SpatialMakerTaker
-                                | StrategyArchetype::PerpSpatialTaker
-                                | StrategyArchetype::PerpBasisMeanReversion
-                                | StrategyArchetype::VipVolumeRebalanceAssist
-                                | StrategyArchetype::QuantCrossSectionalMomentum
-                                | StrategyArchetype::QuantSelfEvolvingMl
-                        ),
-                        StrategyKind::FundingRate => matches!(
-                            inst.archetype,
-                            StrategyArchetype::DerivativesFundingLifecycle
-                                | StrategyArchetype::CrossPerpFundingArb
-                        ),
-                        StrategyKind::Triangular => matches!(
-                            inst.archetype,
-                            StrategyArchetype::AutoGraphTriangular
-                                | StrategyArchetype::StablecoinBridgeFx
-                        ),
-                        StrategyKind::Dislocation => matches!(
-                            inst.archetype,
-                            StrategyArchetype::DislocationWickSniper
-                                | StrategyArchetype::QuantMicroObiReversal
-                                | StrategyArchetype::QuantVolatilityBreakout
-                                | StrategyArchetype::QuantOnchainLiquidationCascade
-                        ),
-                    }
-            }) {
-                engine.rule_engine.record_instance_pnl(
-                    &matched_inst.instance_id,
-                    exec.realized_pnl_usd,
-                    false,
-                );
-            }
+            engine.rule_engine.attribute_execution_to_instances(
+                &exec,
+                Some(&engine.account_registry),
+                Some(&leased_inst_ids),
+                true,
+            );
 
             engine.record_execution(exec);
         }

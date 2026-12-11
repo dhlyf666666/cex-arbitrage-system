@@ -1425,6 +1425,36 @@ pub async fn delete_instance(
     .into_response()
 }
 
+/// 查询指定策略实例（实盘或影子观测）的实时运行实况详情：执行节点、目标所 RTT、近阈值候选差价流水与专属成交回报。
+pub async fn get_instance_runtime_detail(
+    headers: HeaderMap,
+    Path(instance_id): Path<String>,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    if let Err(err) = resolve_request_session(&headers, &engine) {
+        return err.into_response();
+    }
+    let fleet_snap = engine.fleet.snapshot(&engine);
+    let Some(detail) = engine.rule_engine.get_instance_monitor_view(
+        &instance_id,
+        &engine.account_registry,
+        &fleet_snap,
+    ) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Strategy instance not found" })),
+        )
+            .into_response();
+    };
+    Json(json!({
+        "ok": true,
+        "detail": detail,
+        "wallets": engine.portfolio.snapshot_wallets(&engine.store),
+        "positions": engine.position_mgr.all_positions(),
+    }))
+    .into_response()
+}
+
 #[derive(Debug, Deserialize)]
 pub struct InstantiatePresetPayload {
     pub custom_name: Option<String>,

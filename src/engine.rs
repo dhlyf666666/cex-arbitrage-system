@@ -35,8 +35,8 @@ use crate::quant::strategy::QuantAlphaEngine;
 use crate::quant::FeatureStoreStatusSnapshot;
 use crate::risk::{RiskEngine, RiskStatusSnapshot};
 use crate::rules::{
-    discover_triangular_cycles, InstanceLifecycleStage, RuleAndInstanceEngine, StrategyInstance,
-    SymbolRoutingRule,
+    discover_triangular_cycles, InstanceLifecycleStage, InstanceLiveMonitorView,
+    RuleAndInstanceEngine, StrategyInstance, SymbolRoutingRule,
 };
 use crate::security::{RbacManager, SecretCipher};
 use crate::strategy::spatial::SpatialArbitrageStrategy;
@@ -370,6 +370,8 @@ pub struct DashboardStatePayload {
     pub accounts: Vec<ExchangeAccount>,
     pub rules: Vec<SymbolRoutingRule>,
     pub instances: Vec<StrategyInstance>,
+    #[serde(default)]
+    pub live_strategies: Vec<InstanceLiveMonitorView>,
     pub subscriptions: SubscriptionPlanSnapshot,
     pub waterfall: PnlWaterfallSnapshot,
     pub dust: Vec<DustItemView>,
@@ -579,12 +581,23 @@ impl ArbitrageEngine {
         );
 
         let persisted_execs = db.query_executions(None, None, 60).unwrap_or_default();
+        for e in persisted_execs.iter().rev() {
+            rule_engine.attribute_execution_to_instances(e, Some(&account_registry), None, false);
+        }
         let mut recent_execs = VecDeque::with_capacity(80);
         for e in persisted_execs {
             recent_execs.push_back(e);
         }
 
         let persisted_opps = db.load_recent_opportunities(2000).unwrap_or_default();
+        for opp in persisted_opps.iter().rev() {
+            rule_engine.observe_opportunity_for_instances(
+                opp,
+                Some(&account_registry),
+                None,
+                false,
+            );
+        }
         let persisted_opp_total = db.count_opportunities().unwrap_or(0);
         let mut recent_opps = VecDeque::with_capacity(64);
         let mut initial_algo_acc: std::collections::HashMap<
@@ -1140,6 +1153,7 @@ impl ArbitrageEngine {
 
     pub fn clear_telemetry_history(&self) {
         self.oms.reset();
+        self.rule_engine.clear_runtime_telemetry();
         let _ = self.db.clear_opportunities();
         let mut guard = self.telemetry.write();
         guard.opportunities_detected = 0;
@@ -1664,6 +1678,12 @@ impl ArbitrageEngine {
         for opp in &newly_logged {
             self.quant_engine.record_accepted_quant_signal(opp);
             self.audit_store.persist_opportunity(opp);
+            self.rule_engine.observe_opportunity_for_instances(
+                opp,
+                Some(&self.account_registry),
+                None,
+                false,
+            );
         }
 
         if self.is_paused() {
@@ -1834,7 +1854,7 @@ impl ArbitrageEngine {
                 }
                 if let Some(inst_id) = matched_live_instance_id {
                     self.rule_engine
-                        .record_instance_pnl(&inst_id, report.realized_pnl_usd, false);
+                        .record_instance_execution(&inst_id, &report, true);
                 }
                 self.record_execution(report);
                 break;
@@ -2095,6 +2115,11 @@ impl ArbitrageEngine {
             capped_pnl_curve.drain(0..drain_count);
         }
 
+        let fleet_snap = self.fleet.snapshot(self);
+        let live_strategies =
+            self.rule_engine
+                .build_live_monitor_views(&self.account_registry, &fleet_snap, true);
+
         DashboardStatePayload {
             stats,
             risk: self
@@ -2114,6 +2139,7 @@ impl ArbitrageEngine {
             accounts: self.account_registry.list(),
             rules: self.rule_engine.list_rules(),
             instances: self.rule_engine.list_instances(),
+            live_strategies,
             subscriptions: self.sub_governor.compact_ws_snapshot(),
             waterfall: self.oms.waterfall_snapshot(),
             dust: self.oms.list_dust(&self.store),
@@ -2123,7 +2149,7 @@ impl ArbitrageEngine {
             cluster: self
                 .fleet
                 .aggregated_cluster_runtime(self.cluster.snapshot()),
-            fleet: self.fleet.snapshot(self),
+            fleet: fleet_snap,
             quant_feature_store: self.feature_store_status(),
         }
     }

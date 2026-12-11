@@ -457,9 +457,8 @@ impl StrategyInstance {
         out
     }
 
-    /// Enforces 3D `(Exchange/Account × Symbol × StrategyArchetype × MinSpread)` scoping so
-    /// Exchange A's BTC can run Strategy A while Exchange B's BTC runs Strategy B without cross-firing.
-    pub fn matches_opportunity(
+    /// 校验候选机会是否在「算法类别 × 监控币对 × 主从交易所角色 × 绑定账户范围」四维命中当前策略实例（不套用最低净利门槛，供近阈值候选价差观测与正式触发判定复用）。
+    pub fn matches_opportunity_route_scope(
         &self,
         opp: &crate::types::ArbitrageOpportunity,
         registry: Option<&AccountRegistry>,
@@ -554,9 +553,138 @@ impl StrategyInstance {
                 return false;
             }
         }
-
-        opp.strategy == StrategyKind::FundingRate || opp.net_edge_bps >= self.min_net_spread_bps
+        true
     }
+
+    /// Enforces 3D `(Exchange/Account × Symbol × StrategyArchetype × MinSpread)` scoping so
+    /// Exchange A's BTC can run Strategy A while Exchange B's BTC runs Strategy B without cross-firing.
+    pub fn matches_opportunity(
+        &self,
+        opp: &crate::types::ArbitrageOpportunity,
+        registry: Option<&AccountRegistry>,
+    ) -> bool {
+        use crate::types::StrategyKind;
+        self.matches_opportunity_route_scope(opp, registry)
+            && (opp.strategy == StrategyKind::FundingRate
+                || opp.net_edge_bps >= self.min_net_spread_bps)
+    }
+
+    /// 判断实盘或模拟成交回报是否归属当前策略实例（同时核对币对、策略大类及成交腿所在交易所集合）。
+    pub fn matches_execution_report(
+        &self,
+        exec: &crate::types::ExecutionReport,
+        registry: Option<&AccountRegistry>,
+    ) -> bool {
+        use crate::types::StrategyKind;
+
+        let primary_sym = exec
+            .leg_results
+            .first()
+            .map(|l| l.symbol.as_str())
+            .unwrap_or("");
+        if !primary_sym.is_empty() && !self.symbols.iter().any(|s| s == primary_sym) {
+            return false;
+        }
+        let kind_ok = match exec.strategy {
+            StrategyKind::Spatial => matches!(
+                self.archetype,
+                StrategyArchetype::SpatialTakerTaker
+                    | StrategyArchetype::SpatialMakerTaker
+                    | StrategyArchetype::PerpSpatialTaker
+                    | StrategyArchetype::PerpBasisMeanReversion
+                    | StrategyArchetype::VipVolumeRebalanceAssist
+                    | StrategyArchetype::QuantCrossSectionalMomentum
+                    | StrategyArchetype::QuantSelfEvolvingMl
+            ),
+            StrategyKind::FundingRate => matches!(
+                self.archetype,
+                StrategyArchetype::DerivativesFundingLifecycle
+                    | StrategyArchetype::CrossPerpFundingArb
+            ),
+            StrategyKind::Triangular => matches!(
+                self.archetype,
+                StrategyArchetype::AutoGraphTriangular | StrategyArchetype::StablecoinBridgeFx
+            ),
+            StrategyKind::Dislocation => matches!(
+                self.archetype,
+                StrategyArchetype::DislocationWickSniper
+                    | StrategyArchetype::QuantMicroObiReversal
+                    | StrategyArchetype::QuantVolatilityBreakout
+                    | StrategyArchetype::QuantOnchainLiquidationCascade
+            ),
+        };
+        if !kind_ok {
+            return false;
+        }
+        if !self.account_ids.is_empty() && !exec.leg_results.is_empty() {
+            let allowed_ex = self.allowed_exchanges(registry);
+            if !allowed_ex.is_empty()
+                && !exec
+                    .leg_results
+                    .iter()
+                    .all(|leg| allowed_ex.contains(&leg.exchange))
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+const INSTANCE_RECENT_CANDIDATES_CAP: usize = 12;
+const INSTANCE_RECENT_EXECUTIONS_CAP: usize = 15;
+
+/// 内存中维护的单策略实例运行态遥测累加器（追踪双所候选价差、距开单门槛进度及专属成交流水）。
+#[derive(Debug, Clone, Default)]
+struct InstanceRuntimeAccumulator {
+    candidates_scanned_count: u64,
+    qualified_triggers_count: u64,
+    best_candidate_edge_bps: Option<Decimal>,
+    best_candidate_symbol: Option<String>,
+    last_candidate_edge_bps: Option<Decimal>,
+    last_candidate_symbol: Option<String>,
+    last_candidate_route: Option<String>,
+    last_candidate_at_ms: Option<i64>,
+    filled_trades_count: u64,
+    rolled_back_trades_count: u64,
+    cumulative_fees_usd: Decimal,
+    last_execution_at_ms: Option<i64>,
+    recent_candidates: std::collections::VecDeque<crate::types::ArbitrageOpportunity>,
+    recent_executions: std::collections::VecDeque<crate::types::ExecutionReport>,
+}
+
+/// 面向管理台与观测台的策略实例运行实况详情视图（让用户直观看到实盘策略当前运行节点、双所延迟、最近扫描差价距触发门槛的距离及每一笔成交）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstanceLiveMonitorView {
+    pub instance_id: String,
+    pub name: String,
+    pub archetype: StrategyArchetype,
+    pub stage: InstanceLifecycleStage,
+    pub enabled: bool,
+    pub assigned_node_id: Option<String>,
+    pub assigned_region: Option<String>,
+    pub node_online: bool,
+    pub bound_exchanges: Vec<ExchangeId>,
+    pub venue_rtts_ms: Vec<(ExchangeId, u64)>,
+    pub symbols_count: usize,
+    pub allocated_capital_usd: Decimal,
+    pub order_notional_usd: Decimal,
+    pub min_net_spread_bps: Decimal,
+    pub candidates_scanned_count: u64,
+    pub qualified_triggers_count: u64,
+    pub best_candidate_edge_bps: Option<Decimal>,
+    pub best_candidate_symbol: Option<String>,
+    pub last_candidate_edge_bps: Option<Decimal>,
+    pub last_candidate_symbol: Option<String>,
+    pub last_candidate_route: Option<String>,
+    pub last_candidate_at_ms: Option<i64>,
+    pub filled_trades_count: u64,
+    pub rolled_back_trades_count: u64,
+    pub realized_pnl_usd: Decimal,
+    pub cumulative_fees_usd: Decimal,
+    pub last_execution_at_ms: Option<i64>,
+    pub recent_candidates: Vec<crate::types::ArbitrageOpportunity>,
+    pub recent_executions: Vec<crate::types::ExecutionReport>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -664,6 +792,7 @@ pub fn discover_triangular_cycles(
 pub struct RuleAndInstanceEngine {
     rules: Arc<RwLock<HashMap<String, SymbolRoutingRule>>>,
     instances: Arc<RwLock<HashMap<String, StrategyInstance>>>,
+    runtime_acc: Arc<RwLock<HashMap<String, InstanceRuntimeAccumulator>>>,
     db: Option<crate::persistence::RelationalStore>,
 }
 
@@ -690,6 +819,7 @@ impl RuleAndInstanceEngine {
         let eng = Self {
             rules: Arc::new(RwLock::new(HashMap::new())),
             instances: Arc::new(RwLock::new(HashMap::new())),
+            runtime_acc: Arc::new(RwLock::new(HashMap::new())),
             db,
         };
 
@@ -1322,6 +1452,7 @@ impl RuleAndInstanceEngine {
     pub fn delete_instance(&self, instance_id: &str) -> bool {
         let removed = self.instances.write().remove(instance_id).is_some();
         if removed {
+            self.runtime_acc.write().remove(instance_id);
             if let Some(ref store) = self.db {
                 let _ = store.delete_instance(instance_id);
             }
@@ -1337,6 +1468,240 @@ impl RuleAndInstanceEngine {
                 inst.trades_count += 1;
                 inst.realized_pnl_usd = (inst.realized_pnl_usd + pnl_usd).round_dp(4);
             }
+        }
+    }
+
+    /// 清空全部策略实例的内存运行态候选信号与成交缓存（在管理员重置历史遥测时同步调用）。
+    pub fn clear_runtime_telemetry(&self) {
+        self.runtime_acc.write().clear();
+    }
+
+    /// 将捕获到的候选套利信号归因到所有符合「算法 × 币对 × 绑定交易所范围」的策略实例，记录最近候选差价、历史峰值及是否跨过开单净利门槛。
+    pub fn observe_opportunity_for_instances(
+        &self,
+        opp: &crate::types::ArbitrageOpportunity,
+        registry: Option<&AccountRegistry>,
+        leased_ids: Option<&[String]>,
+        increment_instance_counter: bool,
+    ) {
+        let all_insts = self.list_instances();
+        let sym = opp.legs.first().map(|l| l.symbol.clone());
+        let mut matched_shadow_ids = Vec::new();
+        {
+            let mut acc_guard = self.runtime_acc.write();
+            for inst in &all_insts {
+                if let Some(leased) = leased_ids {
+                    if !leased.contains(&inst.instance_id) {
+                        continue;
+                    }
+                }
+                if !inst.matches_opportunity_route_scope(opp, registry) {
+                    continue;
+                }
+                let qualified = opp.strategy == crate::types::StrategyKind::FundingRate
+                    || opp.net_edge_bps >= inst.min_net_spread_bps;
+                let entry = acc_guard.entry(inst.instance_id.clone()).or_default();
+                entry.candidates_scanned_count += 1;
+                if qualified {
+                    entry.qualified_triggers_count += 1;
+                    if inst.stage == InstanceLifecycleStage::ShadowPaper {
+                        matched_shadow_ids.push(inst.instance_id.clone());
+                    }
+                }
+                if entry
+                    .best_candidate_edge_bps
+                    .is_none_or(|prev| opp.net_edge_bps > prev)
+                {
+                    entry.best_candidate_edge_bps = Some(opp.net_edge_bps);
+                    entry.best_candidate_symbol = sym.clone();
+                }
+                entry.last_candidate_edge_bps = Some(opp.net_edge_bps);
+                entry.last_candidate_symbol = sym.clone();
+                entry.last_candidate_route = Some(opp.route_key.clone());
+                entry.last_candidate_at_ms = Some(opp.detected_at_ms);
+                if !entry.recent_candidates.iter().any(|c| c.id == opp.id) {
+                    if entry.recent_candidates.len() >= INSTANCE_RECENT_CANDIDATES_CAP {
+                        entry.recent_candidates.pop_back();
+                    }
+                    entry.recent_candidates.push_front(opp.clone());
+                }
+            }
+        }
+        if increment_instance_counter {
+            for id in matched_shadow_ids {
+                self.record_instance_pnl(&id, Decimal::ZERO, true);
+            }
+        }
+    }
+
+    /// 为指定策略实例记录一笔实盘或模拟成交明细，并可选同步累加实例累计成交笔数与落袋净盈亏。
+    pub fn record_instance_execution(
+        &self,
+        instance_id: &str,
+        exec: &crate::types::ExecutionReport,
+        update_pnl_counter: bool,
+    ) {
+        if update_pnl_counter {
+            self.record_instance_pnl(instance_id, exec.realized_pnl_usd, false);
+        }
+        let mut acc_guard = self.runtime_acc.write();
+        let entry = acc_guard.entry(instance_id.to_string()).or_default();
+        match exec.status {
+            crate::types::ExecutionStatus::Filled => entry.filled_trades_count += 1,
+            crate::types::ExecutionStatus::RolledBack
+            | crate::types::ExecutionStatus::RollbackFailed => {
+                entry.rolled_back_trades_count += 1;
+            }
+            crate::types::ExecutionStatus::RejectedByRisk => {}
+        }
+        entry.cumulative_fees_usd = (entry.cumulative_fees_usd + exec.total_fees_usd).round_dp(4);
+        entry.last_execution_at_ms = Some(exec.timestamp_ms);
+        if !entry
+            .recent_executions
+            .iter()
+            .any(|e| e.execution_id == exec.execution_id)
+        {
+            if entry.recent_executions.len() >= INSTANCE_RECENT_EXECUTIONS_CAP {
+                entry.recent_executions.pop_back();
+            }
+            entry.recent_executions.push_front(exec.clone());
+        }
+    }
+
+    /// 按「实盘优先 + 交易所与币对精确归属」将成交回报归因到对应策略实例。
+    pub fn attribute_execution_to_instances(
+        &self,
+        exec: &crate::types::ExecutionReport,
+        registry: Option<&AccountRegistry>,
+        leased_ids: Option<&[String]>,
+        update_pnl_counter: bool,
+    ) {
+        let mut candidates: Vec<StrategyInstance> = self
+            .list_instances()
+            .into_iter()
+            .filter(|inst| {
+                leased_ids.is_none_or(|leased| leased.contains(&inst.instance_id))
+                    && inst.matches_execution_report(exec, registry)
+            })
+            .collect();
+        candidates.sort_by_key(|inst| match inst.stage {
+            InstanceLifecycleStage::ProductionLive => 0u8,
+            InstanceLifecycleStage::CanaryLive => 1u8,
+            InstanceLifecycleStage::ShadowPaper => 2u8,
+            InstanceLifecycleStage::Backtest => 3u8,
+        });
+        if let Some(best) = candidates.first() {
+            self.record_instance_execution(&best.instance_id, exec, update_pnl_counter);
+        }
+    }
+
+    /// 构建实盘策略（或全量策略）运行实况视图列表，融合当前分配的执行节点、机房与目标交易所实时 RTT 延迟。
+    pub fn build_live_monitor_views(
+        &self,
+        registry: &AccountRegistry,
+        fleet: &crate::types::FleetClusterSnapshot,
+        live_only: bool,
+    ) -> Vec<InstanceLiveMonitorView> {
+        let mut insts = self.list_instances();
+        if live_only {
+            insts.retain(|i| {
+                matches!(
+                    i.stage,
+                    InstanceLifecycleStage::ProductionLive | InstanceLifecycleStage::CanaryLive
+                )
+            });
+        }
+        insts.sort_by(|a, b| {
+            let rank = |s: InstanceLifecycleStage| match s {
+                InstanceLifecycleStage::ProductionLive => 0u8,
+                InstanceLifecycleStage::CanaryLive => 1u8,
+                InstanceLifecycleStage::ShadowPaper => 2u8,
+                InstanceLifecycleStage::Backtest => 3u8,
+            };
+            rank(a.stage)
+                .cmp(&rank(b.stage))
+                .then_with(|| a.instance_id.cmp(&b.instance_id))
+        });
+
+        let acc_guard = self.runtime_acc.read();
+        insts
+            .into_iter()
+            .map(|inst| Self::assemble_single_monitor_view(inst, &acc_guard, registry, fleet))
+            .collect()
+    }
+
+    /// 查询单个策略实例的完整运行实况详情视图（支持实盘与影子观测策略点击「查看实况」弹窗穿透）。
+    pub fn get_instance_monitor_view(
+        &self,
+        instance_id: &str,
+        registry: &AccountRegistry,
+        fleet: &crate::types::FleetClusterSnapshot,
+    ) -> Option<InstanceLiveMonitorView> {
+        let inst = self.instances.read().get(instance_id).cloned()?;
+        let acc_guard = self.runtime_acc.read();
+        Some(Self::assemble_single_monitor_view(
+            inst, &acc_guard, registry, fleet,
+        ))
+    }
+
+    fn assemble_single_monitor_view(
+        inst: StrategyInstance,
+        acc_map: &HashMap<String, InstanceRuntimeAccumulator>,
+        registry: &AccountRegistry,
+        fleet: &crate::types::FleetClusterSnapshot,
+    ) -> InstanceLiveMonitorView {
+        let bound_exchanges = inst.allowed_exchanges(Some(registry));
+        let assigned_node_id = fleet
+            .assignments
+            .iter()
+            .find(|a| a.instance_id == inst.instance_id)
+            .and_then(|a| a.assigned_node_id.clone());
+        let matched_node = assigned_node_id
+            .as_ref()
+            .and_then(|nid| fleet.nodes.iter().find(|n| &n.node_id == nid));
+        let assigned_region = matched_node.map(|n| n.region.clone());
+        let node_online =
+            matched_node.is_some_and(|n| n.status == crate::types::WorkerNodeStatus::Online);
+        let mut venue_rtts_ms = Vec::new();
+        if let Some(node) = matched_node {
+            for &ex in &bound_exchanges {
+                if let Some(probe) = node.venue_latencies.iter().find(|p| p.exchange == ex) {
+                    venue_rtts_ms.push((ex, probe.rtt_ms));
+                }
+            }
+        }
+        let rt = acc_map.get(&inst.instance_id).cloned().unwrap_or_default();
+
+        InstanceLiveMonitorView {
+            instance_id: inst.instance_id,
+            name: inst.name,
+            archetype: inst.archetype,
+            stage: inst.stage,
+            enabled: inst.enabled,
+            assigned_node_id,
+            assigned_region,
+            node_online,
+            bound_exchanges,
+            venue_rtts_ms,
+            symbols_count: inst.symbols.len(),
+            allocated_capital_usd: inst.allocated_capital_usd,
+            order_notional_usd: inst.order_notional_usd,
+            min_net_spread_bps: inst.min_net_spread_bps,
+            candidates_scanned_count: rt.candidates_scanned_count.max(inst.shadow_signals_count),
+            qualified_triggers_count: rt.qualified_triggers_count.max(inst.shadow_signals_count),
+            best_candidate_edge_bps: rt.best_candidate_edge_bps,
+            best_candidate_symbol: rt.best_candidate_symbol,
+            last_candidate_edge_bps: rt.last_candidate_edge_bps,
+            last_candidate_symbol: rt.last_candidate_symbol,
+            last_candidate_route: rt.last_candidate_route,
+            last_candidate_at_ms: rt.last_candidate_at_ms,
+            filled_trades_count: rt.filled_trades_count.max(inst.trades_count),
+            rolled_back_trades_count: rt.rolled_back_trades_count,
+            realized_pnl_usd: inst.realized_pnl_usd,
+            cumulative_fees_usd: rt.cumulative_fees_usd,
+            last_execution_at_ms: rt.last_execution_at_ms,
+            recent_candidates: rt.recent_candidates.into_iter().collect(),
+            recent_executions: rt.recent_executions.into_iter().collect(),
         }
     }
 

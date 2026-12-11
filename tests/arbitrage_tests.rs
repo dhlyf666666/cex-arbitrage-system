@@ -6160,3 +6160,279 @@ async fn test_admin_mandatory_ga_2fa_viewer_exemption_reset_and_ws_compaction() 
     assert!(snap.subscriptions.shards.iter().all(|s| s.topics.len() <= 4));
     assert_eq!(engine.sub_governor.snapshot().active_topics.len(), 90);
 }
+
+/// 验证按页面视图裁剪的按需 WebSocket 推送（脏哈希零字节跳过、切页即时推送）及实盘策略运行实况归因（近阈值候选差价与实盘成交明细）。
+#[tokio::test]
+async fn test_view_scoped_ws_slicing_and_live_strategy_runtime_monitor() {
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Request, StatusCode};
+    use cex_arbitrage_system::accounts::{
+        AccountEnvironment, AccountMarginMode, UpsertAccountPayload,
+    };
+    use cex_arbitrage_system::rules::{InstanceLifecycleStage, StrategyArchetype, StrategyInstance};
+    use cex_arbitrage_system::security::totp::{generate_totp_code_for_step, TOTP_STEP_SECS};
+    use cex_arbitrage_system::subscription::DepthTier;
+    use cex_arbitrage_system::types::{
+        ArbitrageOpportunity, ExecutionReport, ExecutionStatus, LegExecutionResult, PlannedLeg,
+        Side, StrategyKind,
+    };
+    use cex_arbitrage_system::web::build_router;
+    use cex_arbitrage_system::web::ws_scope::{
+        parse_ws_subscribe_view, WsScopedCursor, WS_HEARTBEAT_UNCHANGED_TICKS,
+    };
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+
+    let engine = ArbitrageEngine::new(SystemConfig::default());
+    for (id, ex) in [
+        ("binance-sim", ExchangeId::Binance),
+        ("hyperliquid-main", ExchangeId::Hyperliquid),
+    ] {
+        engine
+            .account_registry
+            .upsert(UpsertAccountPayload {
+                account_id: id.to_string(),
+                label: id.to_string(),
+                exchange: ex,
+                enabled: true,
+                environment: AccountEnvironment::LocalPaper,
+                margin_mode: AccountMarginMode::UnifiedTradingAccount,
+                vip_tier: "VIP0".to_string(),
+                spot_maker_bps: dec!(2.0),
+                spot_taker_bps: dec!(5.0),
+                perp_maker_bps: dec!(1.5),
+                perp_taker_bps: dec!(4.5),
+                platform_token_fee_discount: true,
+                max_orders_per_sec: 10,
+                rest_weight_per_min: 1200,
+                raw_api_key: None,
+                raw_api_secret: None,
+                raw_passphrase: None,
+                clear_credentials: false,
+            })
+            .unwrap();
+    }
+
+    let live_inst = engine.rule_engine.upsert_instance(StrategyInstance {
+        instance_id: "live-tyo-hl-bn-maker-taker".to_string(),
+        name: "东京实盘-Hyperliquid×币安主从被动挂单对冲".to_string(),
+        archetype: StrategyArchetype::SpatialMakerTaker,
+        stage: InstanceLifecycleStage::ProductionLive,
+        enabled: true,
+        allocated_capital_usd: dec!(140),
+        symbols: vec!["AERO/USDT".to_string(), "ETH/USDT".to_string()],
+        account_ids: vec!["binance-sim".to_string(), "hyperliquid-main".to_string()],
+        primary_account_id: Some("binance-sim".to_string()),
+        target_account_ids: vec!["hyperliquid-main".to_string()],
+        depth_tier: DepthTier::L2Top20,
+        min_net_spread_bps: dec!(8.0),
+        order_notional_usd: dec!(25),
+        maker_timeout_ms: 1800,
+        twap_slice_usd: dec!(25),
+        max_breakeven_days: dec!(1.5),
+        daily_fee_budget_usd: dec!(6),
+        realized_pnl_usd: Decimal::ZERO,
+        trades_count: 0,
+        shadow_signals_count: 0,
+        alpha_decay_50ms_survival_pct: dec!(90.0),
+    });
+    assert_eq!(live_inst.stage, InstanceLifecycleStage::ProductionLive);
+
+    // 1. Sub-threshold candidate (+4.30 bps < 8.00 bps) is recorded for proximity display
+    let sub_opp = ArbitrageOpportunity {
+        id: uuid::Uuid::new_v4(),
+        strategy: StrategyKind::Spatial,
+        route_key: "maker_taker:AERO/USDT:sell-hyperliquid:buy-binance".to_string(),
+        summary: "Hyperliquid Maker Sell / Binance Perp Buy".to_string(),
+        gross_edge_bps: dec!(9.30),
+        estimated_fees_bps: dec!(5.00),
+        net_edge_bps: dec!(4.30),
+        notional_usd: dec!(25),
+        expected_profit_usd: dec!(0.0108),
+        annualized_yield_pct: None,
+        legs: vec![
+            PlannedLeg {
+                leg_index: 0,
+                exchange: ExchangeId::Hyperliquid,
+                symbol: "AERO/USDT".to_string(),
+                instrument: InstrumentType::Perp,
+                side: Side::Sell,
+                expected_price: dec!(1.2512),
+                quantity: dec!(20),
+            },
+            PlannedLeg {
+                leg_index: 1,
+                exchange: ExchangeId::Binance,
+                symbol: "AERO/USDT".to_string(),
+                instrument: InstrumentType::Perp,
+                side: Side::Buy,
+                expected_price: dec!(1.2499),
+                quantity: dec!(20),
+            },
+        ],
+        detected_at_ms: 1_765_000_000_000,
+    };
+    engine.rule_engine.observe_opportunity_for_instances(
+        &sub_opp,
+        Some(&engine.account_registry),
+        None,
+        true,
+    );
+
+    // 2. Attribution of a real dual-leg execution report to the ProductionLive strategy
+    let fill_exec = ExecutionReport {
+        execution_id: uuid::Uuid::new_v4(),
+        opportunity_id: sub_opp.id,
+        strategy: StrategyKind::Spatial,
+        summary: "Hyperliquid Maker Sell / Binance Perp Buy".to_string(),
+        status: ExecutionStatus::Filled,
+        notional_usd: dec!(25),
+        leg_results: vec![
+            LegExecutionResult {
+                leg_index: 0,
+                exchange: ExchangeId::Hyperliquid,
+                symbol: "AERO/USDT".to_string(),
+                instrument: InstrumentType::Perp,
+                side: Side::Sell,
+                requested_qty: dec!(20),
+                filled_qty: dec!(20),
+                avg_fill_price: dec!(1.2525),
+                fee_usd: dec!(0.0038),
+                success: true,
+                is_rollback: false,
+                exchange_order_id: Some("hl-101".to_string()),
+                error: None,
+                latency_us: 14_200,
+            },
+            LegExecutionResult {
+                leg_index: 1,
+                exchange: ExchangeId::Binance,
+                symbol: "AERO/USDT".to_string(),
+                instrument: InstrumentType::Perp,
+                side: Side::Buy,
+                requested_qty: dec!(20),
+                filled_qty: dec!(20),
+                avg_fill_price: dec!(1.2500),
+                fee_usd: dec!(0.0112),
+                success: true,
+                is_rollback: false,
+                exchange_order_id: Some("bn-202".to_string()),
+                error: None,
+                latency_us: 1_400,
+            },
+        ],
+        rollback_results: Vec::new(),
+        expected_profit_usd: dec!(0.0350),
+        realized_pnl_usd: dec!(0.0350),
+        total_fees_usd: dec!(0.0150),
+        total_latency_us: 14_200,
+        notes: "Dual-leg filled on Tokyo worker".to_string(),
+        timestamp_ms: 1_765_000_005_000,
+    };
+    engine.rule_engine.attribute_execution_to_instances(
+        &fill_exec,
+        Some(&engine.account_registry),
+        None,
+        true,
+    );
+
+    let full_snap = engine.dashboard_snapshot();
+    assert_eq!(full_snap.live_strategies.len(), 1);
+    let lv = &full_snap.live_strategies[0];
+    assert_eq!(lv.instance_id, "live-tyo-hl-bn-maker-taker");
+    assert_eq!(lv.candidates_scanned_count, 1);
+    assert_eq!(lv.qualified_triggers_count, 0);
+    assert_eq!(lv.best_candidate_edge_bps, Some(dec!(4.30)));
+    assert_eq!(lv.filled_trades_count, 1);
+    assert_eq!(lv.realized_pnl_usd, dec!(0.0350));
+
+    // 3. Verify WsScopedCursor cuts payload to active view only and skips unchanged ticks
+    let full_json = serde_json::to_string(&full_snap).unwrap();
+    assert_eq!(
+        parse_ws_subscribe_view(r#"{"op":"subscribe","view":"adm-live-monitor"}"#).as_deref(),
+        Some("adm-live-monitor")
+    );
+    let mut cursor = WsScopedCursor::new(Some("adm-accounts".to_string()));
+    let frame_accounts = cursor.build_immediate_frame(&full_json).unwrap();
+    let v_acc: Value = serde_json::from_str(&frame_accounts).unwrap();
+    assert_eq!(v_acc["_partial"], true);
+    assert_eq!(v_acc["_view"], "adm-accounts");
+    assert!(v_acc.get("accounts").is_some());
+    assert!(v_acc.get("funding").is_none());
+    assert!(v_acc.get("books").is_none());
+    assert!(frame_accounts.len() < full_json.len());
+
+    for _ in 1..WS_HEARTBEAT_UNCHANGED_TICKS {
+        assert!(cursor.build_periodic_frame(&full_json).is_none());
+    }
+    assert!(cursor.build_periodic_frame(&full_json).is_some());
+
+    cursor.switch_view("adm-live-monitor".to_string());
+    let frame_live = cursor.build_immediate_frame(&full_json).unwrap();
+    let v_live: Value = serde_json::from_str(&frame_live).unwrap();
+    assert_eq!(v_live["_view"], "adm-live-monitor");
+    assert_eq!(v_live["live_strategies"][0]["best_candidate_edge_bps"], "4.30");
+    assert!(v_live.get("accounts").is_none());
+
+    // 4. Verify GET /api/admin/instances/:id/runtime endpoint returns live diagnostics
+    let app = build_router(engine.clone());
+    let login_step1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "username": "admin", "password": "admin123" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let s1: Value =
+        serde_json::from_slice(&to_bytes(login_step1.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    let secret = s1["secret_base32"].as_str().unwrap();
+    let chg = s1["challenge_token"].as_str().unwrap();
+    let code =
+        generate_totp_code_for_step(secret, chrono::Utc::now().timestamp().div_euclid(TOTP_STEP_SECS))
+            .unwrap();
+    let login_step2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/totp/verify")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "challenge_token": chg, "totp_code": code }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let s2: Value =
+        serde_json::from_slice(&to_bytes(login_step2.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    let token = s2["session"]["token"].as_str().unwrap();
+
+    let rt_resp = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/admin/instances/live-tyo-hl-bn-maker-taker/runtime")
+                .header("authorization", format!("Bearer {}", token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rt_resp.status(), StatusCode::OK);
+    let rt_body: Value =
+        serde_json::from_slice(&to_bytes(rt_resp.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    assert_eq!(rt_body["ok"], true);
+    assert_eq!(rt_body["detail"]["filled_trades_count"], 1);
+    assert_eq!(rt_body["detail"]["recent_candidates"].as_array().unwrap().len(), 1);
+}

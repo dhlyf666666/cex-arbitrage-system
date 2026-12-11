@@ -1,5 +1,6 @@
 pub mod admin;
 pub mod enterprise;
+pub mod ws_scope;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -49,6 +50,8 @@ pub struct InjectScenarioRequest {
 pub struct WsAuthQuery {
     pub token: Option<String>,
     pub ticket: Option<String>,
+    #[serde(default)]
+    pub view: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -282,6 +285,10 @@ pub fn build_router(engine: ArbitrageEngine) -> Router {
         .route(
             "/api/admin/instances/:id",
             delete(enterprise::delete_instance),
+        )
+        .route(
+            "/api/admin/instances/:id/runtime",
+            get(enterprise::get_instance_runtime_detail),
         )
         .route(
             "/api/admin/presets/:template_id/instantiate",
@@ -778,12 +785,43 @@ async fn ws_handler(
     if let Err(err) = resolve_token_session(tok.as_deref(), &engine) {
         return err.into_response();
     }
-    ws.on_upgrade(move |socket| stream_dashboard_ws(socket, engine))
+    let initial_view = ws_scope::normalize_view_id(q.view.as_deref());
+    ws.on_upgrade(move |socket| stream_dashboard_ws(socket, engine, initial_view))
         .into_response()
 }
 
-async fn stream_dashboard_ws(mut socket: WebSocket, engine: ArbitrageEngine) {
+/// 处理客户端在已建立的 WebSocket 上发来的视图切换或关闭消息；返回 `false` 表示连接应正常终止。
+async fn handle_client_ws_incoming(
+    incoming: Option<Result<Message, axum::Error>>,
+    socket: &mut WebSocket,
+    engine: &ArbitrageEngine,
+    cursor: &mut ws_scope::WsScopedCursor,
+) -> bool {
+    match incoming {
+        Some(Ok(Message::Text(txt))) => {
+            let Some(next_view) = ws_scope::parse_ws_subscribe_view(&txt) else {
+                return true;
+            };
+            cursor.switch_view(next_view);
+            let latest = engine.cluster.rcu_broadcaster.latest_cached_json();
+            if let Some(payload) = cursor.build_immediate_frame(&latest) {
+                return socket.send(Message::Text(payload)).await.is_ok();
+            }
+            true
+        }
+        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => false,
+        _ => true,
+    }
+}
+
+async fn stream_dashboard_ws(
+    mut socket: WebSocket,
+    engine: ArbitrageEngine,
+    initial_view: Option<String>,
+) {
     let mut rcu_sub = engine.cluster.rcu_broadcaster.subscribe();
+    let mut cursor = ws_scope::WsScopedCursor::new(initial_view);
+
     let initial = engine.cluster.rcu_broadcaster.latest_cached_json();
     let frame_age_ms = chrono::Utc::now()
         .timestamp_millis()
@@ -792,13 +830,10 @@ async fn stream_dashboard_ws(mut socket: WebSocket, engine: ArbitrageEngine) {
         engine.publish_rcu_snapshot();
     }
     let first_frame = engine.cluster.rcu_broadcaster.latest_cached_json();
-    if !first_frame.is_empty()
-        && socket
-            .send(Message::Text((*first_frame).clone()))
-            .await
-            .is_err()
-    {
-        return;
+    if let Some(payload) = cursor.build_immediate_frame(&first_frame) {
+        if socket.send(Message::Text(payload)).await.is_err() {
+            return;
+        }
     }
 
     let fallback_ms = engine.config_mgr.get().server.ws_push_interval_ms.max(200) * 3;
@@ -807,17 +842,23 @@ async fn stream_dashboard_ws(mut socket: WebSocket, engine: ArbitrageEngine) {
 
     loop {
         tokio::select! {
+            incoming = socket.recv() => {
+                if !handle_client_ws_incoming(incoming, &mut socket, &engine, &mut cursor).await {
+                    break;
+                }
+            }
             changed = rcu_sub.rx.changed() => {
                 if changed.is_err() {
                     break;
                 }
                 let frame = Arc::clone(&rcu_sub.rx.borrow_and_update());
-                if !frame.is_empty() && socket.send(Message::Text((*frame).clone())).await.is_err() {
-                    break;
+                if let Some(payload) = cursor.build_periodic_frame(&frame) {
+                    if socket.send(Message::Text(payload)).await.is_err() {
+                        break;
+                    }
                 }
             }
             _ = fallback_ticker.tick() => {
-                // Fallback only if background RCU publisher is not running (e.g. control-plane standalone test)
                 if engine.cluster.rcu_broadcaster.snapshot().frames_published_total <= 1 {
                     engine.publish_rcu_snapshot();
                 }
