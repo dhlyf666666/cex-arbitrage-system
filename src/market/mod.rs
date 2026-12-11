@@ -2,6 +2,7 @@ pub mod astralx;
 pub mod binance;
 pub mod bybit;
 pub mod hotcoin;
+pub mod hyperliquid;
 pub mod okx;
 pub mod simulator;
 pub mod store;
@@ -238,6 +239,23 @@ fn launch_ws_generation(
                 cfg.exchanges.hotcoin.clone(),
                 perp_s,
                 InstrumentType::Perp,
+                ctx.store.clone(),
+                gen_shutdown.clone(),
+            )));
+        }
+    }
+
+    if cfg.exchanges.hyperliquid.enabled {
+        let perp_s = filter_venue_pairs(
+            cat_ref,
+            ExchangeId::Hyperliquid,
+            &perp_candidates,
+            InstrumentType::Perp,
+        );
+        if !perp_s.is_empty() {
+            handles.push(tokio::spawn(hyperliquid::run_hyperliquid_feed(
+                cfg.exchanges.hyperliquid.clone(),
+                perp_s,
                 ctx.store.clone(),
                 gen_shutdown.clone(),
             )));

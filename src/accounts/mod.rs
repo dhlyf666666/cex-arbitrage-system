@@ -206,7 +206,10 @@ impl ExchangeAccount {
                     && !self.encrypted_api_secret.is_empty()
                     && !self.encrypted_passphrase.is_empty()
             }
-            ExchangeId::Binance | ExchangeId::Bybit | ExchangeId::Hotcoin => {
+            ExchangeId::Binance
+            | ExchangeId::Bybit
+            | ExchangeId::Hotcoin
+            | ExchangeId::Hyperliquid => {
                 !self.encrypted_api_key.is_empty() && !self.encrypted_api_secret.is_empty()
             }
         }
@@ -226,6 +229,10 @@ impl ExchangeAccount {
             (ExchangeId::Bybit, _) => "https://api.bybit.com",
             (ExchangeId::Astralx, _) => "https://www.astralx.com",
             (ExchangeId::Hotcoin, _) => "https://api.hotcoinfin.com",
+            (ExchangeId::Hyperliquid, AccountEnvironment::ExchangeTestnet) => {
+                "https://api.hyperliquid-testnet.xyz"
+            }
+            (ExchangeId::Hyperliquid, _) => "https://api.hyperliquid.xyz",
         }
     }
 
@@ -254,6 +261,7 @@ pub fn default_exchange_region_profile(
         ExchangeId::Bybit => ("ap-southeast-1", "Asia/Singapore", "UTC+8"),
         ExchangeId::Astralx => ("ap-east-1", "Asia/Hong_Kong", "UTC+8"),
         ExchangeId::Hotcoin => ("ap-southeast-1", "Asia/Singapore", "UTC+8"),
+        ExchangeId::Hyperliquid => ("ap-northeast-1", "Asia/Tokyo", "UTC+9"),
     }
 }
 
@@ -523,9 +531,68 @@ impl AccountRegistry {
                 reg.flush_all_to_db();
             } else {
                 reg.ensure_hotcoin_default_seeded();
+                reg.ensure_hyperliquid_default_seeded();
             }
+        } else if loaded_count > 0 {
+            reg.ensure_hyperliquid_default_seeded();
         }
         reg
+    }
+
+    /// 当从既有持久化数据库加载账户且尚未包含任何 Hyperliquid 账户时，自动补种默认零下单观测账户以便实时行情对比开箱即用。
+    fn ensure_hyperliquid_default_seeded(&self) {
+        let has_hl = self
+            .accounts
+            .read()
+            .values()
+            .any(|a| a.exchange == ExchangeId::Hyperliquid);
+        if has_hl {
+            return;
+        }
+        let default_hl = Self::default_hyperliquid_account();
+        self.limiters.lock().insert(
+            default_hl.account_id.clone(),
+            AccountRateLimiter::new(default_hl.max_orders_per_sec),
+        );
+        self.accounts
+            .write()
+            .insert(default_hl.account_id.clone(), default_hl.clone());
+        self.persist_account(&default_hl);
+    }
+
+    fn default_hyperliquid_account() -> ExchangeAccount {
+        ExchangeAccount {
+            account_id: "hyperliquid-main".to_string(),
+            label: "Hyperliquid L1 Perp DEX".to_string(),
+            exchange: ExchangeId::Hyperliquid,
+            enabled: true,
+            environment: AccountEnvironment::LocalPaper,
+            margin_mode: AccountMarginMode::UnifiedTradingAccount,
+            vip_tier: "Base Tier (1h Funding / EIP-712)".to_string(),
+            spot_maker_bps: dec!(4.00),
+            spot_taker_bps: dec!(7.00),
+            perp_maker_bps: dec!(1.50),
+            perp_taker_bps: dec!(4.50),
+            platform_token_fee_discount: false,
+            max_orders_per_sec: 25,
+            rest_weight_per_min: 1200,
+            api_key_masked: String::new(),
+            has_api_key: false,
+            has_api_secret: false,
+            has_passphrase: false,
+            encrypted_api_key: String::new(),
+            encrypted_api_secret: String::new(),
+            encrypted_passphrase: String::new(),
+            clock_offset_ms: 0,
+            last_rtt_ms: Some(15),
+            last_health_status: "READY (L1 PAPER)".to_string(),
+            withdraw_permission_warning: false,
+            recommended_region: "ap-northeast-1".to_string(),
+            server_timezone: "Asia/Tokyo".to_string(),
+            server_utc_offset: "UTC+9".to_string(),
+            detected_edge_pop: String::new(),
+            region_detect_source: "topology_auto".to_string(),
+        }
     }
 
     /// 当从既有持久化数据库加载账户且尚未包含任何 Hotcoin 账户时，自动补种默认模拟盘账户以便开箱即用。
@@ -736,6 +803,7 @@ impl AccountRegistry {
                 region_detect_source: "topology_auto".to_string(),
             },
             Self::default_hotcoin_account(),
+            Self::default_hyperliquid_account(),
         ];
 
         let mut acc_guard = self.accounts.write();
@@ -844,6 +912,9 @@ impl AccountRegistry {
             let req_fields = match payload.exchange {
                 ExchangeId::Astralx => "API Key",
                 ExchangeId::Okx => "API Key、API Secret 与 Passphrase 口令",
+                ExchangeId::Hyperliquid => {
+                    "主钱包地址 0x... (填入 API Key) 与 Agent/主钱包私钥 0x... (填入 API Secret)"
+                }
                 _ => "API Key 与 API Secret",
             };
             anyhow::bail!(
@@ -964,21 +1035,32 @@ impl AccountRegistry {
         ))
     }
 
-    /// 先发送一次不计时的预热请求激活 Keep-Alive TLS 会话，再在热连接上精确测量源站单次 HTTPS RTT 与本地中点时间戳。
+    /// 先发送一次不计时的预热请求激活 Keep-Alive TLS 会话，再在热连接上精确测量源站单次 HTTPS RTT 与本地中点时间戳（Hyperliquid 使用 `POST /info`）。
     async fn probe_warm_time_endpoint(
         &self,
+        exchange: ExchangeId,
         time_url: &str,
     ) -> (
         u64,
         i64,
         std::result::Result<reqwest::Response, reqwest::Error>,
     ) {
-        if let Ok(warm_resp) = self.http.get(time_url).send().await {
+        let send_probe = || {
+            if exchange == ExchangeId::Hyperliquid {
+                self.http
+                    .post(time_url)
+                    .json(&serde_json::json!({ "type": "meta" }))
+                    .send()
+            } else {
+                self.http.get(time_url).send()
+            }
+        };
+        if let Ok(warm_resp) = send_probe().await {
             let _ = warm_resp.bytes().await;
         }
         let start = Instant::now();
         let local_before = Utc::now().timestamp_millis();
-        let resp = self.http.get(time_url).send().await;
+        let resp = send_probe().await;
         let rtt_ms = (start.elapsed().as_millis() as u64).max(1);
         let local_mid = local_before + (rtt_ms as i64 / 2);
         (rtt_ms, local_mid, resp)
@@ -1041,9 +1123,11 @@ impl AccountRegistry {
             ExchangeId::Bybit => format!("{}/v5/market/time", acc.effective_spot_rest_url()),
             ExchangeId::Astralx => format!("{}/openapi/time", acc.effective_spot_rest_url()),
             ExchangeId::Hotcoin => format!("{}/v1/common/timestamp", acc.effective_spot_rest_url()),
+            ExchangeId::Hyperliquid => format!("{}/info", acc.effective_spot_rest_url()),
         };
 
-        let (warm_http_rtt_ms, local_mid, resp) = self.probe_warm_time_endpoint(&time_url).await;
+        let (warm_http_rtt_ms, local_mid, resp) =
+            self.probe_warm_time_endpoint(acc.exchange, &time_url).await;
         let display_rtt_ms = fleet_hint
             .as_ref()
             .map_or(warm_http_rtt_ms, |(_, _, worker_rtt)| *worker_rtt);
@@ -1051,8 +1135,14 @@ impl AccountRegistry {
         let (reachable, server_ts_opt, edge_pop, note) = match resp {
             Ok(r) if r.status().is_success() => {
                 let pop = extract_edge_pop_from_headers(r.headers());
+                let header_date_ms = r
+                    .headers()
+                    .get(reqwest::header::DATE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| chrono::DateTime::parse_from_rfc2822(s).ok())
+                    .map(|dt| dt.timestamp_millis());
                 let val: serde_json::Value = r.json().await.unwrap_or_default();
-                let srv_ms = parse_exchange_server_time_ms(acc.exchange, &val);
+                let srv_ms = parse_exchange_server_time_ms(acc.exchange, &val).or(header_date_ms);
                 (
                     true,
                     srv_ms,
@@ -1149,6 +1239,7 @@ fn parse_exchange_server_time_ms(exchange: ExchangeId, val: &serde_json::Value) 
             .as_i64()
             .or_else(|| val["data"].as_str().and_then(|s| s.parse::<i64>().ok()))
             .or_else(|| val["time"].as_i64()),
+        ExchangeId::Hyperliquid => val["time"].as_i64(),
     }
 }
 

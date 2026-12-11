@@ -83,7 +83,7 @@ struct AlgorithmDescriptor {
     archetype_key: &'static str,
 }
 
-const CANONICAL_ALGORITHMS: [AlgorithmDescriptor; 13] = [
+const CANONICAL_ALGORITHMS: [AlgorithmDescriptor; 14] = [
     AlgorithmDescriptor {
         key: "cross_funding",
         label_zh: "跨所双永续费率差",
@@ -162,9 +162,15 @@ const CANONICAL_ALGORITHMS: [AlgorithmDescriptor; 13] = [
         label_en: "Quant Self-Evolving GBDT",
         archetype_key: "quant_ml_gbdt",
     },
+    AlgorithmDescriptor {
+        key: "quant_hl_cascade",
+        label_zh: "量化-链上强平瀑布反转",
+        label_en: "Quant On-Chain Cascade",
+        archetype_key: "quant_hl_cascade",
+    },
 ];
 
-/// 根据机会 `route_key` 前缀与策略枚举精确归属到 13 大套利、规则量化与机器学习算法标识。
+/// 根据机会 `route_key` 前缀与策略枚举精确归属到 14 大套利、规则量化与机器学习算法标识。
 pub fn classify_opportunity_algorithm_key(opp: &ArbitrageOpportunity) -> &'static str {
     let rk = opp.route_key.as_str();
     if rk.starts_with("quant_xs:") {
@@ -175,6 +181,8 @@ pub fn classify_opportunity_algorithm_key(opp: &ArbitrageOpportunity) -> &'stati
         "quant_breakout"
     } else if rk.starts_with("quant_ml:") {
         "quant_ml"
+    } else if rk.starts_with("quant_hl_cascade:") {
+        "quant_hl_cascade"
     } else if rk.starts_with("maker_taker:") {
         "maker_taker"
     } else if rk.starts_with("perp_spatial:") {
@@ -711,6 +719,10 @@ impl ArbitrageEngine {
                 payload.hotcoin_key = Some(k);
                 payload.hotcoin_secret = Some(s);
             }
+            (ExchangeId::Hyperliquid, Some((k, s, _))) => {
+                payload.hyperliquid_key = Some(k);
+                payload.hyperliquid_secret = Some(s);
+            }
             (_, None) => {
                 let env_var = match ex {
                     ExchangeId::Binance => "BINANCE_API_KEY",
@@ -718,6 +730,7 @@ impl ArbitrageEngine {
                     ExchangeId::Bybit => "BYBIT_API_KEY",
                     ExchangeId::Astralx => "ASTRALX_API_KEY",
                     ExchangeId::Hotcoin => "HOTCOIN_API_KEY",
+                    ExchangeId::Hyperliquid => "HYPERLIQUID_PRIVATE_KEY",
                 };
                 if std::env::var(env_var).map_or(true, |v| v.trim().is_empty()) {
                     payload.clear_exchange = Some(ex);
@@ -893,6 +906,7 @@ impl ArbitrageEngine {
             ExchangeId::Bybit => (v.bybit_key, v.bybit_secret, None),
             ExchangeId::Astralx => (v.astralx_key, v.astralx_secret, None),
             ExchangeId::Hotcoin => (v.hotcoin_key, v.hotcoin_secret, None),
+            ExchangeId::Hyperliquid => (v.hyperliquid_key, v.hyperliquid_secret, None),
         };
         k.map(|api_key| crate::catalog::sync::VenueSyncCredentials {
             api_key,
@@ -993,6 +1007,8 @@ impl ArbitrageEngine {
                 (180_000i64, dec!(4.0))
             } else if rk.starts_with("quant_breakout:") || rk.starts_with("quant_ml:") {
                 (60_000i64, dec!(3.5))
+            } else if rk.starts_with("quant_hl_cascade:") {
+                (45_000i64, dec!(3.0))
             } else if rk.starts_with("quant_obi:") {
                 (20_000i64, dec!(2.5))
             } else if opp.strategy == StrategyKind::FundingRate {
@@ -1777,10 +1793,16 @@ impl ArbitrageEngine {
                 }
 
                 let apr_opt = opp.annualized_yield_pct.unwrap_or(Decimal::ZERO);
-                let f_hours = self
-                    .catalog
-                    .get(opp.legs[0].exchange, &primary_sym, InstrumentType::Perp)
-                    .map(|s| s.funding_interval_hours)
+                let f_hours = opp
+                    .legs
+                    .iter()
+                    .filter(|l| l.instrument == InstrumentType::Perp)
+                    .filter_map(|l| {
+                        self.catalog
+                            .get(l.exchange, &primary_sym, InstrumentType::Perp)
+                            .map(|s| s.funding_interval_hours)
+                    })
+                    .min()
                     .unwrap_or(8);
 
                 let report = self.coordinator.execute_opportunity(&opp).await;
@@ -2151,6 +2173,10 @@ impl ArbitrageEngine {
                 self.portfolio.replace_exchange_spot_balances(ex, merged);
             }
         }
+        self.treasury
+            .hlp_vault
+            .refresh_remote_telemetry(&self.account_registry)
+            .await;
         self.publish_rcu_snapshot();
     }
 
@@ -2575,7 +2601,11 @@ impl ArbitrageEngine {
             .iter()
             .filter(|n| n.status == crate::types::WorkerNodeStatus::Online)
         {
-            for ex in [ExchangeId::Astralx, ExchangeId::Hotcoin] {
+            for ex in [
+                ExchangeId::Astralx,
+                ExchangeId::Hotcoin,
+                ExchangeId::Hyperliquid,
+            ] {
                 if active_exchanges.contains(&ex)
                     && !node.venue_latencies.iter().any(|p| p.exchange == ex)
                 {

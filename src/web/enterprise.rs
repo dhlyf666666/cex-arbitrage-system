@@ -645,6 +645,7 @@ fn parse_catalog_filter(params: &CatalogQueryParams, default_limit: usize) -> Ca
             "bybit" => Some(ExchangeId::Bybit),
             "astralx" => Some(ExchangeId::Astralx),
             "hotcoin" => Some(ExchangeId::Hotcoin),
+            "hyperliquid" => Some(ExchangeId::Hyperliquid),
             _ => None,
         });
     let inst = params
@@ -1609,6 +1610,97 @@ pub async fn reconcile_treasury_ledger(
         .treasury
         .reconcile_ledger(&engine.portfolio, &engine.store);
     Json(json!({ "ok": true, "reconciliation": report })).into_response()
+}
+
+/// 查询当前 Hyperliquid 官方 HLP 做市金库的实时 APR、TVL、锁仓倒计时与划转记录。
+pub async fn get_hlp_vault(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    if let Err(err) = resolve_request_session(&headers, &engine) {
+        return err.into_response();
+    }
+    Json(json!({
+        "ok": true,
+        "hlp_vault": engine.treasury.hlp_vault.snapshot(),
+    }))
+    .into_response()
+}
+
+/// 手动触发一次 Hyperliquid `/info` HLP 金库公开收益率与钱包份额同步。
+pub async fn refresh_hlp_vault(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    if let Err(err) = require_mutation_session(&headers, &engine) {
+        return err.into_response();
+    }
+    engine
+        .treasury
+        .hlp_vault
+        .refresh_remote_telemetry(&engine.account_registry)
+        .await;
+    engine.publish_rcu_snapshot();
+    Json(json!({
+        "ok": true,
+        "hlp_vault": engine.treasury.hlp_vault.snapshot(),
+        "treasury": engine.treasury.snapshot(&engine.portfolio, &engine.store),
+    }))
+    .into_response()
+}
+
+/// 执行带 4 天（96 小时）锁定期确认保护的人工 HLP 金库 USDC 存入或赎回。
+pub async fn transfer_hlp_vault(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<crate::treasury::hlp_vault::HlpVaultTransferRequest>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let is_deposit = req.is_deposit;
+    match engine
+        .treasury
+        .hlp_vault
+        .execute_manual_transfer(req, &engine.account_registry, &engine.portfolio, now_ms)
+        .await
+    {
+        Ok(rec) => {
+            let nav_dd = engine.evaluate_protected_nav_drawdown_usd();
+            engine.audit_store.record(
+                sess.username,
+                "treasury",
+                if is_deposit {
+                    "hlp_vault_deposit"
+                } else {
+                    "hlp_vault_withdraw"
+                },
+                format!(
+                    "HLP Vault {} {} USDC ({}, Protected NAV DD=${})",
+                    if is_deposit { "Deposit" } else { "Withdraw" },
+                    rec.amount_usdc,
+                    rec.execution_mode,
+                    nav_dd
+                ),
+                engine.config_mgr.version(),
+            );
+            engine.publish_rcu_snapshot();
+            Json(json!({
+                "ok": true,
+                "record": rec,
+                "hlp_vault": engine.treasury.hlp_vault.snapshot(),
+                "treasury": engine.treasury.snapshot(&engine.portfolio, &engine.store),
+            }))
+            .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 // --- 7. OMS Dust Sweeper & PnL Waterfall ---

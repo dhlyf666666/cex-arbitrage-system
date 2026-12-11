@@ -140,6 +140,7 @@ impl StrategyAssignmentLease {
                     !rk.starts_with("maker_taker:")
                         && !rk.starts_with("perp_spatial:")
                         && !rk.starts_with("basis_mr:")
+                        && !rk.starts_with("quant_")
                 }
                 "spatial_maker_taker" => {
                     rk.starts_with("maker_taker:") || rk.starts_with("spatial:")
@@ -147,8 +148,12 @@ impl StrategyAssignmentLease {
                 "perp_spatial_taker" => rk.starts_with("perp_spatial:"),
                 "perp_basis_mean_reversion" => rk.starts_with("basis_mr:"),
                 "vip_volume_rebalance_assist" => {
-                    !rk.starts_with("maker_taker:") && !rk.starts_with("basis_mr:")
+                    !rk.starts_with("maker_taker:")
+                        && !rk.starts_with("basis_mr:")
+                        && !rk.starts_with("quant_")
                 }
+                "quant_xs_momentum" => rk.starts_with("quant_xs:"),
+                "quant_ml_gbdt" => rk.starts_with("quant_ml:"),
                 _ => false,
             },
             StrategyKind::FundingRate => match self.archetype_key.as_str() {
@@ -161,7 +166,13 @@ impl StrategyAssignmentLease {
                 "stablecoin_bridge_fx" => rk.starts_with("stable_bridge:"),
                 _ => false,
             },
-            StrategyKind::Dislocation => self.archetype_key == "dislocation_wick_sniper",
+            StrategyKind::Dislocation => match self.archetype_key.as_str() {
+                "dislocation_wick_sniper" => !rk.starts_with("quant_"),
+                "quant_obi_reversal" => rk.starts_with("quant_obi:"),
+                "quant_vol_breakout" => rk.starts_with("quant_breakout:"),
+                "quant_hl_cascade" => rk.starts_with("quant_hl_cascade:"),
+                _ => false,
+            },
         };
         if !arch_matches {
             return false;
@@ -305,6 +316,8 @@ pub struct WorkerRuntimeConfigSync {
     #[serde(default)]
     pub hotcoin_spot_taker_bps: Decimal,
     #[serde(default)]
+    pub hyperliquid_spot_taker_bps: Decimal,
+    #[serde(default)]
     pub isolated_venues: Vec<ExchangeId>,
     #[serde(default)]
     pub wallet_overrides: Vec<AssetWalletStatus>,
@@ -330,6 +343,10 @@ pub struct WorkerRuntimeConfigSync {
     pub hotcoin_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hotcoin_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hyperliquid_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hyperliquid_secret: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

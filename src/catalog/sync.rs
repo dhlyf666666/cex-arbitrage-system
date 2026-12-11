@@ -160,6 +160,7 @@ pub async fn fetch_venue_live_catalog(
         ExchangeId::Okx => fetch_okx_catalog(http, creds).await,
         ExchangeId::Bybit => fetch_bybit_catalog(http, creds).await,
         ExchangeId::Hotcoin => fetch_hotcoin_catalog(http).await,
+        ExchangeId::Hyperliquid => fetch_hyperliquid_catalog(http).await,
         ExchangeId::Astralx => {
             fetch_astralx_catalog(creds, store, existing_specs, unlisted_keys).await
         }
@@ -1166,4 +1167,151 @@ fn make_default_astralx_spec(
         quote_deposit_enabled: true,
         quote_withdraw_enabled: true,
     }
+}
+
+/// 同步 Hyperliquid L1 公开 `meta` 全量永续合约（1 小时整点结算资金费）与 `spotMeta` 原生链上现货目录。
+async fn fetch_hyperliquid_catalog(http: &Client) -> Result<FetchedVenueCatalog> {
+    let mut specs = fetch_hyperliquid_perp_specs(http).await?;
+    if let Ok(mut spot_specs) = fetch_hyperliquid_spot_specs(http).await {
+        specs.append(&mut spot_specs);
+    }
+    let mut pub_wallets = HashMap::new();
+    pub_wallets.insert(
+        "USDC".to_string(),
+        AssetWalletStatus {
+            exchange: ExchangeId::Hyperliquid,
+            asset: "USDC".to_string(),
+            deposit_enabled: true,
+            withdraw_enabled: true,
+            open_chains: vec![
+                "Arbitrum One (Native Bridge)".to_string(),
+                "HyperEVM".to_string(),
+            ],
+        },
+    );
+    pub_wallets.insert(
+        "HYPE".to_string(),
+        AssetWalletStatus {
+            exchange: ExchangeId::Hyperliquid,
+            asset: "HYPE".to_string(),
+            deposit_enabled: true,
+            withdraw_enabled: true,
+            open_chains: vec!["HyperEVM".to_string()],
+        },
+    );
+    let wallets = merge_wallets_into_specs(ExchangeId::Hyperliquid, &mut specs, pub_wallets);
+    Ok(FetchedVenueCatalog {
+        specs,
+        wallets,
+        wallet_auth_synced: true,
+        sync_source: "hyperliquid_l1_meta+spot_meta".to_string(),
+    })
+}
+
+async fn fetch_hyperliquid_perp_specs(http: &Client) -> Result<Vec<InstrumentSpec>> {
+    let val: Value = http
+        .post("https://api.hyperliquid.xyz/info")
+        .json(&json!({ "type": "meta" }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let arr = val["universe"]
+        .as_array()
+        .context("Hyperliquid meta missing universe")?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        if item["isDelisted"].as_bool().unwrap_or(false) {
+            continue;
+        }
+        let base = item["name"].as_str().unwrap_or("").trim().to_uppercase();
+        if base.is_empty() {
+            continue;
+        }
+        let sz_dec = (item["szDecimals"].as_u64().unwrap_or(3) as u32).min(8);
+        let qty_step = Decimal::new(1, sz_dec).normalize();
+        let px_dec = 6u32.saturating_sub(sz_dec).max(1);
+        let price_tick = Decimal::new(1, px_dec).normalize();
+        out.push(InstrumentSpec {
+            exchange: ExchangeId::Hyperliquid,
+            symbol: format!("{}/USDT", base),
+            instrument: InstrumentType::Perp,
+            base_asset: base,
+            quote_asset: "USDT".to_string(),
+            price_tick,
+            qty_step,
+            min_qty: qty_step,
+            min_notional_usd: dec!(10),
+            contract_multiplier: dec!(1),
+            funding_interval_hours: 1,
+            deposit_enabled: true,
+            withdraw_enabled: true,
+            quote_deposit_enabled: true,
+            quote_withdraw_enabled: true,
+        });
+    }
+    Ok(out)
+}
+
+async fn fetch_hyperliquid_spot_specs(http: &Client) -> Result<Vec<InstrumentSpec>> {
+    let val: Value = http
+        .post("https://api.hyperliquid.xyz/info")
+        .json(&json!({ "type": "spotMeta" }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let Some(tokens) = val["tokens"].as_array() else {
+        return Ok(Vec::new());
+    };
+    let Some(universe) = val["universe"].as_array() else {
+        return Ok(Vec::new());
+    };
+    let mut token_map: HashMap<u64, (String, u32)> = HashMap::with_capacity(tokens.len());
+    for t in tokens {
+        if let (Some(idx), Some(name)) = (t["index"].as_u64(), t["name"].as_str()) {
+            let sz_d = (t["szDecimals"].as_u64().unwrap_or(2) as u32).min(8);
+            token_map.insert(idx, (name.trim().to_uppercase(), sz_d));
+        }
+    }
+    let mut out = Vec::new();
+    for pair in universe {
+        let Some(pair_tokens) = pair["tokens"].as_array() else {
+            continue;
+        };
+        if pair_tokens.len() < 2 {
+            continue;
+        };
+        let (Some(b_idx), Some(q_idx)) = (pair_tokens[0].as_u64(), pair_tokens[1].as_u64()) else {
+            continue;
+        };
+        let (Some((base, sz_dec)), Some((quote, _))) =
+            (token_map.get(&b_idx), token_map.get(&q_idx))
+        else {
+            continue;
+        };
+        let qty_step = Decimal::new(1, *sz_dec).normalize();
+        let px_dec = 8u32.saturating_sub(*sz_dec).clamp(1, 6);
+        let price_tick = Decimal::new(1, px_dec).normalize();
+        out.push(InstrumentSpec {
+            exchange: ExchangeId::Hyperliquid,
+            symbol: format!("{}/{}", base, quote),
+            instrument: InstrumentType::Spot,
+            base_asset: base.clone(),
+            quote_asset: quote.clone(),
+            price_tick,
+            qty_step,
+            min_qty: qty_step,
+            min_notional_usd: dec!(10),
+            contract_multiplier: dec!(1),
+            funding_interval_hours: 1,
+            deposit_enabled: true,
+            withdraw_enabled: true,
+            quote_deposit_enabled: true,
+            quote_withdraw_enabled: true,
+        });
+    }
+    Ok(out)
 }

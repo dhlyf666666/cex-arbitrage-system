@@ -343,7 +343,7 @@ pub async fn update_exchanges_config(
     }
 
     let summary = format!(
-        "Updated gateways & modes: exec={:?}, feed={:?}, symbols={}, binance={}, okx={}, bybit={}, astralx={}, hotcoin={}",
+        "Updated gateways & modes: exec={:?}, feed={:?}, symbols={}, binance={}, okx={}, bybit={}, astralx={}, hotcoin={}, hyperliquid={}",
         payload.execution_mode,
         payload.feed_mode,
         cleaned_symbols.len(),
@@ -351,7 +351,8 @@ pub async fn update_exchanges_config(
         payload.exchanges.okx.enabled,
         payload.exchanges.bybit.enabled,
         payload.exchanges.astralx.enabled,
-        payload.exchanges.hotcoin.enabled
+        payload.exchanges.hotcoin.enabled,
+        payload.exchanges.hyperliquid.enabled
     );
 
     match engine
@@ -876,12 +877,13 @@ pub async fn update_credentials(
         format!("Cleared API credentials for {}", ex)
     } else {
         format!(
-            "Updated exchange API credentials (configured: binance={}, okx={}, bybit={}, astralx={}, hotcoin={})",
+            "Updated exchange API credentials (configured: binance={}, okx={}, bybit={}, astralx={}, hotcoin={}, hyperliquid={})",
             status.binance_configured,
             status.okx_configured,
             status.bybit_configured,
             status.astralx_configured,
-            status.hotcoin_configured
+            status.hotcoin_configured,
+            status.hyperliquid_configured
         )
     };
 

@@ -4779,12 +4779,12 @@ async fn test_nine_algorithm_leaderboard_hydration_and_observation_matrix_deploy
         }
 
         let stats = engine.algorithm_opportunity_stats();
-        assert_eq!(stats.len(), 13);
+        assert_eq!(stats.len(), 14);
         assert_eq!(stats[0].algorithm_key, "cross_funding");
         assert_eq!(stats[0].opportunities_count, 2);
         assert_eq!(stats[0].avg_net_edge_bps, dec!(16.50));
 
-        // Deploy 13-algorithm (9 Arbitrage + 3 Rule Quant + 1 Auto-GBDT) ShadowPaper observation matrix via Admin HTTP API
+        // Deploy 14-algorithm (9 Arbitrage + 4 Rule Quant + 1 Auto-GBDT) ShadowPaper observation matrix via Admin HTTP API
         let app = build_router(engine.clone());
         let admin_auth = login_bearer(&app, "/api/auth/login", "admin", "admin123").await;
         let dep_res = app
@@ -4809,8 +4809,8 @@ async fn test_nine_algorithm_leaderboard_hydration_and_observation_matrix_deploy
             .unwrap();
         assert_eq!(
             deployed_ids.len(),
-            13,
-            "All 13 non-VIP arbitrage, rule-quant & auto-GBDT algorithms must be deployed in ShadowPaper stage"
+            14,
+            "All 14 non-VIP arbitrage, rule-quant (incl. Hyperliquid cascade) & auto-GBDT algorithms must be deployed in ShadowPaper stage"
         );
     }
 
@@ -4820,7 +4820,7 @@ async fn test_nine_algorithm_leaderboard_hydration_and_observation_matrix_deploy
         let cfg_mgr2 = ConfigManager::new(cfg, Some(&tmp_dir));
         let engine2 = ArbitrageEngine::try_new_with_persistence(cfg_mgr2, Some(&tmp_dir)).unwrap();
         let snap2 = engine2.dashboard_snapshot();
-        assert_eq!(snap2.algorithm_stats.len(), 13);
+        assert_eq!(snap2.algorithm_stats.len(), 14);
         assert_eq!(snap2.algorithm_stats[0].algorithm_key, "cross_funding");
         assert_eq!(snap2.algorithm_stats[0].opportunities_count, 2);
         assert_eq!(snap2.stats.opportunities_detected, 5);
@@ -5362,4 +5362,393 @@ fn test_concurrent_dashboard_snapshot_and_telemetry_write_never_deadlocks() {
     }
     runner.join().unwrap();
     assert!(engine.dashboard_snapshot().stats.opportunities_detected > 0);
+}
+
+#[test]
+fn test_hyperliquid_eip712_phantom_agent_order_and_vault_signing() {
+    use cex_arbitrage_system::execution::hyperliquid_signer::{
+        format_hl_wire_decimal, HyperliquidEip712Signer, HyperliquidOrderWire,
+    };
+    use cex_arbitrage_system::treasury::hlp_vault::HLP_OFFICIAL_VAULT_ADDRESS;
+
+    let known_priv = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+    let signer = HyperliquidEip712Signer::from_private_key_hex(known_priv).expect("valid key");
+    assert_eq!(
+        signer.address_hex(),
+        "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"
+    );
+    assert_eq!(format_hl_wire_decimal(dec!(95120.5000)), "95120.5");
+
+    let order_wire = HyperliquidOrderWire {
+        asset_id: 0,
+        is_buy: true,
+        limit_px: format_hl_wire_decimal(dec!(95000.0)),
+        sz: format_hl_wire_decimal(dec!(0.0500)),
+        reduce_only: false,
+        tif: "Alo",
+        cloid_hex: None,
+    };
+    let signed_order = signer
+        .sign_order_action(&order_wire, 1_735_000_000_000, None, true)
+        .expect("order signed");
+    assert!(matches!(signed_order.signature.v, 27 | 28));
+    assert_eq!(signed_order.signature.r.len(), 66);
+    assert_eq!(signed_order.signature.s.len(), 66);
+    assert_eq!(signed_order.action["type"], "order");
+    assert_eq!(
+        signed_order.action["orders"][0]["t"]["limit"]["tif"],
+        "Alo"
+    );
+
+    let signed_vault = signer
+        .sign_vault_transfer_action(
+            HLP_OFFICIAL_VAULT_ADDRESS,
+            true,
+            500_000_000,
+            1_735_000_000_100,
+            true,
+        )
+        .expect("vault transfer signed");
+    assert_eq!(signed_vault.action["type"], "vaultTransfer");
+    assert_eq!(signed_vault.action["isDeposit"], true);
+    assert_eq!(signed_vault.action["usd"], 500_000_000u64);
+}
+
+#[test]
+fn test_hyperliquid_usdc_usdt_fx_normalization_and_1h_funding_carry() {
+    use cex_arbitrage_system::strategy::funding::FundingRateStrategy;
+    use cex_arbitrage_system::strategy::spatial::SpatialArbitrageStrategy;
+
+    let store = MarketStore::new();
+    let now = Utc::now().timestamp_millis();
+    let mut cfg = SystemConfig::paper_sandbox_default();
+    cfg.exchanges.binance.enabled = true;
+    cfg.exchanges.hyperliquid.enabled = true;
+    cfg.exchanges.okx.enabled = false;
+    cfg.exchanges.bybit.enabled = false;
+    cfg.exchanges.astralx.enabled = false;
+    cfg.exchanges.hotcoin.enabled = false;
+
+    // 1. USDC trades at a +14 bps premium (1.0014 USDT).
+    //    Hyperliquid BTC Perp ask = 99,900 USDC (= 100,039.86 USDT) > Binance Perp bid = 100,000 USDT.
+    //    Without FX normalization, 99,900 < 100,000 looks like a +10 bps arb; WITH normalization it MUST NOT fire!
+    store.update_book(make_book(
+        ExchangeId::Binance,
+        "USDC/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(1.0013), dec!(500000))],
+        vec![(dec!(1.0015), dec!(500000))],
+        now,
+    ));
+    store.update_book(make_book(
+        ExchangeId::Hyperliquid,
+        "BTC/USDT",
+        InstrumentType::Perp,
+        vec![(dec!(99895), dec!(2))],
+        vec![(dec!(99900), dec!(2))],
+        now,
+    ));
+    store.update_book(make_book(
+        ExchangeId::Binance,
+        "BTC/USDT",
+        InstrumentType::Perp,
+        vec![(dec!(100000), dec!(2))],
+        vec![(dec!(100005), dec!(2))],
+        now,
+    ));
+
+    let false_opps = SpatialArbitrageStrategy::evaluate_with_config(
+        &cfg.strategies.spatial,
+        &store,
+        &cfg.exchanges,
+        None,
+        now,
+    );
+    assert!(
+        !false_opps.iter().any(|o| o.legs[0].exchange == ExchangeId::Hyperliquid),
+        "USDC/USDT premium must block illusory Buy-Hyperliquid / Sell-Binance signals"
+    );
+
+    // 2. Genuine lag on Hyperliquid Perp at 99,680 USDC (= 99,819.55 USDT vs Binance 100,000 USDT => +18 bps gross).
+    //    Signal fires AND leg 0 expected_price preserves native Hyperliquid USDC book price (~99,680)!
+    store.update_book(make_book(
+        ExchangeId::Hyperliquid,
+        "BTC/USDT",
+        InstrumentType::Perp,
+        vec![(dec!(99675), dec!(2))],
+        vec![(dec!(99680), dec!(2))],
+        now,
+    ));
+    let real_opps = SpatialArbitrageStrategy::evaluate_with_config(
+        &cfg.strategies.spatial,
+        &store,
+        &cfg.exchanges,
+        None,
+        now,
+    );
+    let hl_perp_opp = real_opps
+        .iter()
+        .find(|o| o.route_key == "perp_spatial:BTC/USDT:hyperliquid:binance")
+        .expect("genuine FX-adjusted Hyperliquid -> Binance Perp spatial arb must fire");
+    assert_eq!(hl_perp_opp.legs[0].expected_price, dec!(99680));
+
+    // 3. CEX <-> Hyperliquid 1h hourly funding rate differential carry
+    store.update_book(make_book(
+        ExchangeId::Hyperliquid,
+        "BTC/USDT",
+        InstrumentType::Perp,
+        vec![(dec!(99860), dec!(2))],
+        vec![(dec!(99865), dec!(2))],
+        now,
+    ));
+    store.update_funding(cex_arbitrage_system::types::FundingRateTick {
+        exchange: ExchangeId::Binance,
+        symbol: "BTC/USDT".to_string(),
+        funding_rate: dec!(0.0001),
+        mark_price: dec!(100000),
+        index_price: dec!(100000),
+        next_funding_time_ms: now + 14_400_000,
+        timestamp_ms: now,
+        source: FeedSource::LiveWs,
+    });
+    store.update_funding(cex_arbitrage_system::types::FundingRateTick {
+        exchange: ExchangeId::Hyperliquid,
+        symbol: "BTC/USDT".to_string(),
+        funding_rate: dec!(0.0008), // 1 bps/hour * 8 = 8 bps per 8h equivalent (~87.6% APR)
+        mark_price: dec!(99862),
+        index_price: dec!(99860),
+        next_funding_time_ms: now + 1_800_000,
+        timestamp_ms: now,
+        source: FeedSource::LiveWs,
+    });
+    let fund_opps = FundingRateStrategy::evaluate_with_config(
+        &cfg.strategies.funding,
+        &store,
+        &cfg.exchanges,
+        now,
+    );
+    let carry_opp = fund_opps
+        .iter()
+        .find(|o| o.route_key == "cross_funding:BTC/USDT:binance:hyperliquid")
+        .expect("1h Hyperliquid funding carry opportunity must fire");
+    assert!(carry_opp.summary.contains("[1h Hourly Carry]"));
+}
+
+#[test]
+fn test_hyperliquid_onchain_liquidation_cascade_and_paxg_cross_asset_snipe() {
+    use cex_arbitrage_system::engine::classify_opportunity_algorithm_key;
+    use cex_arbitrage_system::quant::strategy::QuantAlphaEngine;
+    use cex_arbitrage_system::strategy::dislocation::DislocationWickSniperStrategy;
+    use cex_arbitrage_system::types::OnchainPerpTelemetry;
+
+    let store = MarketStore::new();
+    let mut cfg = SystemConfig::paper_sandbox_default();
+    cfg.exchanges.binance.enabled = true;
+    cfg.exchanges.okx.enabled = true;
+    cfg.exchanges.hyperliquid.enabled = true;
+    let base_ts = Utc::now().timestamp_millis() - 120_000;
+
+    // 1. Warm 5 bars (t0..t4, 15s step) with steady OI=10,000 ETH, then t5 crashes -32 bps with -1.4% OI liquidation flush
+    //    and strong bid-side absorption (bid qty 80 vs ask qty 20 => OBI10 = +0.60)
+    let quant = QuantAlphaEngine::new();
+    let syms = vec!["ETH/USDT".to_string()];
+    for step in 0..5 {
+        let ts = base_ts + step * 15_000;
+        store.update_book(make_book(
+            ExchangeId::Hyperliquid,
+            "ETH/USDT",
+            InstrumentType::Perp,
+            vec![(dec!(3400), dec!(30))],
+            vec![(dec!(3400.5), dec!(30))],
+            ts,
+        ));
+        store.update_onchain_telemetry(OnchainPerpTelemetry {
+            exchange: ExchangeId::Hyperliquid,
+            symbol: "ETH/USDT".to_string(),
+            open_interest_base: dec!(10000),
+            day_notional_volume_usd: dec!(120000000),
+            oracle_price: dec!(3400),
+            mark_price: dec!(3400.2),
+            oracle_premium_bps: dec!(0.6),
+            impact_bid_price: dec!(3400),
+            impact_ask_price: dec!(3400.5),
+            hourly_funding_bps: dec!(0.15),
+            funding_interval_hours: 1,
+            timestamp_ms: ts,
+        });
+        let _ = quant.poll_cycle(&syms, &store, &cfg.exchanges, ts);
+    }
+
+    let crash_ts = base_ts + 5 * 15_000;
+    store.update_book(make_book(
+        ExchangeId::Hyperliquid,
+        "ETH/USDT",
+        InstrumentType::Perp,
+        vec![(dec!(3388.5), dec!(90))],
+        vec![(dec!(3389.0), dec!(15))],
+        crash_ts,
+    ));
+    store.update_onchain_telemetry(OnchainPerpTelemetry {
+        exchange: ExchangeId::Hyperliquid,
+        symbol: "ETH/USDT".to_string(),
+        open_interest_base: dec!(9840), // -1.6% OI forced liquidation flush in 1m!
+        day_notional_volume_usd: dec!(125000000),
+        oracle_price: dec!(3392),
+        mark_price: dec!(3388.8),
+        oracle_premium_bps: dec!(-9.4),
+        impact_bid_price: dec!(3388.5),
+        impact_ask_price: dec!(3389.0),
+        hourly_funding_bps: dec!(-0.2),
+        funding_interval_hours: 1,
+        timestamp_ms: crash_ts,
+    });
+    let (_, signals) = quant
+        .poll_cycle(&syms, &store, &cfg.exchanges, crash_ts)
+        .expect("quant poll cycle");
+    let cascade_opp = signals
+        .iter()
+        .find(|o| o.route_key.starts_with("quant_hl_cascade:"))
+        .expect("Hyperliquid on-chain OI flush + bid absorption must emit quant_hl_cascade signal");
+    assert_eq!(
+        classify_opportunity_algorithm_key(cascade_opp),
+        "quant_hl_cascade"
+    );
+    assert_eq!(cascade_opp.legs[0].exchange, ExchangeId::Hyperliquid);
+
+    // 2. Way ④A: 24/7 Gold (PAXG/USDT) Perp flash-wick on Hyperliquid vs Binance + OKX consensus
+    let now = Utc::now().timestamp_millis();
+    store.update_book(make_book(
+        ExchangeId::Binance,
+        "PAXG/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(2684.5), dec!(40))],
+        vec![(dec!(2685.5), dec!(40))],
+        now,
+    ));
+    store.update_book(make_book(
+        ExchangeId::Binance,
+        "PAXG/USDT",
+        InstrumentType::Perp,
+        vec![(dec!(2685.0), dec!(40))],
+        vec![(dec!(2686.0), dec!(40))],
+        now,
+    ));
+    store.update_book(make_book(
+        ExchangeId::Okx,
+        "PAXG/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(2684.8), dec!(40))],
+        vec![(dec!(2685.8), dec!(40))],
+        now,
+    ));
+    store.update_book(make_book(
+        ExchangeId::Hyperliquid,
+        "PAXG/USDT",
+        InstrumentType::Perp,
+        vec![(dec!(2629.0), dec!(30))],
+        vec![(dec!(2630.0), dec!(30))], // -206 bps Perp wick on Hyperliquid!
+        now,
+    ));
+    let paxg_wicks = DislocationWickSniperStrategy::evaluate_for_symbols(
+        &cfg.strategies.dislocation,
+        &["PAXG/USDT".to_string()],
+        &store,
+        &cfg.exchanges,
+        None,
+        now,
+    );
+    let paxg_opp = paxg_wicks
+        .iter()
+        .find(|o| o.route_key == "dislocation:PAXG/USDT:buy-hyperliquid->hedge-binance")
+        .expect("PAXG/USDT Perp wick on Hyperliquid must be sniped and hedged on Binance");
+    assert_eq!(paxg_opp.legs[0].instrument, InstrumentType::Perp);
+    assert_eq!(paxg_opp.legs[1].instrument, InstrumentType::Perp);
+}
+
+#[tokio::test]
+async fn test_hlp_vault_four_day_lockup_guard_and_protected_nav() {
+    use cex_arbitrage_system::treasury::hlp_vault::{HlpVaultTransferRequest, HLP_LOCKUP_MS};
+
+    let engine = ArbitrageEngine::new(SystemConfig::paper_sandbox_default());
+    let t0 = Utc::now().timestamp_millis();
+    let _ = engine.evaluate_protected_nav_drawdown_usd();
+
+    // 1. Deposit without explicit 4-day lockup confirmation MUST be rejected
+    let unconfirmed = engine
+        .treasury
+        .hlp_vault
+        .execute_manual_transfer(
+            HlpVaultTransferRequest {
+                is_deposit: true,
+                amount_usdc: dec!(1000),
+                confirm_four_day_lockup: false,
+            },
+            &engine.account_registry,
+            &engine.portfolio,
+            t0,
+        )
+        .await;
+    assert!(unconfirmed.is_err());
+
+    // 2. Confirmed deposit succeeds and preserves 100% Protected NAV (zero false drawdown!)
+    let dep = engine
+        .treasury
+        .hlp_vault
+        .execute_manual_transfer(
+            HlpVaultTransferRequest {
+                is_deposit: true,
+                amount_usdc: dec!(2500),
+                confirm_four_day_lockup: true,
+            },
+            &engine.account_registry,
+            &engine.portfolio,
+            t0,
+        )
+        .await
+        .expect("confirmed HLP deposit");
+    assert_eq!(dep.amount_usdc, dec!(2500));
+    assert_eq!(engine.evaluate_protected_nav_drawdown_usd(), Decimal::ZERO);
+
+    // 3. Premature redemption at +48h (< 96h) MUST be blocked by 4-day lockup guard
+    let early_withdraw = engine
+        .treasury
+        .hlp_vault
+        .execute_manual_transfer(
+            HlpVaultTransferRequest {
+                is_deposit: false,
+                amount_usdc: dec!(1000),
+                confirm_four_day_lockup: false,
+            },
+            &engine.account_registry,
+            &engine.portfolio,
+            t0 + 48 * 3_600_000,
+        )
+        .await;
+    assert!(early_withdraw.is_err());
+
+    // 4. Redemption after 96h lockup expires succeeds cleanly
+    let matured_withdraw = engine
+        .treasury
+        .hlp_vault
+        .execute_manual_transfer(
+            HlpVaultTransferRequest {
+                is_deposit: false,
+                amount_usdc: dec!(2500),
+                confirm_four_day_lockup: false,
+            },
+            &engine.account_registry,
+            &engine.portfolio,
+            t0 + HLP_LOCKUP_MS + 60_000,
+        )
+        .await
+        .expect("matured HLP withdrawal after 96h");
+    assert!(!matured_withdraw.is_deposit);
+    assert_eq!(
+        engine
+            .treasury
+            .hlp_vault
+            .snapshot_at(t0 + HLP_LOCKUP_MS + 60_000)
+            .deposited_equity_usdc,
+        Decimal::ZERO
+    );
 }

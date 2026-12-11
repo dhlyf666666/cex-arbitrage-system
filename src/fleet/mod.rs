@@ -298,6 +298,7 @@ impl ClusterFleetCoordinator {
             | StrategyArchetype::QuantMicroObiReversal
             | StrategyArchetype::QuantVolatilityBreakout
             | StrategyArchetype::QuantSelfEvolvingMl => ExchangeId::Binance,
+            StrategyArchetype::QuantOnchainLiquidationCascade => ExchangeId::Hyperliquid,
         }
     }
 
@@ -682,6 +683,7 @@ impl ClusterFleetCoordinator {
             ExchangeId::Bybit => (v.bybit_key, v.bybit_secret, None),
             ExchangeId::Astralx => (v.astralx_key, v.astralx_secret, None),
             ExchangeId::Hotcoin => (v.hotcoin_key, v.hotcoin_secret, None),
+            ExchangeId::Hyperliquid => (v.hyperliquid_key, v.hyperliquid_secret, None),
         }
     }
 
@@ -689,7 +691,7 @@ impl ClusterFleetCoordinator {
     fn worker_supports_exchange(node: &WorkerNodeInfo, ex: ExchangeId) -> bool {
         match ex {
             ExchangeId::Binance | ExchangeId::Okx | ExchangeId::Bybit => true,
-            ExchangeId::Astralx | ExchangeId::Hotcoin => {
+            ExchangeId::Astralx | ExchangeId::Hotcoin | ExchangeId::Hyperliquid => {
                 node.venue_latencies.iter().any(|p| p.exchange == ex)
             }
         }
@@ -796,6 +798,12 @@ impl ClusterFleetCoordinator {
             &leased_live_exchanges,
             engine,
         );
+        let (hyperliquid_key, hyperliquid_secret, _) = self.resolve_scoped_creds(
+            ExchangeId::Hyperliquid,
+            &leased_feed_exchanges,
+            &leased_live_exchanges,
+            engine,
+        );
 
         let all_insts = engine.rule_engine.list_instances();
         let enable_maker_taker = all_insts
@@ -844,6 +852,7 @@ impl ClusterFleetCoordinator {
             bybit_spot_taker_bps: cfg.exchanges.bybit.taker_fee_bps,
             astralx_spot_taker_bps: cfg.exchanges.astralx.taker_fee_bps,
             hotcoin_spot_taker_bps: cfg.exchanges.hotcoin.taker_fee_bps,
+            hyperliquid_spot_taker_bps: cfg.exchanges.hyperliquid.taker_fee_bps,
             isolated_venues,
             wallet_overrides: engine.catalog.list_non_default_wallets(),
             binance_key,
@@ -857,6 +866,8 @@ impl ClusterFleetCoordinator {
             astralx_secret,
             hotcoin_key,
             hotcoin_secret,
+            hyperliquid_key,
+            hyperliquid_secret,
         };
 
         Ok(WorkerCommandSyncResponse {
@@ -1132,10 +1143,22 @@ impl ClusterFleetCoordinator {
 
             if exec.status == ExecutionStatus::Filled && exec.strategy == StrategyKind::FundingRate
             {
+                let f_hours = exec
+                    .leg_results
+                    .iter()
+                    .filter(|l| l.instrument == crate::types::InstrumentType::Perp)
+                    .filter_map(|l| {
+                        engine
+                            .catalog
+                            .get(l.exchange, &l.symbol, crate::types::InstrumentType::Perp)
+                            .map(|s| s.funding_interval_hours)
+                    })
+                    .min()
+                    .unwrap_or(8);
                 engine.position_mgr.record_funding_entry_with_interval(
                     &exec,
                     sys_cfg.strategies.funding.min_annualized_yield_pct,
-                    8,
+                    f_hours,
                 );
             }
 
@@ -1173,6 +1196,7 @@ impl ClusterFleetCoordinator {
                             StrategyArchetype::DislocationWickSniper
                                 | StrategyArchetype::QuantMicroObiReversal
                                 | StrategyArchetype::QuantVolatilityBreakout
+                                | StrategyArchetype::QuantOnchainLiquidationCascade
                         ),
                     }
             }) {

@@ -149,6 +149,8 @@ pub enum StrategyArchetype {
     QuantVolatilityBreakout,
     /// Pure-Rust self-evolving Histogram GBDT ML model gated by Purged Walk-Forward OOS net return
     QuantSelfEvolvingMl,
+    /// Hyperliquid on-chain transparent Open Interest flush + 1h funding crowding cascade reversal
+    QuantOnchainLiquidationCascade,
 }
 
 impl StrategyArchetype {
@@ -188,6 +190,7 @@ impl StrategyArchetype {
             Self::QuantMicroObiReversal => "quant_obi_reversal",
             Self::QuantVolatilityBreakout => "quant_vol_breakout",
             Self::QuantSelfEvolvingMl => "quant_ml_gbdt",
+            Self::QuantOnchainLiquidationCascade => "quant_hl_cascade",
         }
     }
 }
@@ -197,7 +200,7 @@ fn exchange_anchor_rank(ex: ExchangeId) -> u8 {
         ExchangeId::Binance => 0,
         ExchangeId::Okx => 1,
         ExchangeId::Bybit => 2,
-        ExchangeId::Astralx | ExchangeId::Hotcoin => 3,
+        ExchangeId::Astralx | ExchangeId::Hotcoin | ExchangeId::Hyperliquid => 3,
     }
 }
 
@@ -258,6 +261,8 @@ impl StrategyInstance {
             Some(ExchangeId::Astralx)
         } else if lower.starts_with("hot") || lower.contains("hotcoin") {
             Some(ExchangeId::Hotcoin)
+        } else if lower.starts_with("hl") || lower.contains("hyperliquid") {
+            Some(ExchangeId::Hyperliquid)
         } else {
             None
         }
@@ -501,6 +506,9 @@ impl StrategyInstance {
                 StrategyArchetype::DislocationWickSniper => !rk.starts_with("quant_"),
                 StrategyArchetype::QuantMicroObiReversal => rk.starts_with("quant_obi:"),
                 StrategyArchetype::QuantVolatilityBreakout => rk.starts_with("quant_breakout:"),
+                StrategyArchetype::QuantOnchainLiquidationCascade => {
+                    rk.starts_with("quant_hl_cascade:")
+                }
                 _ => false,
             },
         };
@@ -1253,6 +1261,18 @@ impl RuleAndInstanceEngine {
                 default_notional_usd: dec!(1000),
                 risk_profile: "AUTO_ML_OOS_GATED".to_string(),
             },
+            StrategyPresetTemplate {
+                template_id: "tpl-quant-hl-cascade".to_string(),
+                title_zh: "Hyperliquid 链上强平瀑布与 1h 拥挤反转模板".to_string(),
+                title_en: "Hyperliquid On-Chain Liquidation Cascade & Squeeze".to_string(),
+                description_zh: "实时监测 Hyperliquid 链上透明持仓量（OI）1 分钟骤降洗盘与 1 小时极端资金费拥挤踩踏，结合盘口吸收捕捉强平瀑布反转。".to_string(),
+                description_en: "Monitors Hyperliquid on-chain Open Interest flushes and 1-hour extreme funding crowding to snipe liquidation cascade reversals.".to_string(),
+                archetype: StrategyArchetype::QuantOnchainLiquidationCascade,
+                recommended_depth: DepthTier::L2Top20,
+                min_net_spread_bps: dec!(6.0),
+                default_notional_usd: dec!(1000),
+                risk_profile: "ONCHAIN_CASCADE_ALPHA".to_string(),
+            },
         ]
     }
 
@@ -1512,9 +1532,8 @@ impl RuleAndInstanceEngine {
                 "quant_xs_momentum"
                 | "quant_obi_reversal"
                 | "quant_vol_breakout"
-                | "quant_ml_gbdt" => {
-                    (!perp_ex.is_empty(), perp_ex)
-                }
+                | "quant_ml_gbdt"
+                | "quant_hl_cascade" => (!perp_ex.is_empty(), perp_ex),
                 "auto_graph_triangular" | "stablecoin_bridge_fx" => (!spot_ex.is_empty(), spot_ex),
                 "derivatives_funding_lifecycle" => {
                     let both: Vec<ExchangeId> = spot_ex
@@ -1524,14 +1543,13 @@ impl RuleAndInstanceEngine {
                     (!both.is_empty(), both)
                 }
                 "dislocation_wick_sniper" => {
-                    let ok = !spot_ex.is_empty() && !perp_ex.is_empty();
                     let mut merged = spot_ex;
                     for ex in perp_ex {
                         if !merged.contains(&ex) {
                             merged.push(ex);
                         }
                     }
-                    (ok, merged)
+                    (merged.len() >= 2, merged)
                 }
                 _ => (!spot_ex.is_empty(), spot_ex),
             };
@@ -1636,6 +1654,8 @@ impl RuleAndInstanceEngine {
             "BTC/USDT",
             "ETH/USDT",
             "SOL/USDT",
+            "HYPE/USDT",
+            "PAXG/USDT",
             "BNB/USDT",
             "XRP/USDT",
             "DOGE/USDT",
@@ -1660,7 +1680,7 @@ impl RuleAndInstanceEngine {
         ];
 
         let recommended = catalog.recommend_multi_venue_active_pairs(2, max_usdt_pairs);
-        let target_syms: Vec<String> = if recommended.len() >= 6 {
+        let mut target_syms: Vec<String> = if recommended.len() >= 6 {
             recommended.into_iter().map(|r| r.symbol).collect()
         } else {
             FALLBACK_USDT_PAIRS
@@ -1669,6 +1689,11 @@ impl RuleAndInstanceEngine {
                 .map(|s| (*s).to_string())
                 .collect()
         };
+        for cross_asset in ["PAXG/USDT", "HYPE/USDT"] {
+            if !target_syms.iter().any(|s| s == cross_asset) {
+                target_syms.push(cross_asset.to_string());
+            }
+        }
 
         let mut activated = Vec::with_capacity(target_syms.len());
         for sym in target_syms {
@@ -1897,6 +1922,14 @@ impl RuleAndInstanceEngine {
                 id: "obs-quant-ml-gbdt",
                 name: "观测-量化机器学习自进化 GBDT",
                 archetype: StrategyArchetype::QuantSelfEvolvingMl,
+                symbols: usdt_symbols,
+                min_bps: dec!(6.0),
+                notional_usd: dec!(1000),
+            },
+            ObservationSeedSpec {
+                id: "obs-quant-hl-cascade",
+                name: "观测-Hyperliquid 链上强平瀑布反转",
+                archetype: StrategyArchetype::QuantOnchainLiquidationCascade,
                 symbols: usdt_symbols,
                 min_bps: dec!(6.0),
                 notional_usd: dec!(1000),

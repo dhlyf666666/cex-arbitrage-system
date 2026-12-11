@@ -452,6 +452,20 @@ fn default_hotcoin_endpoint() -> ExchangeEndpointConfig {
     }
 }
 
+/// 返回 Hyperliquid L1 原生链上订单簿默认网关端点与基础费率配置（永续 Maker `1.5 bps` / Taker `4.5 bps`，1 小时整点资金费结算）。
+pub fn default_hyperliquid_endpoint() -> ExchangeEndpointConfig {
+    ExchangeEndpointConfig {
+        enabled: true,
+        spot_ws_url: "wss://api.hyperliquid.xyz/ws".to_string(),
+        perp_ws_url: "wss://api.hyperliquid.xyz/ws".to_string(),
+        spot_rest_url: "https://api.hyperliquid.xyz".to_string(),
+        perp_rest_url: "https://api.hyperliquid.xyz".to_string(),
+        maker_fee_bps: dec!(1.5),
+        taker_fee_bps: dec!(7.0),
+        perp_taker_fee_bps: dec!(4.5),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExchangesConfig {
     pub binance: ExchangeEndpointConfig,
@@ -461,6 +475,8 @@ pub struct ExchangesConfig {
     pub astralx: ExchangeEndpointConfig,
     #[serde(default = "default_hotcoin_endpoint")]
     pub hotcoin: ExchangeEndpointConfig,
+    #[serde(default = "default_hyperliquid_endpoint")]
+    pub hyperliquid: ExchangeEndpointConfig,
 }
 
 impl ExchangesConfig {
@@ -471,11 +487,12 @@ impl ExchangesConfig {
             ExchangeId::Bybit => &self.bybit,
             ExchangeId::Astralx => &self.astralx,
             ExchangeId::Hotcoin => &self.hotcoin,
+            ExchangeId::Hyperliquid => &self.hyperliquid,
         }
     }
 
     pub fn enabled_exchanges(&self) -> Vec<ExchangeId> {
-        let mut out = Vec::with_capacity(5);
+        let mut out = Vec::with_capacity(6);
         if self.binance.enabled {
             out.push(ExchangeId::Binance);
         }
@@ -490,6 +507,9 @@ impl ExchangesConfig {
         }
         if self.hotcoin.enabled {
             out.push(ExchangeId::Hotcoin);
+        }
+        if self.hyperliquid.enabled {
+            out.push(ExchangeId::Hyperliquid);
         }
         out
     }

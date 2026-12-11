@@ -1335,6 +1335,7 @@ impl ConfigManager {
             &cfg.exchanges.bybit,
             &cfg.exchanges.astralx,
             &cfg.exchanges.hotcoin,
+            &cfg.exchanges.hyperliquid,
         ] {
             crate::security::validate_outbound_exchange_url(&ep.spot_rest_url, false)?;
             crate::security::validate_outbound_exchange_url(&ep.perp_rest_url, false)?;

@@ -1,3 +1,5 @@
+pub mod hlp_vault;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -12,6 +14,7 @@ use uuid::Uuid;
 use crate::catalog::InstrumentCatalog;
 use crate::execution::portfolio::AccountPortfolio;
 use crate::market::store::MarketStore;
+use crate::treasury::hlp_vault::{HlpVaultManager, HlpVaultSnapshot};
 use crate::types::ExchangeId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +89,8 @@ pub struct TreasurySnapshot {
     pub macro_hedge: MacroHedgeSnapshot,
     pub in_flight_transfers: Vec<InFlightTransfer>,
     pub last_reconciliation: ReconciliationReport,
+    #[serde(default)]
+    pub hlp_vault: HlpVaultSnapshot,
 }
 
 #[derive(Clone)]
@@ -94,6 +99,7 @@ pub struct TreasuryEngine {
     macro_shorts: Arc<RwLock<HashMap<String, Decimal>>>,
     macro_auto_sync: Arc<RwLock<bool>>,
     external_drift_sim: Arc<RwLock<HashMap<(ExchangeId, String), Decimal>>>,
+    pub hlp_vault: HlpVaultManager,
 }
 
 impl Default for TreasuryEngine {
@@ -109,6 +115,7 @@ impl TreasuryEngine {
             macro_shorts: Arc::new(RwLock::new(HashMap::new())),
             macro_auto_sync: Arc::new(RwLock::new(false)),
             external_drift_sim: Arc::new(RwLock::new(HashMap::new())),
+            hlp_vault: HlpVaultManager::new(),
         }
     }
 
@@ -375,13 +382,16 @@ impl TreasuryEngine {
         let wallets = portfolio.snapshot_wallets(store);
         let wallet_eq: Decimal = wallets.iter().map(|w| w.estimated_equity_usd).sum();
         let inflight = self.in_flight_usd(store);
+        let hlp_snap = self.hlp_vault.snapshot();
         TreasurySnapshot {
             wallet_equity_usd: wallet_eq.round_dp(2),
             in_flight_usd: inflight,
-            total_protected_nav_usd: (wallet_eq + inflight).round_dp(2),
+            total_protected_nav_usd: (wallet_eq + inflight + hlp_snap.deposited_equity_usdc)
+                .round_dp(2),
             macro_hedge: self.macro_hedge_snapshot(portfolio, store),
             in_flight_transfers: self.transfers.read().clone(),
             last_reconciliation: self.reconcile_ledger(portfolio, store),
+            hlp_vault: hlp_snap,
         }
     }
 }

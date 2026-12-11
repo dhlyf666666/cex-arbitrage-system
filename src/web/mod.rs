@@ -325,6 +325,18 @@ pub fn build_router(engine: ArbitrageEngine) -> Router {
             post(enterprise::reconcile_treasury_ledger),
         )
         .route(
+            "/api/admin/treasury/hlp-vault",
+            get(enterprise::get_hlp_vault),
+        )
+        .route(
+            "/api/admin/treasury/hlp-vault/refresh",
+            post(enterprise::refresh_hlp_vault),
+        )
+        .route(
+            "/api/admin/treasury/hlp-vault/transfer",
+            post(enterprise::transfer_hlp_vault),
+        )
+        .route(
             "/api/admin/oms/dust/sweep",
             post(enterprise::sweep_oms_dust),
         )

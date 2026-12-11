@@ -96,6 +96,8 @@ pub async fn run_market_simulator(
         ("ARB/USDT".to_string(), 0.985),
         ("XRP/USDT".to_string(), 2.38),
         ("DOGE/USDT".to_string(), 0.382),
+        ("PAXG/USDT".to_string(), 2_685.0),
+        ("HYPE/USDT".to_string(), 24.50),
         ("USDC/USDT".to_string(), 1.0000),
         ("FDUSD/USDT".to_string(), 0.9999),
     ]);
@@ -104,7 +106,14 @@ pub async fn run_market_simulator(
     let mut funding_bps_state: HashMap<(ExchangeId, String), f64> = HashMap::new();
 
     for ex in ExchangeId::ALL {
-        for sym in ["BTC/USDT", "ETH/USDT", "SOL/USDT", "ARB/USDT"] {
+        for sym in [
+            "BTC/USDT",
+            "ETH/USDT",
+            "SOL/USDT",
+            "ARB/USDT",
+            "PAXG/USDT",
+            "HYPE/USDT",
+        ] {
             funding_bps_state.insert((ex, sym.to_string()), rng.gen_range(1.2..3.6));
         }
     }
@@ -133,7 +142,16 @@ pub async fn run_market_simulator(
                     continue;
                 }
 
-                for sym in ["BTC/USDT", "ETH/USDT", "SOL/USDT", "ARB/USDT", "XRP/USDT", "DOGE/USDT"] {
+                for sym in [
+                    "BTC/USDT",
+                    "ETH/USDT",
+                    "SOL/USDT",
+                    "ARB/USDT",
+                    "XRP/USDT",
+                    "DOGE/USDT",
+                    "PAXG/USDT",
+                    "HYPE/USDT",
+                ] {
                     if let Some(live_mid) = store.live_reference_mid(sym).and_then(|d| d.to_f64()) {
                         fair_prices.insert(sym.to_string(), live_mid);
                     } else if let Some(price) = fair_prices.get_mut(sym) {
@@ -153,7 +171,13 @@ pub async fn run_market_simulator(
                 let enabled_exchanges = config.exchanges.enabled_exchanges();
 
                 let mut sim_symbols = config.symbols.clone();
-                for extra in ["ARB/USDT", "USDC/USDT", "FDUSD/USDT"] {
+                for extra in [
+                    "ARB/USDT",
+                    "PAXG/USDT",
+                    "HYPE/USDT",
+                    "USDC/USDT",
+                    "FDUSD/USDT",
+                ] {
                     if !sim_symbols.iter().any(|s| s == extra) {
                         sim_symbols.push(extra.to_string());
                     }
@@ -199,6 +223,12 @@ pub async fn run_market_simulator(
                             && sym == "BTC/USDT"
                         {
                             *offset += if rng.gen_bool(0.5) { 29.0 } else { -29.0 };
+                        }
+                        if tick_count.is_multiple_of(41)
+                            && ex == ExchangeId::Hyperliquid
+                            && (sym == "SOL/USDT" || sym == "PAXG/USDT")
+                        {
+                            *offset += if rng.gen_bool(0.5) { 22.0 } else { -22.0 };
                         }
 
                         let mut forced_override = false;
@@ -265,7 +295,13 @@ pub async fn run_market_simulator(
                         }
                     }
 
-                    for sym in ["BTC/USDT", "ETH/USDT", "SOL/USDT"] {
+                    for sym in [
+                        "BTC/USDT",
+                        "ETH/USDT",
+                        "SOL/USDT",
+                        "PAXG/USDT",
+                        "HYPE/USDT",
+                    ] {
                         let spot_mid = store
                             .get_book(ex, sym, InstrumentType::Spot)
                             .and_then(|b| b.mid_price())
@@ -328,7 +364,12 @@ pub async fn run_market_simulator(
                                 Decimal::from_f64(perp_mid).unwrap_or(dec!(1)).round_dp(4);
                             let idx_dec =
                                 Decimal::from_f64(spot_mid).unwrap_or(dec!(1)).round_dp(4);
-                            let next_funding_ms = ((now_ms / 28_800_000) + 1) * 28_800_000;
+                            let interval_ms = if ex == ExchangeId::Hyperliquid {
+                                3_600_000
+                            } else {
+                                28_800_000
+                            };
+                            let next_funding_ms = ((now_ms / interval_ms) + 1) * interval_ms;
 
                             store.update_funding(FundingRateTick {
                                 exchange: ex,
@@ -340,6 +381,31 @@ pub async fn run_market_simulator(
                                 timestamp_ms: now_ms,
                                 source: FeedSource::Simulated,
                             });
+                            if ex == ExchangeId::Hyperliquid {
+                                let oi_base = Decimal::from_f64((1_500_000.0 / perp_mid).max(10.0))
+                                    .unwrap_or(dec!(100))
+                                    .round_dp(2);
+                                let prem_bps = Decimal::from_f64(perp_basis_bps)
+                                    .unwrap_or(Decimal::ZERO)
+                                    .round_dp(2);
+                                let hourly_bps = (rate_dec * dec!(10000) / dec!(8)).round_dp(4);
+                                store.update_onchain_telemetry(
+                                    crate::types::OnchainPerpTelemetry {
+                                        exchange: ex,
+                                        symbol: sym.to_string(),
+                                        open_interest_base: oi_base,
+                                        day_notional_volume_usd: dec!(45000000),
+                                        oracle_price: idx_dec,
+                                        mark_price: mark_dec,
+                                        oracle_premium_bps: prem_bps,
+                                        impact_bid_price: mark_dec,
+                                        impact_ask_price: mark_dec,
+                                        hourly_funding_bps: hourly_bps,
+                                        funding_interval_hours: 1,
+                                        timestamp_ms: now_ms,
+                                    },
+                                );
+                            }
                         }
                     }
                 }

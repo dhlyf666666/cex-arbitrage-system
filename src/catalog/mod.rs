@@ -96,6 +96,8 @@ pub struct ChainNetworkRoute {
     pub astralx_open: bool,
     #[serde(default = "default_chain_open")]
     pub hotcoin_open: bool,
+    #[serde(default = "default_chain_open")]
+    pub hyperliquid_open: bool,
     pub withdraw_fee_asset: Decimal,
     pub withdraw_fee_usd: Decimal,
     pub confirmations: u32,
@@ -110,6 +112,7 @@ impl ChainNetworkRoute {
             ExchangeId::Bybit => self.bybit_open,
             ExchangeId::Astralx => self.astralx_open,
             ExchangeId::Hotcoin => self.hotcoin_open,
+            ExchangeId::Hyperliquid => self.hyperliquid_open,
         }
     }
 }
@@ -387,6 +390,8 @@ impl InstrumentCatalog {
             ("XRP/USDT", dec!(0.0001), dec!(0.1), dec!(100.0), dec!(5)),
             ("DOGE/USDT", dec!(0.00001), dec!(1.0), dec!(1000.0), dec!(5)),
             ("ARB/USDT", dec!(0.0001), dec!(0.1), dec!(10.0), dec!(5)),
+            ("PAXG/USDT", dec!(0.1), dec!(0.001), dec!(0.01), dec!(10)),
+            ("HYPE/USDT", dec!(0.001), dec!(0.01), dec!(0.1), dec!(10)),
             ("ETH/BTC", dec!(0.00001), dec!(0.0001), dec!(1.0), dec!(5)),
             ("SOL/BTC", dec!(0.000001), dec!(0.01), dec!(1.0), dec!(5)),
             ("SOL/ETH", dec!(0.00001), dec!(0.01), dec!(1.0), dec!(5)),
@@ -452,6 +457,7 @@ impl InstrumentCatalog {
                             },
                         ),
                         ExchangeId::Astralx | ExchangeId::Hotcoin => (dec!(1), astralx_ct, 8),
+                        ExchangeId::Hyperliquid => (step, dec!(1), 1),
                     };
                     map.insert(
                         (ex, sym.to_string(), InstrumentType::Perp),
@@ -482,6 +488,20 @@ impl InstrumentCatalog {
         // Seed multi-chain transfer routing table
         *self.chains.write() = vec![
             ChainNetworkRoute {
+                asset: "USDC".to_string(),
+                chain: "Arbitrum One".to_string(),
+                binance_open: true,
+                okx_open: true,
+                bybit_open: true,
+                astralx_open: false,
+                hotcoin_open: false,
+                hyperliquid_open: true,
+                withdraw_fee_asset: dec!(0.10),
+                withdraw_fee_usd: dec!(0.10),
+                confirmations: 12,
+                eta_secs: 35,
+            },
+            ChainNetworkRoute {
                 asset: "USDT".to_string(),
                 chain: "Arbitrum One".to_string(),
                 binance_open: true,
@@ -489,6 +509,7 @@ impl InstrumentCatalog {
                 bybit_open: true,
                 astralx_open: true,
                 hotcoin_open: true,
+                hyperliquid_open: false,
                 withdraw_fee_asset: dec!(0.10),
                 withdraw_fee_usd: dec!(0.10),
                 confirmations: 12,
@@ -502,6 +523,7 @@ impl InstrumentCatalog {
                 bybit_open: true,
                 astralx_open: true,
                 hotcoin_open: true,
+                hyperliquid_open: false,
                 withdraw_fee_asset: dec!(1.00),
                 withdraw_fee_usd: dec!(1.00),
                 confirmations: 20,
@@ -515,6 +537,7 @@ impl InstrumentCatalog {
                 bybit_open: false, // Example realistic chain maintenance on one venue!
                 astralx_open: true,
                 hotcoin_open: true,
+                hyperliquid_open: false,
                 withdraw_fee_asset: dec!(0.20),
                 withdraw_fee_usd: dec!(0.20),
                 confirmations: 32,
@@ -528,6 +551,7 @@ impl InstrumentCatalog {
                 bybit_open: true,
                 astralx_open: true,
                 hotcoin_open: true,
+                hyperliquid_open: false,
                 withdraw_fee_asset: dec!(0.0001),
                 withdraw_fee_usd: dec!(0.26),
                 confirmations: 12,
@@ -541,6 +565,7 @@ impl InstrumentCatalog {
                 bybit_open: true,
                 astralx_open: true,
                 hotcoin_open: true,
+                hyperliquid_open: true,
                 withdraw_fee_asset: dec!(0.0001),
                 withdraw_fee_usd: dec!(4.80),
                 confirmations: 2,
@@ -554,6 +579,7 @@ impl InstrumentCatalog {
                 bybit_open: true,
                 astralx_open: true,
                 hotcoin_open: true,
+                hyperliquid_open: true,
                 withdraw_fee_asset: dec!(0.008),
                 withdraw_fee_usd: dec!(0.50),
                 confirmations: 32,
@@ -1147,6 +1173,7 @@ impl InstrumentCatalog {
             ExchangeId::Okx,
             ExchangeId::Bybit,
             ExchangeId::Hotcoin,
+            ExchangeId::Hyperliquid,
         ] {
             let st = self.sync_single_venue(ex, None, None).await;
             if st.last_error.is_none() {
@@ -1408,7 +1435,12 @@ impl InstrumentCatalog {
                     .spot_exchanges
                     .iter()
                     .chain(&row.perp_exchanges)
-                    .any(|e| matches!(e, ExchangeId::Hotcoin | ExchangeId::Astralx));
+                    .any(|e| {
+                        matches!(
+                            e,
+                            ExchangeId::Hotcoin | ExchangeId::Astralx | ExchangeId::Hyperliquid
+                        )
+                    });
                 let active_idx = ACTIVE_BASES
                     .iter()
                     .position(|x| *x == row.base_asset)

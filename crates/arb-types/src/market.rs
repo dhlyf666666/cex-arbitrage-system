@@ -12,15 +12,17 @@ pub enum ExchangeId {
     Bybit,
     Astralx,
     Hotcoin,
+    Hyperliquid,
 }
 
 impl ExchangeId {
-    pub const ALL: [ExchangeId; 5] = [
+    pub const ALL: [ExchangeId; 6] = [
         ExchangeId::Binance,
         ExchangeId::Okx,
         ExchangeId::Bybit,
         ExchangeId::Astralx,
         ExchangeId::Hotcoin,
+        ExchangeId::Hyperliquid,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -30,6 +32,7 @@ impl ExchangeId {
             ExchangeId::Bybit => "bybit",
             ExchangeId::Astralx => "astralx",
             ExchangeId::Hotcoin => "hotcoin",
+            ExchangeId::Hyperliquid => "hyperliquid",
         }
     }
 
@@ -40,6 +43,7 @@ impl ExchangeId {
             ExchangeId::Bybit => "Bybit",
             ExchangeId::Astralx => "AstralX",
             ExchangeId::Hotcoin => "Hotcoin",
+            ExchangeId::Hyperliquid => "Hyperliquid",
         }
     }
 }
@@ -314,6 +318,23 @@ impl FundingRateTick {
     }
 }
 
+/// 链上订单簿永续合约（如 Hyperliquid L1）公开透明的持仓量、预言机溢价与冲击成本快照。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OnchainPerpTelemetry {
+    pub exchange: ExchangeId,
+    pub symbol: String,
+    pub open_interest_base: Decimal,
+    pub day_notional_volume_usd: Decimal,
+    pub oracle_price: Decimal,
+    pub mark_price: Decimal,
+    pub oracle_premium_bps: Decimal,
+    pub impact_bid_price: Decimal,
+    pub impact_ask_price: Decimal,
+    pub hourly_funding_bps: Decimal,
+    pub funding_interval_hours: u32,
+    pub timestamp_ms: i64,
+}
+
 #[derive(Debug, Clone)]
 pub enum MarketEvent {
     OrderBookUpdated(MarketKey),
@@ -345,6 +366,7 @@ pub fn to_exchange_symbol(
         (ExchangeId::Hotcoin, InstrumentType::Perp) => {
             format!("{}{}", base.to_lowercase(), quote.to_lowercase())
         }
+        (ExchangeId::Hyperliquid, _) => base.to_uppercase(),
     }
 }
 
