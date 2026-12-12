@@ -142,14 +142,19 @@ pub enum StrategyArchetype {
     /// Dual-Anchor consensus price dislocation & flash-wick sniper with instant Perp delta-lock hedge
     DislocationWickSniper,
     /// Cross-sectional multi-factor momentum + funding crowding dollar-neutral Long/Short Perp basket
+    #[serde(rename = "quant_xs_momentum", alias = "quant_cross_sectional_momentum")]
     QuantCrossSectionalMomentum,
     /// Microstructure L2 Top-10 Orderbook Imbalance (OBI) + short-term Z-Score extreme mean-reversion
+    #[serde(rename = "quant_obi_reversal", alias = "quant_micro_obi_reversal")]
     QuantMicroObiReversal,
     /// 15-minute volatility channel breakout + multi-venue consensus & orderbook thrust CTA
+    #[serde(rename = "quant_vol_breakout", alias = "quant_volatility_breakout")]
     QuantVolatilityBreakout,
     /// Pure-Rust self-evolving Histogram GBDT ML model gated by Purged Walk-Forward OOS net return
+    #[serde(rename = "quant_ml_gbdt", alias = "quant_self_evolving_ml")]
     QuantSelfEvolvingMl,
     /// Hyperliquid on-chain transparent Open Interest flush + 1h funding crowding cascade reversal
+    #[serde(rename = "quant_hl_cascade", alias = "quant_onchain_liquidation_cascade")]
     QuantOnchainLiquidationCascade,
 }
 

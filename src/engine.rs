@@ -1695,9 +1695,13 @@ impl ArbitrageEngine {
             };
             let mut dedup = self.signal_dedup.lock();
             if let Some(&(prev_ms, prev_bps)) = dedup.get(&opp.route_key) {
-                let within_window = now_ms.saturating_sub(prev_ms) < win_ms;
-                let no_edge_jump = (opp.net_edge_bps - prev_bps) < jump_bps;
-                if within_window && no_edge_jump {
+                let elapsed = now_ms.saturating_sub(prev_ms);
+                let delta = opp.net_edge_bps - prev_bps;
+                if elapsed < win_ms && delta < jump_bps {
+                    return false;
+                }
+                let static_win = win_ms.max(60_000);
+                if elapsed < static_win && delta.abs() < jump_bps {
                     return false;
                 }
             }
@@ -3006,6 +3010,8 @@ impl ArbitrageEngine {
                     .replace_exchange_perp_positions(ex, std::collections::HashMap::new());
             }
         }
+        self.position_mgr
+            .reconcile_with_live_portfolio(&self.portfolio);
     }
 
     fn collect_recent_execution_symbols(&self) -> Vec<String> {
@@ -3303,14 +3309,22 @@ impl ArbitrageEngine {
         venue_health: &[VenueHealthSnapshot],
         issues: &mut Vec<DiagnosticIssue>,
     ) {
+        let has_astralx_creds = self.account_registry.list().iter().any(|a| {
+            a.exchange == ExchangeId::Astralx
+                && a.enabled
+                && a.environment != crate::accounts::AccountEnvironment::LocalPaper
+                && a.has_api_credentials()
+        });
+        let is_control_plane =
+            self.config_mgr.get().cluster.node_role == crate::types::NodeRole::ControlPlane;
         for vh in venue_health.iter().filter(|v| v.enabled) {
             let ex_name = vh.exchange.to_string();
-            if vh.exchange == ExchangeId::Astralx
-                && vh.live_pairs_count == 0
-                && vh.last_error.is_none()
-                && self
-                    .fleet
-                    .has_online_worker_for_exchange(ExchangeId::Astralx)
+            if vh.exchange == ExchangeId::Astralx && !has_astralx_creds {
+                continue;
+            }
+            if is_control_plane
+                && matches!(vh.exchange, ExchangeId::Astralx | ExchangeId::Hyperliquid)
+                && self.fleet.has_online_worker_for_exchange(vh.exchange)
             {
                 continue;
             }
@@ -3421,6 +3435,69 @@ impl ArbitrageEngine {
             });
         }
         self.inspect_worker_capability_skew(issues);
+        self.inspect_live_delta_and_orphan_orders(issues);
+    }
+
+    /// 巡检实盘同步账本中的跨所净敞口单边偏离（`>= $10`）与长时间未成交滞留挂单（`> 60s`）。
+    fn inspect_live_delta_and_orphan_orders(&self, issues: &mut Vec<DiagnosticIssue>) {
+        if self.config_mgr.get().execution_mode != ExecutionMode::Live {
+            return;
+        }
+        let snap = self.exchange_ledger.snapshot(50, 20);
+        let now_ms = Utc::now().timestamp_millis();
+        let mut sym_net_usd: std::collections::BTreeMap<String, Decimal> =
+            std::collections::BTreeMap::new();
+        for pos in &snap.positions {
+            let sign = if pos.direction.eq_ignore_ascii_case("SHORT") {
+                dec!(-1)
+            } else {
+                Decimal::ONE
+            };
+            *sym_net_usd.entry(pos.symbol.clone()).or_default() += pos.notional_usd * sign;
+        }
+        let unhedged: Vec<String> = sym_net_usd
+            .into_iter()
+            .filter(|(_, net_usd)| net_usd.abs() >= dec!(10))
+            .map(|(sym, net_usd)| format!("{} ({:+.1}U)", sym, net_usd))
+            .collect();
+        if !unhedged.is_empty() {
+            issues.push(DiagnosticIssue {
+                code: "execution_unhedged_perp_delta".to_string(),
+                severity: "warning".to_string(),
+                component: "execution:delta_reconciler".to_string(),
+                summary: format!(
+                    "检测到 {} 个币对跨所合约净头寸未完全对冲：{}",
+                    unhedged.len(),
+                    unhedged.join(", ")
+                ),
+                recommendation:
+                    "前往「策略详情 -> 当前仓位」或「交易所订单与仓位」平掉单边多余差额敞口"
+                        .to_string(),
+            });
+        }
+        let stale_open_cnt = snap
+            .orders
+            .iter()
+            .filter(|o| {
+                matches!(
+                    o.status.to_ascii_uppercase().as_str(),
+                    "NEW" | "OPEN" | "PARTIALLY_FILLED"
+                ) && now_ms.saturating_sub(o.created_at_ms) > 60_000
+            })
+            .count();
+        if stale_open_cnt > 0 {
+            issues.push(DiagnosticIssue {
+                code: "execution_orphan_open_orders".to_string(),
+                severity: "warning".to_string(),
+                component: "execution:order_hygiene".to_string(),
+                summary: format!(
+                    "检测到 {} 笔驻留超过 60 秒的未成交活跃限价挂单占用保证金",
+                    stale_open_cnt
+                ),
+                recommendation: "检查并撤销交易所上残留的历史 Post-Only / 限价未成交挂单"
+                    .to_string(),
+            });
+        }
     }
 
     /// 检查在线执行节点所支持的交易所集合是否落后于当前已启用策略所配置的交易所列表，防止版本不一致时被静默裁剪。

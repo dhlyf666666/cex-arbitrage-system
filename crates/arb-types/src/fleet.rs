@@ -93,6 +93,8 @@ pub struct StrategyAssignmentLease {
     pub depth_tier_key: String,
     pub min_net_spread_bps: Decimal,
     pub order_notional_usd: Decimal,
+    #[serde(default)]
+    pub allocated_capital_usd: Decimal,
     pub enabled: bool,
     #[serde(default)]
     pub max_loss_usd: Decimal,
@@ -351,6 +353,8 @@ pub struct WorkerRuntimeConfigSync {
     pub hyperliquid_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hyperliquid_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub live_perp_positions: Vec<(ExchangeId, String, Decimal)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

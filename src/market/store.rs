@@ -41,6 +41,7 @@ pub struct VenueHealthSnapshot {
 pub struct MarketStore {
     books: Arc<DashMap<MarketKey, Arc<OrderBookSnapshot>>>,
     funding: Arc<DashMap<(ExchangeId, String), Arc<FundingRateTick>>>,
+    funding_intervals: Arc<DashMap<(ExchangeId, String), u32>>,
     onchain_metrics: Arc<DashMap<(ExchangeId, String), Arc<OnchainPerpTelemetry>>>,
     venue_counters: Arc<DashMap<ExchangeId, u64>>,
     venue_disconnects: Arc<DashMap<ExchangeId, u64>>,
@@ -61,6 +62,7 @@ impl MarketStore {
         Self {
             books: Arc::new(DashMap::new()),
             funding: Arc::new(DashMap::new()),
+            funding_intervals: Arc::new(DashMap::new()),
             onchain_metrics: Arc::new(DashMap::new()),
             venue_counters: Arc::new(DashMap::new()),
             venue_disconnects: Arc::new(DashMap::new()),
@@ -80,6 +82,26 @@ impl MarketStore {
     /// 当交易所重新收到正常实时推送时清理过期错误标记。
     pub fn clear_feed_error(&self, exchange: ExchangeId) {
         self.venue_errors.remove(&exchange);
+    }
+
+    /// 写入从交易所合约元数据同步到的真实资金费率结算周期（1h / 2h / 4h / 8h）。
+    pub fn set_funding_interval_hours(&self, exchange: ExchangeId, symbol: &str, hours: u32) {
+        if (1..=24).contains(&hours) {
+            self.funding_intervals
+                .insert((exchange, symbol.to_string()), hours);
+        }
+    }
+
+    /// 查询指定交易所永续合约的动态结算周期小时数（Hyperliquid 原生默认 1h，中心化交易所默认 8h）。
+    pub fn funding_interval_hours(&self, exchange: ExchangeId, symbol: &str) -> u32 {
+        self.funding_intervals
+            .get(&(exchange, symbol.to_string()))
+            .map(|v| (*v.value()).clamp(1, 24))
+            .unwrap_or(if exchange == ExchangeId::Hyperliquid {
+                1
+            } else {
+                8
+            })
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<MarketEvent> {

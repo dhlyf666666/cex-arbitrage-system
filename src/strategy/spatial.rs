@@ -502,9 +502,13 @@ impl SpatialArbitrageStrategy {
         maker_ex: ExchangeId,
         anchor_ex: ExchangeId,
     ) -> Option<ArbitrageOpportunity> {
-        if anchor_tier_rank(anchor_ex) > 2
-            || anchor_tier_rank(maker_ex) < anchor_tier_rank(anchor_ex)
-        {
+        let valid_pair = if anchor_ex == ExchangeId::Hyperliquid {
+            anchor_tier_rank(maker_ex) <= 2
+        } else {
+            anchor_tier_rank(anchor_ex) <= 2
+                && anchor_tier_rank(maker_ex) >= anchor_tier_rank(anchor_ex)
+        };
+        if !valid_pair {
             return None;
         }
         let anchor_perp = ctx.fresh_book(anchor_ex, symbol, InstrumentType::Perp)?;

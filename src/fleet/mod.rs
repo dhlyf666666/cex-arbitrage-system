@@ -506,6 +506,7 @@ impl ClusterFleetCoordinator {
                     depth_tier_key: depth_str.clone(),
                     min_net_spread_bps: inst.min_net_spread_bps,
                     order_notional_usd: inst.order_notional_usd,
+                    allocated_capital_usd: inst.allocated_capital_usd,
                     enabled: effective_enabled,
                     max_loss_usd: inst.max_loss_usd,
                     remaining_loss_budget_usd: rem_loss_budget,
@@ -524,6 +525,7 @@ impl ClusterFleetCoordinator {
             entry.depth_tier_key = depth_str;
             entry.min_net_spread_bps = inst.min_net_spread_bps;
             entry.order_notional_usd = inst.order_notional_usd;
+            entry.allocated_capital_usd = inst.allocated_capital_usd;
             entry.enabled = effective_enabled;
             entry.max_loss_usd = inst.max_loss_usd;
             entry.remaining_loss_budget_usd = rem_loss_budget;
@@ -833,6 +835,20 @@ impl ClusterFleetCoordinator {
                 )
         });
 
+        let live_perp_positions = if cfg.execution_mode == ExecutionMode::Live {
+            let mut list = Vec::new();
+            for w in engine.portfolio.snapshot_wallets(&engine.store) {
+                for (sym, qty) in w.perp_positions {
+                    if !qty.is_zero() {
+                        list.push((w.exchange, sym, qty));
+                    }
+                }
+            }
+            list
+        } else {
+            Vec::new()
+        };
+
         let runtime_config = WorkerRuntimeConfigSync {
             execution_mode: match cfg.execution_mode {
                 ExecutionMode::Live => "live".to_string(),
@@ -876,6 +892,7 @@ impl ClusterFleetCoordinator {
             hotcoin_secret,
             hyperliquid_key,
             hyperliquid_secret,
+            live_perp_positions,
         };
 
         Ok(WorkerCommandSyncResponse {

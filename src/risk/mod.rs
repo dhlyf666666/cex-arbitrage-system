@@ -268,25 +268,61 @@ impl RiskEngine {
         res
     }
 
+    /// 计算一线主流交易所（Binance / OKX / Bybit）新鲜且点差健康的稳定币现货盘口中位数价格，过滤小所或过期异常报价。
+    fn compute_tier1_stablecoin_median(
+        store: &MarketStore,
+        pair: &str,
+        now_ms: i64,
+        max_staleness_ms: i64,
+    ) -> Option<Decimal> {
+        const PEG_ANCHOR_EXCHANGES: [ExchangeId; 3] =
+            [ExchangeId::Binance, ExchangeId::Okx, ExchangeId::Bybit];
+        const MAX_VALID_PEG_BOOK_SPREAD_BPS: Decimal = dec!(120);
+        let mut mids = Vec::with_capacity(3);
+        for ex in PEG_ANCHOR_EXCHANGES {
+            let Some(book) = store.get_book(ex, pair, InstrumentType::Spot) else {
+                continue;
+            };
+            let is_sim = book.source == crate::types::FeedSource::Simulated;
+            if !is_sim && now_ms.saturating_sub(book.timestamp_ms) > max_staleness_ms {
+                continue;
+            }
+            if book
+                .spread_bps()
+                .is_some_and(|sp| sp < Decimal::ZERO || sp > MAX_VALID_PEG_BOOK_SPREAD_BPS)
+            {
+                continue;
+            }
+            if let Some(mid) = book.mid_price().filter(|m| *m > Decimal::ZERO) {
+                mids.push(mid);
+            }
+        }
+        if mids.is_empty() {
+            return None;
+        }
+        mids.sort();
+        Some(mids[mids.len() / 2])
+    }
+
     fn check_stablecoin_pegs(
         &self,
         store: &MarketStore,
         max_depeg_bps: Decimal,
+        now_ms: i64,
+        max_staleness_ms: i64,
     ) -> Result<(), RiskRejectionReason> {
         for pair in ["USDC/USDT", "FDUSD/USDT"] {
-            for ex in ExchangeId::ALL {
-                if let Some(book) = store.get_book(ex, pair, InstrumentType::Spot) {
-                    if let Some(mid) = book.mid_price() {
-                        let dev_bps = ((mid - dec!(1)).abs() * dec!(10000)).round_dp(2);
-                        if dev_bps > max_depeg_bps {
-                            return Err(RiskRejectionReason::StablecoinDepegDetected {
-                                pair: pair.to_string(),
-                                mid_price: mid.round_dp(4),
-                                deviation_bps: dev_bps,
-                                max_bps: max_depeg_bps,
-                            });
-                        }
-                    }
+            if let Some(mid) =
+                Self::compute_tier1_stablecoin_median(store, pair, now_ms, max_staleness_ms)
+            {
+                let dev_bps = ((mid - dec!(1)).abs() * dec!(10000)).round_dp(2);
+                if dev_bps > max_depeg_bps {
+                    return Err(RiskRejectionReason::StablecoinDepegDetected {
+                        pair: pair.to_string(),
+                        mid_price: mid.round_dp(4),
+                        deviation_bps: dev_bps,
+                        max_bps: max_depeg_bps,
+                    });
                 }
             }
         }
@@ -339,7 +375,12 @@ impl RiskEngine {
         }
 
         // Shield 2: Stablecoin Depeg Shield (USDC/USDT & FDUSD/USDT parity guard)
-        self.check_stablecoin_pegs(store, ceiling.max_stablecoin_depeg_bps)?;
+        self.check_stablecoin_pegs(
+            store,
+            ceiling.max_stablecoin_depeg_bps,
+            now_ms,
+            risk_cfg.max_book_staleness_ms,
+        )?;
 
         // Shield 1: Suspended-Wallet & Rational Spread Ceiling Shield
         if opp.strategy == StrategyKind::Spatial {
@@ -594,14 +635,21 @@ impl RiskEngine {
         let guard = self.state.lock();
 
         let (usdc_peg, fdusd_peg, peg_ok) = if let Some(st) = store_opt {
-            let usdc = st
-                .get_book(ExchangeId::Binance, "USDC/USDT", InstrumentType::Spot)
-                .and_then(|b| b.mid_price())
-                .unwrap_or(dec!(1.0000));
-            let fdusd = st
-                .get_book(ExchangeId::Binance, "FDUSD/USDT", InstrumentType::Spot)
-                .and_then(|b| b.mid_price())
-                .unwrap_or(dec!(1.0000));
+            let now_ms = Self::now_ms();
+            let usdc = Self::compute_tier1_stablecoin_median(
+                st,
+                "USDC/USDT",
+                now_ms,
+                risk_cfg.max_book_staleness_ms,
+            )
+            .unwrap_or(dec!(1.0000));
+            let fdusd = Self::compute_tier1_stablecoin_median(
+                st,
+                "FDUSD/USDT",
+                now_ms,
+                risk_cfg.max_book_staleness_ms,
+            )
+            .unwrap_or(dec!(1.0000));
             let ok = ((usdc - dec!(1)).abs() * dec!(10000)) <= ceiling.max_stablecoin_depeg_bps
                 && ((fdusd - dec!(1)).abs() * dec!(10000)) <= ceiling.max_stablecoin_depeg_bps;
             (usdc.round_dp(4), fdusd.round_dp(4), ok)

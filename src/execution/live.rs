@@ -472,7 +472,7 @@ impl LiveRestExecutor {
             ""
         };
         let query = format!(
-            "symbol={}&side={}&type=MARKET&quantity={}{}&newClientOrderId={}&recvWindow=5000&timestamp={}",
+            "symbol={}&side={}&type=MARKET&quantity={}{}&newClientOrderId={}&newOrderRespType=RESULT&recvWindow=5000&timestamp={}",
             symbol,
             req.side.as_upper(),
             req.quantity.normalize(),
@@ -497,18 +497,27 @@ impl LiveRestExecutor {
             .as_i64()
             .map(|id| id.to_string())
             .unwrap_or_else(|| "binance-live".to_string());
-        let executed_qty = resp["executedQty"]
-            .as_str()
+        let executed_qty = resp
+            .get("executedQty")
+            .and_then(Value::as_str)
             .and_then(|s| Decimal::from_str(s).ok())
             .unwrap_or(req.quantity);
+        if req.order_type != OrderType::PostOnly && executed_qty <= Decimal::ZERO {
+            anyhow::bail!("Binance Taker order returned zero fill: {}", resp);
+        }
         let quote_qty = resp["cummulativeQuoteQty"]
             .as_str()
+            .or_else(|| resp["cumQuote"].as_str())
             .and_then(|s| Decimal::from_str(s).ok())
             .unwrap_or(Decimal::ZERO);
         let avg_price = if executed_qty > Decimal::ZERO && quote_qty > Decimal::ZERO {
             quote_qty / executed_qty
         } else {
-            req.limit_price.unwrap_or(Decimal::ZERO)
+            resp["avgPrice"]
+                .as_str()
+                .and_then(|s| Decimal::from_str(s).ok())
+                .filter(|p| *p > Decimal::ZERO)
+                .unwrap_or_else(|| req.limit_price.unwrap_or(Decimal::ZERO))
         };
 
         Ok((order_id, executed_qty, avg_price))
@@ -1096,7 +1105,12 @@ impl LiveRestExecutor {
             .error_for_status()?
             .json()
             .await?;
-        parse_hyperliquid_order_response(&resp, rounded_sz, rounded_px)
+        parse_hyperliquid_order_response(
+            &resp,
+            rounded_sz,
+            rounded_px,
+            req.order_type == OrderType::PostOnly,
+        )
     }
 
     fn resolve_hyperliquid_order_price(&self, req: &OrderRequest) -> Result<Decimal> {
@@ -2014,6 +2028,7 @@ pub fn parse_hyperliquid_order_response(
     resp: &Value,
     fallback_sz: Decimal,
     fallback_px: Decimal,
+    is_post_only: bool,
 ) -> Result<(String, Decimal, Decimal)> {
     if resp.get("status").and_then(Value::as_str) != Some("ok") {
         anyhow::bail!("Hyperliquid /exchange rejected order: {}", resp);
@@ -2049,7 +2064,13 @@ pub fn parse_hyperliquid_order_response(
             .and_then(Value::as_u64)
             .map(|n| n.to_string())
             .unwrap_or_else(|| "hl-resting".to_string());
-        return Ok((oid, fallback_sz, fallback_px));
+        if !is_post_only {
+            anyhow::bail!(
+                "Hyperliquid Taker IOC order unexpectedly rested without filling: {}",
+                oid
+            );
+        }
+        return Ok((oid, Decimal::ZERO, fallback_px));
     }
     anyhow::bail!("Unrecognized Hyperliquid order status: {}", first_status)
 }

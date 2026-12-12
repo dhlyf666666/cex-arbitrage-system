@@ -7229,3 +7229,180 @@ async fn test_per_strategy_independent_loss_protection_unwind_isolation_and_rear
     );
     let _ = std::fs::remove_dir_all(tmp_dir);
 }
+
+#[test]
+fn test_cross_perp_funding_signed_apr_legacy_healing_static_dedup_and_quant_serde_alignment() {
+    use cex_arbitrage_system::rules::StrategyArchetype;
+    use cex_arbitrage_system::types::{
+        ArbitrageOpportunity, ExchangeId, ExecutionReport, ExecutionStatus, FeedSource,
+        FundingRateTick, InstrumentType, LegExecutionResult, PlannedLeg, Side, StrategyKind,
+    };
+
+    // 1. StrategyArchetype quant serde names match frontend `<select>` values AND legacy DB aliases
+    let ml_json = serde_json::to_string(&StrategyArchetype::QuantSelfEvolvingMl).unwrap();
+    assert_eq!(ml_json, "\"quant_ml_gbdt\"");
+    let from_new: StrategyArchetype = serde_json::from_str("\"quant_ml_gbdt\"").unwrap();
+    let from_legacy: StrategyArchetype = serde_json::from_str("\"quant_self_evolving_ml\"").unwrap();
+    assert_eq!(from_new, StrategyArchetype::QuantSelfEvolvingMl);
+    assert_eq!(from_legacy, StrategyArchetype::QuantSelfEvolvingMl);
+
+    let engine = ArbitrageEngine::new(SystemConfig::paper_sandbox_default());
+    let now = Utc::now().timestamp_millis();
+    engine
+        .store
+        .set_funding_interval_hours(ExchangeId::Hyperliquid, "ATOM/USDT", 1);
+    engine
+        .store
+        .set_funding_interval_hours(ExchangeId::Binance, "ATOM/USDT", 8);
+
+    for (ex, bid, ask) in [
+        (ExchangeId::Hyperliquid, dec!(0.9855), dec!(0.9860)),
+        (ExchangeId::Binance, dec!(0.9860), dec!(0.9865)),
+    ] {
+        engine.store.update_book(make_book(
+            ex,
+            "ATOM/USDT",
+            InstrumentType::Perp,
+            vec![(bid, dec!(1000))],
+            vec![(ask, dec!(1000))],
+            now,
+        ));
+    }
+    // Live scenario: Long Hyperliquid (-7.785 bps / 1h = +681.9% receive) + Short Binance (-1.29 bps / 8h = -14.1% pay) => ~ +667.8% NET POSITIVE APR!
+    engine.store.update_funding(FundingRateTick {
+        exchange: ExchangeId::Hyperliquid,
+        symbol: "ATOM/USDT".to_string(),
+        funding_rate: dec!(-0.0007785),
+        mark_price: dec!(0.9858),
+        index_price: dec!(0.9858),
+        next_funding_time_ms: now + 3_600_000,
+        timestamp_ms: now,
+        source: FeedSource::Simulated,
+    });
+    engine.store.update_funding(FundingRateTick {
+        exchange: ExchangeId::Binance,
+        symbol: "ATOM/USDT".to_string(),
+        funding_rate: dec!(-0.000129),
+        mark_price: dec!(0.9864),
+        index_price: dec!(0.9864),
+        next_funding_time_ms: now + 3_600_000,
+        timestamp_ms: now,
+        source: FeedSource::Simulated,
+    });
+
+    let exec = ExecutionReport {
+        execution_id: uuid::Uuid::new_v4(),
+        opportunity_id: uuid::Uuid::new_v4(),
+        strategy: StrategyKind::FundingRate,
+        summary: "ATOM/USDT Cross-Perp Carry".to_string(),
+        status: ExecutionStatus::Filled,
+        notional_usd: dec!(25.0),
+        expected_profit_usd: dec!(0.15),
+        realized_pnl_usd: dec!(-0.02),
+        total_fees_usd: dec!(0.02),
+        leg_results: vec![
+            LegExecutionResult {
+                leg_index: 0,
+                exchange: ExchangeId::Hyperliquid,
+                symbol: "ATOM/USDT".to_string(),
+                instrument: InstrumentType::Perp,
+                side: Side::Buy,
+                requested_qty: dec!(25.32),
+                filled_qty: dec!(25.32),
+                avg_fill_price: dec!(0.9860),
+                fee_usd: dec!(0.01),
+                success: true,
+                is_rollback: false,
+                exchange_order_id: Some("hl-1".to_string()),
+                error: None,
+                latency_us: 100,
+            },
+            LegExecutionResult {
+                leg_index: 1,
+                exchange: ExchangeId::Binance,
+                symbol: "ATOM/USDT".to_string(),
+                instrument: InstrumentType::Perp,
+                side: Side::Sell,
+                requested_qty: dec!(25.32),
+                filled_qty: dec!(25.32),
+                avg_fill_price: dec!(0.9862),
+                fee_usd: dec!(0.01),
+                success: true,
+                is_rollback: false,
+                exchange_order_id: Some("bn-1".to_string()),
+                error: None,
+                latency_us: 100,
+            },
+        ],
+        rollback_results: Vec::new(),
+        total_latency_us: 200,
+        timestamp_ms: now - 30_000,
+        notes: "Cross-perp carry".to_string(),
+    };
+    engine
+        .position_mgr
+        .record_funding_entry_with_interval(&exec, dec!(75.0), 1);
+    let to_exit = engine.position_mgr.mark_to_market(&engine.store, dec!(5.0));
+    assert!(
+        to_exit.is_empty(),
+        "Positive +667% net carry position must NOT trigger auto-exit"
+    );
+    let pos = engine
+        .position_mgr
+        .all_positions()
+        .into_iter()
+        .find(|p| p.symbol == "ATOM/USDT")
+        .unwrap();
+    assert_eq!(pos.position_archetype, "cross_perp_funding");
+    assert_eq!(pos.short_exchange, Some(ExchangeId::Binance));
+    assert!(
+        pos.current_apr_pct > dec!(650.0),
+        "Signed net carry APR must be positive (+667%), got {}",
+        pos.current_apr_pct
+    );
+
+    // Now flip Hyperliquid funding to +3.0 bps/1h (Long pays -262.8% APR -> net negative carry) -> MUST trigger auto-exit!
+    engine.store.update_funding(FundingRateTick {
+        exchange: ExchangeId::Hyperliquid,
+        symbol: "ATOM/USDT".to_string(),
+        funding_rate: dec!(0.00030),
+        mark_price: dec!(0.9858),
+        index_price: dec!(0.9858),
+        next_funding_time_ms: now + 3_600_000,
+        timestamp_ms: now,
+        source: FeedSource::Simulated,
+    });
+    let to_exit_after_flip = engine.position_mgr.mark_to_market(&engine.store, dec!(5.0));
+    assert_eq!(
+        to_exit_after_flip,
+        vec![pos.id],
+        "Inverted negative funding carry must automatically trigger exit"
+    );
+
+    // 3. Static 1-tick spread spam is suppressed until spread jumps >= 0.5 bps
+    let mk_atom_opp = |edge_bps: Decimal| ArbitrageOpportunity {
+        id: uuid::Uuid::new_v4(),
+        strategy: StrategyKind::Spatial,
+        route_key: "maker_taker:ATOM/USDT:bybit:binance".to_string(),
+        summary: "Static tick spread test".to_string(),
+        gross_edge_bps: edge_bps + dec!(7.8),
+        estimated_fees_bps: dec!(7.8),
+        net_edge_bps: edge_bps,
+        notional_usd: dec!(1500),
+        expected_profit_usd: dec!(0.35),
+        annualized_yield_pct: None,
+        legs: vec![PlannedLeg {
+            leg_index: 0,
+            exchange: ExchangeId::Bybit,
+            symbol: "ATOM/USDT".to_string(),
+            instrument: InstrumentType::Perp,
+            side: Side::Buy,
+            expected_price: dec!(0.985),
+            quantity: dec!(1522),
+        }],
+        detected_at_ms: now,
+    };
+    assert!(engine.ingest_remote_opportunity(mk_atom_opp(dec!(2.35))));
+    assert!(!engine.ingest_remote_opportunity(mk_atom_opp(dec!(2.36))));
+    assert!(engine.ingest_remote_opportunity(mk_atom_opp(dec!(3.10))));
+}
