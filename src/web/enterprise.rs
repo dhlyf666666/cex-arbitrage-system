@@ -1451,6 +1451,65 @@ pub async fn get_instance_runtime_detail(
         "detail": detail,
         "wallets": engine.portfolio.snapshot_wallets(&engine.store),
         "positions": engine.position_mgr.all_positions(),
+        "exchange_ledger": engine.exchange_ledger.snapshot(
+            crate::execution::exchange_ledger::WS_LEDGER_ORDERS_CAP,
+            crate::execution::exchange_ledger::WS_LEDGER_TRADES_CAP,
+        ),
+    }))
+    .into_response()
+}
+
+/// 查询已同步的各交易所真实委托订单、成交明细与实时合约仓位完整快照。
+pub async fn get_admin_exchange_ledger(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    if let Err(err) = resolve_request_session(&headers, &engine) {
+        return err.into_response();
+    }
+    let ledger = engine.exchange_ledger.snapshot(
+        crate::execution::exchange_ledger::REST_LEDGER_ORDERS_CAP,
+        crate::execution::exchange_ledger::REST_LEDGER_TRADES_CAP,
+    );
+    Json(json!({
+        "ok": true,
+        "exchange_ledger": ledger,
+        "wallets": engine.portfolio.snapshot_wallets(&engine.store),
+    }))
+    .into_response()
+}
+
+/// 手动立即触发一次跨交易所真实钱包余额、委托订单、成交明细与合约仓位全量同步。
+pub async fn sync_admin_exchange_ledger(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    let sess = match resolve_request_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    engine.sync_live_exchange_balances().await;
+    let ledger = engine.exchange_ledger.snapshot(
+        crate::execution::exchange_ledger::REST_LEDGER_ORDERS_CAP,
+        crate::execution::exchange_ledger::REST_LEDGER_TRADES_CAP,
+    );
+    engine.audit_store.record(
+        sess.username,
+        "accounts",
+        "sync_exchange_ledger",
+        format!(
+            "Synced live exchange ledger (positions={}, open_orders={}, orders={}, trades={})",
+            ledger.open_positions_count,
+            ledger.open_orders_count,
+            ledger.total_orders_count,
+            ledger.total_trades_count
+        ),
+        engine.config_mgr.version(),
+    );
+    Json(json!({
+        "ok": true,
+        "exchange_ledger": ledger,
+        "wallets": engine.portfolio.snapshot_wallets(&engine.store),
     }))
     .into_response()
 }
@@ -2928,6 +2987,20 @@ pub fn build_sanitized_desk_snapshot_json(engine: &ArbitrageEngine) -> serde_jso
         // Strip internal Admin configuration & exchange account vault records from Observation Desk payload
         obj.remove("accounts");
         obj.remove("rules");
+        if let Some(ledger_obj) = obj
+            .get_mut("exchange_ledger")
+            .and_then(|v| v.as_object_mut())
+        {
+            for list_key in ["account_statuses", "positions", "orders", "trades"] {
+                if let Some(arr) = ledger_obj.get_mut(list_key).and_then(|v| v.as_array_mut()) {
+                    for row in arr {
+                        if let Some(row_obj) = row.as_object_mut() {
+                            row_obj.remove("account_id");
+                        }
+                    }
+                }
+            }
+        }
         if let Some(fs_obj) = obj
             .get_mut("quant_feature_store")
             .and_then(|v| v.as_object_mut())

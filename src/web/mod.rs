@@ -255,6 +255,14 @@ pub fn build_router(engine: ArbitrageEngine) -> Router {
             "/api/admin/accounts/:id/diagnostics",
             post(enterprise::diagnose_account),
         )
+        .route(
+            "/api/admin/exchange-ledger",
+            get(enterprise::get_admin_exchange_ledger),
+        )
+        .route(
+            "/api/admin/exchange-ledger/sync",
+            post(enterprise::sync_admin_exchange_ledger),
+        )
         .route("/api/admin/catalog", get(enterprise::get_catalog))
         .route(
             "/api/admin/catalog/pairs",

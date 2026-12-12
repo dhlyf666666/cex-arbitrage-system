@@ -173,6 +173,13 @@ impl LocalSqliteBackend {
                 payload_json TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS exchange_ledger_snapshots (
+                account_id TEXT PRIMARY KEY,
+                exchange TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS detected_opportunities (
                 opportunity_id TEXT PRIMARY KEY,
                 detected_at_ms INTEGER NOT NULL,
@@ -948,6 +955,60 @@ impl RelationalStore {
         }
     }
 
+    /// 持久化单个实盘/测试网交易所账户最新同步的委托订单、成交明细与合约仓位账本快照。
+    pub fn upsert_exchange_ledger_json(
+        &self,
+        account_id: &str,
+        exchange: &str,
+        updated_at_ms: i64,
+        payload_json: &str,
+    ) -> Result<()> {
+        match self.clone_active() {
+            Ok(pool) => {
+                pool.upsert_exchange_ledger_json(account_id, exchange, updated_at_ms, payload_json)
+            }
+            Err(sq) => {
+                let guard = sq.conn.lock();
+                guard.execute(
+                    "INSERT OR REPLACE INTO exchange_ledger_snapshots (account_id, exchange, updated_at_ms, payload_json)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![account_id, exchange, updated_at_ms, payload_json],
+                )?;
+                Ok(())
+            }
+        }
+    }
+
+    /// 加载所有已持久化的交易所账户订单、成交与仓位账本快照 JSON 列表。
+    pub fn load_exchange_ledgers_json(&self) -> Result<Vec<String>> {
+        match self.clone_active() {
+            Ok(pool) => pool.load_exchange_ledgers_json(),
+            Err(sq) => {
+                let guard = sq.conn.lock();
+                let mut stmt = guard.prepare(
+                    "SELECT payload_json FROM exchange_ledger_snapshots ORDER BY account_id ASC",
+                )?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                Ok(rows.flatten().collect())
+            }
+        }
+    }
+
+    /// 删除指定账户对应的已持久化交易所订单与仓位账本快照。
+    pub fn delete_exchange_ledger(&self, account_id: &str) -> Result<bool> {
+        match self.clone_active() {
+            Ok(pool) => pool.delete_exchange_ledger(account_id),
+            Err(sq) => {
+                let guard = sq.conn.lock();
+                let rows = guard.execute(
+                    "DELETE FROM exchange_ledger_snapshots WHERE account_id = ?1",
+                    params![account_id],
+                )?;
+                Ok(rows > 0)
+            }
+        }
+    }
+
     pub fn upsert_rule_json(
         &self,
         symbol: &str,
@@ -1145,6 +1206,7 @@ impl RelationalStore {
                     "DELETE FROM executions;
                      DELETE FROM detected_opportunities;
                      DELETE FROM hedged_positions;
+                     DELETE FROM exchange_ledger_snapshots;
                      DELETE FROM system_alerts;
                      DELETE FROM audit_logs;
                      DELETE FROM config_versions;",

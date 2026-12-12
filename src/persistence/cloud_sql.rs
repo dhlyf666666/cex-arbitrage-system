@@ -419,6 +419,12 @@ impl CloudSqlPool {
                         updated_at_ms BIGINT NOT NULL,
                         payload_json TEXT NOT NULL
                     );
+                    CREATE TABLE IF NOT EXISTS exchange_ledger_snapshots (
+                        account_id VARCHAR(128) PRIMARY KEY,
+                        exchange VARCHAR(32) NOT NULL,
+                        updated_at_ms BIGINT NOT NULL,
+                        payload_json TEXT NOT NULL
+                    );
                 ";
                 sqlx::raw_sql(batched_pg_ddl)
                     .execute(pool)
@@ -495,6 +501,12 @@ impl CloudSqlPool {
                     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
                     "CREATE TABLE IF NOT EXISTS exchange_catalog_snapshots (
                         exchange VARCHAR(32) PRIMARY KEY,
+                        updated_at_ms BIGINT NOT NULL,
+                        payload_json LONGTEXT NOT NULL
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+                    "CREATE TABLE IF NOT EXISTS exchange_ledger_snapshots (
+                        account_id VARCHAR(128) PRIMARY KEY,
+                        exchange VARCHAR(32) NOT NULL,
                         updated_at_ms BIGINT NOT NULL,
                         payload_json LONGTEXT NOT NULL
                     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
@@ -1933,6 +1945,7 @@ impl CloudSqlPool {
                 for sql in [
                     "DELETE FROM executions",
                     "DELETE FROM hedged_positions",
+                    "DELETE FROM exchange_ledger_snapshots",
                     "DELETE FROM system_alerts",
                     "DELETE FROM audit_logs",
                     "DELETE FROM config_versions",
@@ -1946,6 +1959,7 @@ impl CloudSqlPool {
                     "DELETE FROM executions",
                     "DELETE FROM detected_opportunities",
                     "DELETE FROM hedged_positions",
+                    "DELETE FROM exchange_ledger_snapshots",
                     "DELETE FROM system_alerts",
                     "DELETE FROM audit_logs",
                     "DELETE FROM config_versions",
@@ -1953,6 +1967,102 @@ impl CloudSqlPool {
                     sqlx::query(sql).execute(pool).await?;
                 }
                 Ok(())
+            }),
+        }
+    }
+
+    /// 持久化单个交易所账户最新同步的委托订单、成交明细与合约仓位账本快照。
+    pub fn upsert_exchange_ledger_json(
+        &self,
+        account_id: &str,
+        exchange: &str,
+        updated_at_ms: i64,
+        payload_json: &str,
+    ) -> Result<()> {
+        match &self.backend {
+            CloudDriverPool::Postgres(pool) => self.block_on(async {
+                sqlx::query(
+                    "INSERT INTO exchange_ledger_snapshots (account_id, exchange, updated_at_ms, payload_json)
+                     VALUES ($1, $2, $3, $4)
+                     ON CONFLICT (account_id) DO UPDATE SET
+                        exchange = EXCLUDED.exchange,
+                        updated_at_ms = EXCLUDED.updated_at_ms,
+                        payload_json = EXCLUDED.payload_json",
+                )
+                .bind(account_id)
+                .bind(exchange)
+                .bind(updated_at_ms)
+                .bind(payload_json)
+                .execute(pool)
+                .await?;
+                Ok(())
+            }),
+            CloudDriverPool::Mysql(pool) => self.block_on(async {
+                sqlx::query(
+                    "INSERT INTO exchange_ledger_snapshots (account_id, exchange, updated_at_ms, payload_json)
+                     VALUES (?, ?, ?, ?)
+                     ON DUPLICATE KEY UPDATE
+                        exchange = VALUES(exchange),
+                        updated_at_ms = VALUES(updated_at_ms),
+                        payload_json = VALUES(payload_json)",
+                )
+                .bind(account_id)
+                .bind(exchange)
+                .bind(updated_at_ms)
+                .bind(payload_json)
+                .execute(pool)
+                .await?;
+                Ok(())
+            }),
+        }
+    }
+
+    /// 加载所有已持久化的交易所账户订单、成交与仓位账本快照 JSON 列表。
+    pub fn load_exchange_ledgers_json(&self) -> Result<Vec<String>> {
+        match &self.backend {
+            CloudDriverPool::Postgres(pool) => self.block_on(async {
+                let rows = sqlx::query(
+                    "SELECT payload_json FROM exchange_ledger_snapshots ORDER BY account_id ASC",
+                )
+                .fetch_all(pool)
+                .await?;
+                Ok(rows
+                    .into_iter()
+                    .filter_map(|r| r.try_get::<String, _>(0).ok())
+                    .collect())
+            }),
+            CloudDriverPool::Mysql(pool) => self.block_on(async {
+                let rows = sqlx::query(
+                    "SELECT payload_json FROM exchange_ledger_snapshots ORDER BY account_id ASC",
+                )
+                .fetch_all(pool)
+                .await?;
+                Ok(rows
+                    .into_iter()
+                    .filter_map(|r| r.try_get::<String, _>(0).ok())
+                    .collect())
+            }),
+        }
+    }
+
+    /// 删除指定账户对应的已持久化交易所订单与仓位账本快照。
+    pub fn delete_exchange_ledger(&self, account_id: &str) -> Result<bool> {
+        match &self.backend {
+            CloudDriverPool::Postgres(pool) => self.block_on(async {
+                let res =
+                    sqlx::query("DELETE FROM exchange_ledger_snapshots WHERE account_id = $1")
+                        .bind(account_id)
+                        .execute(pool)
+                        .await?;
+                Ok(res.rows_affected() > 0)
+            }),
+            CloudDriverPool::Mysql(pool) => self.block_on(async {
+                let res =
+                    sqlx::query("DELETE FROM exchange_ledger_snapshots WHERE account_id = ?")
+                        .bind(account_id)
+                        .execute(pool)
+                        .await?;
+                Ok(res.rows_affected() > 0)
             }),
         }
     }

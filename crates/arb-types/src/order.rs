@@ -111,3 +111,112 @@ pub struct ExecutionReport {
     pub timestamp_ms: i64,
     pub notes: String,
 }
+
+/// 从真实交易所 API 同步回来的单笔委托订单记录（覆盖当前挂单、部分成交、全部成交、已撤单与拒单）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExchangeSyncedOrder {
+    pub uid: String,
+    #[serde(default)]
+    pub account_id: String,
+    pub exchange: ExchangeId,
+    pub symbol: String,
+    pub instrument: InstrumentType,
+    pub order_id: String,
+    #[serde(default)]
+    pub client_order_id: String,
+    pub side: Side,
+    pub order_type: String,
+    pub status: String,
+    pub price: Decimal,
+    pub avg_fill_price: Decimal,
+    pub orig_qty: Decimal,
+    pub executed_qty: Decimal,
+    pub notional_usd: Decimal,
+    #[serde(default)]
+    pub reduce_only: bool,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// 从真实交易所 API 同步回来的单笔撮合成交明细（Fill / Trade Execution）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExchangeSyncedTrade {
+    pub uid: String,
+    #[serde(default)]
+    pub account_id: String,
+    pub exchange: ExchangeId,
+    pub symbol: String,
+    pub instrument: InstrumentType,
+    pub trade_id: String,
+    pub order_id: String,
+    pub side: Side,
+    pub role: String,
+    pub price: Decimal,
+    pub qty: Decimal,
+    pub quote_qty_usd: Decimal,
+    pub fee: Decimal,
+    pub fee_asset: String,
+    pub realized_pnl_usd: Decimal,
+    pub timestamp_ms: i64,
+}
+
+/// 从真实交易所 API 同步回来的合约账户当前在途仓位快照。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExchangeSyncedPosition {
+    pub uid: String,
+    #[serde(default)]
+    pub account_id: String,
+    pub exchange: ExchangeId,
+    pub symbol: String,
+    pub instrument: InstrumentType,
+    pub direction: String,
+    pub quantity: Decimal,
+    pub notional_usd: Decimal,
+    pub entry_price: Decimal,
+    pub mark_price: Decimal,
+    pub liquidation_price: Option<Decimal>,
+    pub unrealized_pnl_usd: Decimal,
+    #[serde(default)]
+    pub cumulative_funding_usd: Decimal,
+    pub leverage: Decimal,
+    pub margin_mode: String,
+    pub margin_used_usd: Decimal,
+    pub updated_at_ms: i64,
+}
+
+/// 单个已配置密钥的交易所账户最近一次订单、成交与仓位账本同步状态。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExchangeAccountLedgerStatus {
+    #[serde(default)]
+    pub account_id: String,
+    pub exchange: ExchangeId,
+    pub last_synced_at_ms: i64,
+    pub sync_ok: bool,
+    pub open_orders_count: usize,
+    pub synced_orders_count: usize,
+    pub synced_trades_count: usize,
+    pub open_positions_count: usize,
+    pub error_message: Option<String>,
+}
+
+/// 跨交易所统一聚合的真实委托订单、成交明细与实时合约仓位总账快照（同时供管理台与只读观测台消费）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExchangeLedgerSnapshot {
+    pub last_synced_at_ms: i64,
+    pub open_orders_count: usize,
+    pub total_orders_count: usize,
+    pub total_trades_count: usize,
+    pub open_positions_count: usize,
+    pub total_position_notional_usd: Decimal,
+    pub total_unrealized_pnl_usd: Decimal,
+    pub total_realized_pnl_usd: Decimal,
+    pub total_fees_usd: Decimal,
+    #[serde(default)]
+    pub account_statuses: Vec<ExchangeAccountLedgerStatus>,
+    #[serde(default)]
+    pub positions: Vec<ExchangeSyncedPosition>,
+    #[serde(default)]
+    pub orders: Vec<ExchangeSyncedOrder>,
+    #[serde(default)]
+    pub trades: Vec<ExchangeSyncedTrade>,
+}

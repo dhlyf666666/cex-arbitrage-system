@@ -76,6 +76,23 @@ impl AccountPortfolio {
         }
     }
 
+    /// 原子替换指定交易所的全部实时永续合约持仓净数量快照（正数为多头、负数为空头，平仓归零自动移除）。
+    pub fn replace_exchange_perp_positions(
+        &self,
+        exchange: ExchangeId,
+        signed_positions: HashMap<String, Decimal>,
+    ) {
+        let mut guard = self.inner.write();
+        guard.perp_positions.retain(|(ex, _), _| *ex != exchange);
+        for (symbol, signed_qty) in signed_positions {
+            if signed_qty.abs() > dec!(0.0000001) {
+                guard
+                    .perp_positions
+                    .insert((exchange, symbol.trim().to_uppercase()), signed_qty);
+            }
+        }
+    }
+
     pub fn spot_balance(&self, exchange: ExchangeId, asset: &str) -> Decimal {
         self.inner
             .read()

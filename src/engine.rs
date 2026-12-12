@@ -372,6 +372,8 @@ pub struct DashboardStatePayload {
     pub instances: Vec<StrategyInstance>,
     #[serde(default)]
     pub live_strategies: Vec<InstanceLiveMonitorView>,
+    #[serde(default)]
+    pub exchange_ledger: crate::types::ExchangeLedgerSnapshot,
     pub subscriptions: SubscriptionPlanSnapshot,
     pub waterfall: PnlWaterfallSnapshot,
     pub dust: Vec<DustItemView>,
@@ -472,6 +474,7 @@ pub struct ArbitrageEngine {
     pub strategy_engine: StrategyEngine,
     pub risk_engine: RiskEngine,
     pub portfolio: AccountPortfolio,
+    pub exchange_ledger: crate::execution::exchange_ledger::ExchangeLedgerStore,
     pub coordinator: ExecutionCoordinator,
     dynamic_executor: Arc<dyn ExchangeExecutor>,
     paper_executor: PaperExecutor,
@@ -552,6 +555,14 @@ impl ArbitrageEngine {
             &initial_cfg.paper,
             &initial_cfg.exchanges.enabled_exchanges(),
         );
+        let exchange_ledger =
+            crate::execution::exchange_ledger::ExchangeLedgerStore::new_with_db(Some(db.clone()));
+        for ex in ExchangeId::ALL {
+            let hydrated_perp = exchange_ledger.signed_perp_positions_by_exchange(ex);
+            if !hydrated_perp.is_empty() {
+                portfolio.replace_exchange_perp_positions(ex, hydrated_perp);
+            }
+        }
         // 仅在显式开启演示种子模式时注入 ARB/USDT 沙盒测试库存
         if initial_cfg.seed_demo_data {
             for ex in initial_cfg.exchanges.enabled_exchanges() {
@@ -652,6 +663,7 @@ impl ArbitrageEngine {
             strategy_engine,
             risk_engine,
             portfolio,
+            exchange_ledger,
             coordinator,
             dynamic_executor: dynamic_exec,
             paper_executor,
@@ -2140,6 +2152,10 @@ impl ArbitrageEngine {
             rules: self.rule_engine.list_rules(),
             instances: self.rule_engine.list_instances(),
             live_strategies,
+            exchange_ledger: self.exchange_ledger.snapshot(
+                crate::execution::exchange_ledger::WS_LEDGER_ORDERS_CAP,
+                crate::execution::exchange_ledger::WS_LEDGER_TRADES_CAP,
+            ),
             subscriptions: self.sub_governor.compact_ws_snapshot(),
             waterfall: self.oms.waterfall_snapshot(),
             dust: self.oms.list_dust(&self.store),
@@ -2244,11 +2260,103 @@ impl ArbitrageEngine {
                 self.portfolio.replace_exchange_spot_balances(ex, merged);
             }
         }
+        self.sync_live_exchange_ledger_with_client(&client).await;
         self.treasury
             .hlp_vault
             .refresh_remote_telemetry(&self.account_registry)
             .await;
         self.publish_rcu_snapshot();
+    }
+
+    /// 立即同步所有已启用实盘/测试网账户的真实委托订单、成交明细与合约仓位，并广播最新快照。
+    pub async fn sync_live_exchange_ledger(&self) {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(6000))
+            .build()
+            .unwrap_or_default();
+        self.sync_live_exchange_ledger_with_client(&client).await;
+        self.publish_rcu_snapshot();
+    }
+
+    /// 使用共享 HTTP 客户端并发拉取所有有效实盘/测试网账户的真实委托订单、成交明细与合约仓位，并同步更新风控持仓敞口。
+    async fn sync_live_exchange_ledger_with_client(&self, client: &reqwest::Client) {
+        let accounts = self.account_registry.list();
+        let live_accs: Vec<crate::accounts::ExchangeAccount> = accounts
+            .into_iter()
+            .filter(|a| {
+                a.enabled
+                    && a.environment != crate::accounts::AccountEnvironment::LocalPaper
+                    && a.has_api_credentials()
+            })
+            .collect();
+
+        let active_ids: std::collections::HashSet<String> =
+            live_accs.iter().map(|a| a.account_id.clone()).collect();
+        self.exchange_ledger.retain_active_accounts(&active_ids);
+
+        let exec_hint_syms = self.collect_recent_execution_symbols();
+        let wallet_views = self.portfolio.snapshot_wallets(&self.store);
+
+        for acc in &live_accs {
+            let Ok((key, sec, pass)) = self.account_registry.decrypt_credentials(&acc.account_id)
+            else {
+                continue;
+            };
+            let mut hints = self.exchange_ledger.known_symbols_for_account(&acc.account_id);
+            for sym in &exec_hint_syms {
+                if !hints.contains(sym) {
+                    hints.push(sym.clone());
+                }
+            }
+            let spot_assets: Vec<String> = wallet_views
+                .iter()
+                .find(|w| w.exchange == acc.exchange)
+                .map(|w| w.spot_balances.keys().cloned().collect())
+                .unwrap_or_default();
+            let query = crate::execution::exchange_ledger::ExchangeLedgerQuery {
+                account_id: &acc.account_id,
+                wallet: crate::execution::live::WalletBalanceQuery {
+                    exchange: acc.exchange,
+                    is_testnet: acc.environment
+                        == crate::accounts::AccountEnvironment::ExchangeTestnet,
+                    api_key: &key,
+                    api_secret: &sec,
+                    passphrase: &pass,
+                    clock_offset_ms: acc.clock_offset_ms,
+                },
+                hint_symbols: &hints,
+                spot_assets: &spot_assets,
+            };
+            let pull =
+                crate::execution::exchange_ledger::fetch_account_exchange_ledger(client, &query)
+                    .await;
+            self.exchange_ledger.ingest_account_pull(pull);
+        }
+
+        let seed_demo = self.config_mgr.get().seed_demo_data;
+        for ex in ExchangeId::ALL {
+            let has_live_on_ex = live_accs.iter().any(|a| a.exchange == ex);
+            if has_live_on_ex {
+                let perp_map = self.exchange_ledger.signed_perp_positions_by_exchange(ex);
+                self.portfolio.replace_exchange_perp_positions(ex, perp_map);
+            } else if !seed_demo {
+                self.portfolio
+                    .replace_exchange_perp_positions(ex, std::collections::HashMap::new());
+            }
+        }
+    }
+
+    fn collect_recent_execution_symbols(&self) -> Vec<String> {
+        let guard = self.telemetry.read();
+        let mut out = Vec::new();
+        for ex in guard.recent_executions.iter().take(20) {
+            for leg in &ex.leg_results {
+                if !out.contains(&leg.symbol) {
+                    out.push(leg.symbol.clone());
+                }
+            }
+        }
+        out
     }
 
     /// 解密单个账户凭证并拉取该账户在对应交易所的真实资产余额。
@@ -2304,9 +2412,12 @@ impl ArbitrageEngine {
 
         self.db.clear_runtime_history()?;
         self.position_mgr.clear_all();
+        self.exchange_ledger.clear_all();
         for ex in ExchangeId::ALL {
             self.portfolio
                 .replace_exchange_spot_balances(ex, std::collections::HashMap::new());
+            self.portfolio
+                .replace_exchange_perp_positions(ex, std::collections::HashMap::new());
         }
         if let Some(rt_path) = self.config_mgr.runtime_file_path() {
             let _ = std::fs::remove_file(rt_path);

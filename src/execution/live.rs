@@ -1199,7 +1199,7 @@ pub struct WalletBalanceQuery<'a> {
 const BALANCE_RECV_WINDOW_MS: u64 = 10_000;
 
 /// 从交易所返回字段中提取高精度十进制数（兼容字符串与浮点数 JSON 值）。
-fn parse_json_decimal(val: Option<&Value>) -> Decimal {
+pub(crate) fn parse_json_decimal(val: Option<&Value>) -> Decimal {
     let Some(v) = val else {
         return Decimal::ZERO;
     };

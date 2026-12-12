@@ -61,6 +61,16 @@ pub enum InstrumentType {
     Perp,
 }
 
+impl InstrumentType {
+    /// 返回市场类型的标准小写标识。
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            InstrumentType::Spot => "spot",
+            InstrumentType::Perp => "perp",
+        }
+    }
+}
+
 impl fmt::Display for InstrumentType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

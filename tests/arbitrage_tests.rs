@@ -6436,3 +6436,319 @@ async fn test_view_scoped_ws_slicing_and_live_strategy_runtime_monitor() {
     assert_eq!(rt_body["detail"]["filled_trades_count"], 1);
     assert_eq!(rt_body["detail"]["recent_candidates"].as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn test_exchange_ledger_parsers_across_hyperliquid_binance_okx_and_bybit() {
+    use cex_arbitrage_system::execution::exchange_ledger::{
+        normalize_exchange_symbol, parse_binance_futures_positions, parse_binance_orders,
+        parse_binance_trades, parse_bybit_executions, parse_bybit_orders, parse_bybit_positions,
+        parse_hyperliquid_historical_orders, parse_hyperliquid_open_orders,
+        parse_hyperliquid_positions, parse_hyperliquid_user_fills, parse_okx_fills,
+        parse_okx_orders, parse_okx_positions,
+    };
+    use cex_arbitrage_system::types::Side;
+    use std::collections::HashMap;
+
+    assert_eq!(normalize_exchange_symbol("BTCUSDT", "USDT"), "BTC/USDT");
+    assert_eq!(normalize_exchange_symbol("ETH-USDT-SWAP", "USDT"), "ETH/USDT");
+
+    let hl_state = json!({
+        "time": 1_765_500_000_000i64,
+        "assetPositions": [{
+            "position": {
+                "coin": "HYPE", "szi": "-5.0", "entryPx": "20.0", "positionValue": "102.5",
+                "unrealizedPnl": "-2.5", "liquidationPx": "39.0", "marginUsed": "20.5",
+                "leverage": { "type": "cross", "value": 5 },
+                "cumFunding": { "sinceOpen": "-0.42" }
+            }
+        }]
+    });
+    let hl_pos = parse_hyperliquid_positions("acc-hl-01", &hl_state);
+    assert_eq!(hl_pos.len(), 1);
+    assert_eq!(hl_pos[0].symbol, "HYPE/USDT");
+    assert_eq!(hl_pos[0].direction, "SHORT");
+    assert_eq!(hl_pos[0].cumulative_funding_usd, dec!(0.42));
+
+    let hl_open = parse_hyperliquid_open_orders(
+        "acc-hl-01",
+        &json!([{ "coin": "SOL", "side": "B", "limitPx": "150.0", "sz": "0.4", "origSz": "1.0", "oid": 9001, "timestamp": 1000 }]),
+    );
+    assert_eq!(hl_open[0].status, "PARTIALLY_FILLED");
+    assert_eq!(hl_open[0].executed_qty, dec!(0.6));
+
+    let hl_hist = parse_hyperliquid_historical_orders(
+        "acc-hl-01",
+        &json!([{ "order": { "coin": "SOL", "side": "A", "limitPx": "152.0", "sz": "0.0", "origSz": "1.0", "oid": 9002, "timestamp": 1100 }, "status": "filled", "statusTimestamp": 1200 }]),
+    );
+    assert_eq!(hl_hist[0].status, "FILLED");
+    assert_eq!(hl_hist[0].side, Side::Sell);
+
+    let hl_fills = parse_hyperliquid_user_fills(
+        "acc-hl-01",
+        &json!([{ "coin": "SOL", "px": "152.0", "sz": "1.0", "side": "A", "time": 1200, "closedPnl": "1.8", "oid": 9002, "crossed": false, "fee": "0.02", "tid": 77 }]),
+    );
+    assert_eq!(hl_fills[0].role, "MAKER");
+    assert_eq!(hl_fills[0].realized_pnl_usd, dec!(1.8));
+
+    let mut bn_funding = HashMap::new();
+    bn_funding.insert("NEAR/USDT".to_string(), dec!(0.15));
+    let bn_pos = parse_binance_futures_positions(
+        "acc-bn-01",
+        &json!([{ "symbol": "NEARUSDT", "positionAmt": "10", "entryPrice": "5.0", "markPrice": "5.2", "unRealizedProfit": "2.0", "liquidationPrice": "2.1", "leverage": "5", "marginType": "isolated", "notional": "52.0", "updateTime": 2000 }]),
+        &bn_funding,
+    );
+    assert_eq!(bn_pos[0].symbol, "NEAR/USDT");
+    assert_eq!(bn_pos[0].cumulative_funding_usd, dec!(0.15));
+    let bn_ord = parse_binance_orders(
+        "acc-bn-01",
+        InstrumentType::Perp,
+        &json!([{ "symbol": "NEARUSDT", "orderId": 101, "clientOrderId": "c1", "price": "5.0", "origQty": "10", "executedQty": "10", "cumQuote": "50.0", "status": "FILLED", "type": "LIMIT", "side": "BUY", "time": 1900, "updateTime": 2000 }]),
+    );
+    assert_eq!(bn_ord[0].avg_fill_price, dec!(5.0));
+    let bn_trd = parse_binance_trades(
+        "acc-bn-01",
+        InstrumentType::Perp,
+        &json!([{ "symbol": "NEARUSDT", "id": 501, "orderId": 101, "side": "BUY", "price": "5.0", "qty": "10", "quoteQty": "50.0", "realizedPnl": "0.0", "commission": "0.02", "commissionAsset": "USDT", "time": 2000, "maker": true }]),
+    );
+    assert_eq!(bn_trd[0].role, "MAKER");
+
+    let okx_pos = parse_okx_positions(
+        "acc-okx",
+        &json!({ "data": [{ "instId": "ETH-USDT-SWAP", "posSide": "net", "pos": "-2", "avgPx": "3000", "markPx": "2990", "upl": "20", "lever": "3", "mgnMode": "cross", "notionalUsd": "5980" }] }),
+    );
+    assert_eq!(okx_pos[0].direction, "SHORT");
+    let okx_ord = parse_okx_orders(
+        "acc-okx",
+        &json!({ "data": [{ "instType": "SWAP", "instId": "ETH-USDT-SWAP", "ordId": "81", "px": "3000", "sz": "2", "accFillSz": "2", "avgPx": "3000", "side": "sell", "ordType": "limit", "state": "filled", "cTime": "3000", "uTime": "3005" }] }),
+    );
+    assert_eq!(okx_ord[0].status, "FILLED");
+    let okx_fills = parse_okx_fills(
+        "acc-okx",
+        &json!({ "data": [{ "instType": "SWAP", "instId": "ETH-USDT-SWAP", "tradeId": "91", "ordId": "81", "fillPx": "3000", "fillSz": "2", "side": "sell", "execType": "T", "fee": "-0.36", "feeCcy": "USDT", "fillPnl": "1.2", "ts": "3005" }] }),
+    );
+    assert_eq!(okx_fills[0].fee, dec!(0.36));
+
+    let byb_pos = parse_bybit_positions(
+        "acc-byb",
+        &json!({ "result": { "list": [{ "symbol": "SOLUSDT", "side": "Buy", "size": "3", "avgPrice": "140", "markPrice": "142", "positionValue": "426", "unrealisedPnl": "6", "leverage": "4", "tradeMode": 0, "positionIM": "106.5" }] } }),
+    );
+    assert_eq!(byb_pos[0].direction, "LONG");
+    let byb_ord = parse_bybit_orders(
+        "acc-byb",
+        InstrumentType::Perp,
+        &json!({ "result": { "list": [{ "symbol": "SOLUSDT", "orderId": "b1", "side": "Buy", "orderType": "Limit", "price": "140", "qty": "3", "cumExecQty": "3", "cumExecValue": "420", "avgPrice": "140", "orderStatus": "Filled", "createdTime": "4000" }] } }),
+    );
+    assert_eq!(byb_ord[0].status, "FILLED");
+    let byb_trd = parse_bybit_executions(
+        "acc-byb",
+        InstrumentType::Perp,
+        &json!({ "result": { "list": [{ "symbol": "SOLUSDT", "execId": "e1", "orderId": "b1", "side": "Buy", "execPrice": "140", "execQty": "3", "execValue": "420", "execFee": "0.084", "isMaker": false, "closedPnl": "0", "execTime": "4001" }] } }),
+    );
+    assert_eq!(byb_trd[0].role, "TAKER");
+}
+
+#[tokio::test]
+async fn test_exchange_ledger_store_persistence_portfolio_sync_endpoints_and_desk_sanitization() {
+    use cex_arbitrage_system::execution::exchange_ledger::{
+        AccountLedgerPullResult, ExchangeLedgerStore,
+    };
+    use cex_arbitrage_system::persistence::RelationalStore;
+    use cex_arbitrage_system::types::{
+        ExchangeSyncedOrder, ExchangeSyncedPosition, ExchangeSyncedTrade, Side,
+    };
+    use cex_arbitrage_system::web::ws_scope::WsScopedCursor;
+
+    let sqlite_dir = std::env::temp_dir().join(format!(
+        "arb_ledger_test_{}",
+        Utc::now().timestamp_nanos_opt().unwrap_or(1)
+    ));
+    let db = RelationalStore::open(Some(&sqlite_dir)).unwrap();
+    let store = ExchangeLedgerStore::new_with_db(Some(db.clone()));
+
+    let mk_order = |status: &str, exec_qty: Decimal, ts: i64| ExchangeSyncedOrder {
+        uid: "hyperliquid:perp:1001".to_string(),
+        account_id: "acc-hl-live".to_string(),
+        exchange: ExchangeId::Hyperliquid,
+        symbol: "AERO/USDT".to_string(),
+        instrument: InstrumentType::Perp,
+        order_id: "1001".to_string(),
+        client_order_id: "cl-1".to_string(),
+        side: Side::Sell,
+        order_type: "LIMIT".to_string(),
+        status: status.to_string(),
+        price: dec!(1.25),
+        avg_fill_price: dec!(1.25),
+        orig_qty: dec!(20),
+        executed_qty: exec_qty,
+        notional_usd: dec!(25),
+        reduce_only: false,
+        created_at_ms: 1000,
+        updated_at_ms: ts,
+    };
+
+    // 1. Open resting order transitions cleanly to FILLED without leaving stale OPEN duplicate
+    store.ingest_account_pull(AccountLedgerPullResult {
+        account_id: "acc-hl-live".to_string(),
+        exchange: ExchangeId::Hyperliquid,
+        synced_at_ms: 1000,
+        sync_ok: true,
+        error_message: None,
+        positions: Vec::new(),
+        orders: vec![mk_order("OPEN", dec!(0), 1000)],
+        trades: Vec::new(),
+    });
+    assert_eq!(store.snapshot(50, 50).open_orders_count, 1);
+
+    let live_pos = ExchangeSyncedPosition {
+        uid: "acc-hl-live:hyperliquid:AERO/USDT:SHORT".to_string(),
+        account_id: "acc-hl-live".to_string(),
+        exchange: ExchangeId::Hyperliquid,
+        symbol: "AERO/USDT".to_string(),
+        instrument: InstrumentType::Perp,
+        direction: "SHORT".to_string(),
+        quantity: dec!(20),
+        notional_usd: dec!(25),
+        entry_price: dec!(1.25),
+        mark_price: dec!(1.24),
+        liquidation_price: Some(dec!(2.40)),
+        unrealized_pnl_usd: dec!(0.20),
+        cumulative_funding_usd: dec!(0.03),
+        leverage: dec!(5),
+        margin_mode: "cross".to_string(),
+        margin_used_usd: dec!(5),
+        updated_at_ms: 2000,
+    };
+    let live_trd = ExchangeSyncedTrade {
+        uid: "hyperliquid:perp:t-99".to_string(),
+        account_id: "acc-hl-live".to_string(),
+        exchange: ExchangeId::Hyperliquid,
+        symbol: "AERO/USDT".to_string(),
+        instrument: InstrumentType::Perp,
+        trade_id: "t-99".to_string(),
+        order_id: "1001".to_string(),
+        side: Side::Sell,
+        role: "MAKER".to_string(),
+        price: dec!(1.25),
+        qty: dec!(20),
+        quote_qty_usd: dec!(25),
+        fee: dec!(0.0038),
+        fee_asset: "USDC".to_string(),
+        realized_pnl_usd: dec!(0),
+        timestamp_ms: 2000,
+    };
+    store.ingest_account_pull(AccountLedgerPullResult {
+        account_id: "acc-hl-live".to_string(),
+        exchange: ExchangeId::Hyperliquid,
+        synced_at_ms: 2000,
+        sync_ok: true,
+        error_message: None,
+        positions: vec![live_pos.clone()],
+        orders: vec![mk_order("FILLED", dec!(20), 2000)],
+        trades: vec![live_trd.clone()],
+    });
+    // Transient failed pull preserves historical ledger rows while flagging sync_ok = false
+    store.ingest_account_pull(AccountLedgerPullResult {
+        account_id: "acc-hl-live".to_string(),
+        exchange: ExchangeId::Hyperliquid,
+        synced_at_ms: 3000,
+        sync_ok: false,
+        error_message: Some("timeout".to_string()),
+        positions: Vec::new(),
+        orders: Vec::new(),
+        trades: Vec::new(),
+    });
+
+    // Restart hydration from SQLite preserves orders, fills & positions
+    let reloaded = ExchangeLedgerStore::new_with_db(Some(db));
+    let snap = reloaded.snapshot(50, 50);
+    assert_eq!(snap.open_orders_count, 0);
+    assert_eq!(snap.total_orders_count, 1);
+    assert_eq!(snap.total_trades_count, 1);
+    assert_eq!(snap.open_positions_count, 1);
+    assert!(!snap.account_statuses[0].sync_ok);
+
+    // 2. Engine endpoint, Portfolio exposure sync, WsScopedCursor & Desk account_id sanitization
+    let engine = ArbitrageEngine::new(SystemConfig::paper_sandbox_default());
+    engine.exchange_ledger.ingest_account_pull(AccountLedgerPullResult {
+        account_id: "acc-hl-live".to_string(),
+        exchange: ExchangeId::Hyperliquid,
+        synced_at_ms: 4000,
+        sync_ok: true,
+        error_message: None,
+        positions: vec![live_pos],
+        orders: vec![mk_order("FILLED", dec!(20), 4000)],
+        trades: vec![live_trd],
+    });
+    let signed_perp = engine
+        .exchange_ledger
+        .signed_perp_positions_by_exchange(ExchangeId::Hyperliquid);
+    engine
+        .portfolio
+        .replace_exchange_perp_positions(ExchangeId::Hyperliquid, signed_perp);
+    assert_eq!(
+        engine
+            .portfolio
+            .perp_position(ExchangeId::Hyperliquid, "AERO/USDT"),
+        dec!(-20)
+    );
+
+    let full_json = serde_json::to_string(&engine.dashboard_snapshot()).unwrap();
+    let mut cursor = WsScopedCursor::new(Some("adm-exchange-ledger".to_string()));
+    let frame = cursor.build_immediate_frame(&full_json).unwrap();
+    let frame_val: Value = serde_json::from_str(&frame).unwrap();
+    assert_eq!(frame_val["exchange_ledger"]["open_positions_count"], 1);
+    assert!(frame_val.get("books").is_none());
+
+    let app = build_router(engine.clone());
+    let bearer = login_bearer(&app, "/api/auth/login", "admin", "admin123").await;
+    let admin_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/admin/exchange-ledger")
+                .header("authorization", &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(admin_res.status(), StatusCode::OK);
+    let admin_json: Value =
+        serde_json::from_slice(&to_bytes(admin_res.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    assert_eq!(
+        admin_json["exchange_ledger"]["positions"][0]["account_id"],
+        "acc-hl-live"
+    );
+
+    let desk_res = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/cluster/internal/desk-snapshot")
+                .header(
+                    cex_arbitrage_system::fleet::CLUSTER_TOKEN_HEADER,
+                    engine.fleet.cluster_secret(),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(desk_res.status(), StatusCode::OK);
+    let desk_json: Value =
+        serde_json::from_slice(&to_bytes(desk_res.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    assert!(desk_json["exchange_ledger"]["positions"][0]
+        .get("account_id")
+        .is_none());
+    assert!(desk_json["exchange_ledger"]["orders"][0]
+        .get("account_id")
+        .is_none());
+    assert!(desk_json["exchange_ledger"]["trades"][0]
+        .get("account_id")
+        .is_none());
+    assert_eq!(desk_json["exchange_ledger"]["positions"][0]["symbol"], "AERO/USDT");
+    let _ = std::fs::remove_dir_all(sqlite_dir);
+}
