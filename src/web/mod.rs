@@ -248,6 +248,30 @@ pub fn build_router(engine: ArbitrageEngine) -> Router {
             post(enterprise::internal_desk_auth_verify),
         )
         .route(
+            "/api/v1/cluster/internal/passkey/login/options",
+            post(enterprise::internal_desk_passkey_login_options),
+        )
+        .route(
+            "/api/v1/cluster/internal/passkey/login/verify",
+            post(enterprise::internal_desk_passkey_login_verify),
+        )
+        .route(
+            "/api/v1/cluster/internal/passkey/list",
+            post(enterprise::internal_desk_passkey_list),
+        )
+        .route(
+            "/api/v1/cluster/internal/passkey/register/options",
+            post(enterprise::internal_desk_passkey_register_options),
+        )
+        .route(
+            "/api/v1/cluster/internal/passkey/register/verify",
+            post(enterprise::internal_desk_passkey_register_verify),
+        )
+        .route(
+            "/api/v1/cluster/internal/passkey/delete",
+            post(enterprise::internal_desk_passkey_delete),
+        )
+        .route(
             "/api/v1/cluster/internal/user-status/:username",
             get(enterprise::internal_desk_user_status),
         )

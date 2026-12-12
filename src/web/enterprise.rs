@@ -213,7 +213,7 @@ pub async fn api_passkey_login_options(
     let rp_id = resolve_request_rp_id(&headers, req.rp_id.as_deref());
     match engine
         .rbac
-        .begin_passkey_login(req.username.as_deref(), &rp_id, &client_scope)
+        .begin_passkey_login(req.username.as_deref(), &rp_id, "admin", &client_scope)
     {
         Ok((challenge_id, challenge, rp_id, allow_ids)) => {
             let allow_credentials: Vec<_> = allow_ids
@@ -3613,4 +3613,313 @@ pub async fn internal_desk_executions_csv(
         engine.export_executions_csv(),
     )
         .into_response()
+}
+
+/// 校验内部集群 RPC 鉴权头并返回统一未授权响应（供观测端 Passkey 代理端点共用）。
+fn verify_internal_passkey_rpc(
+    headers: &HeaderMap,
+    engine: &ArbitrageEngine,
+    path: &str,
+) -> Result<(), axum::response::Response> {
+    if verify_internal_cluster_rpc(headers, engine, "POST", path) {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "Invalid or missing X-Cluster-Node-Token" })),
+        )
+            .into_response())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InternalDeskPasskeyLoginOptionsReq {
+    #[serde(default)]
+    pub username: Option<String>,
+    pub rp_id: String,
+    #[serde(default)]
+    pub client_scope: String,
+}
+
+/// 内部集群 RPC：为只读观测端（Desk）签发 Passkey 登录挑战。
+pub async fn internal_desk_passkey_login_options(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<InternalDeskPasskeyLoginOptionsReq>,
+) -> impl IntoResponse {
+    if let Err(resp) = verify_internal_passkey_rpc(
+        &headers,
+        &engine,
+        "/api/v1/cluster/internal/passkey/login/options",
+    ) {
+        return resp;
+    }
+    match engine.rbac.begin_passkey_login(
+        req.username.as_deref(),
+        &req.rp_id,
+        "desk",
+        &req.client_scope,
+    ) {
+        Ok((challenge_id, challenge, rp_id, allow_ids)) => {
+            let allow_credentials: Vec<_> = allow_ids
+                .into_iter()
+                .map(|id| json!({ "type": "public-key", "id": id }))
+                .collect();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "challenge_id": challenge_id,
+                    "publicKey": {
+                        "challenge": challenge,
+                        "rpId": rp_id,
+                        "timeout": 120000,
+                        "userVerification": "required",
+                        "allowCredentials": allow_credentials
+                    }
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InternalDeskPasskeyLoginVerifyReq {
+    pub challenge_id: String,
+    pub credential_id: String,
+    pub client_data_json: String,
+    pub authenticator_data: String,
+    pub signature: String,
+    #[serde(default)]
+    pub client_scope: String,
+}
+
+/// 内部集群 RPC：校验只读观测端（Desk）Passkey 登录断言，返回脱敏用户资料供观测端签发只读会话。
+pub async fn internal_desk_passkey_login_verify(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<InternalDeskPasskeyLoginVerifyReq>,
+) -> impl IntoResponse {
+    if let Err(resp) = verify_internal_passkey_rpc(
+        &headers,
+        &engine,
+        "/api/v1/cluster/internal/passkey/login/verify",
+    ) {
+        return resp;
+    }
+    match engine.rbac.complete_desk_passkey_login(
+        &req.challenge_id,
+        &req.credential_id,
+        &req.client_data_json,
+        &req.authenticator_data,
+        &req.signature,
+        &req.client_scope,
+    ) {
+        Ok(user) => {
+            engine.audit_store.record(
+                user.username.clone(),
+                "security",
+                "desk_passkey_login",
+                format!("Authenticated into Read-Only Desk via Passkey (role={:?})", user.role),
+                engine.config_mgr.version(),
+            );
+            (StatusCode::OK, Json(json!({ "ok": true, "user": user }))).into_response()
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            (
+                map_auth_error_status(&msg),
+                Json(json!({ "ok": false, "error": msg })),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InternalPasskeyUserReq {
+    pub username: String,
+}
+
+/// 内部集群 RPC：查询指定账号已绑定的 Passkey 列表（供只读观测端用户自管理）。
+pub async fn internal_desk_passkey_list(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<InternalPasskeyUserReq>,
+) -> impl IntoResponse {
+    if let Err(resp) =
+        verify_internal_passkey_rpc(&headers, &engine, "/api/v1/cluster/internal/passkey/list")
+    {
+        return resp;
+    }
+    let passkeys = engine.rbac.list_user_passkeys(&req.username);
+    (StatusCode::OK, Json(json!({ "ok": true, "passkeys": passkeys }))).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InternalPasskeyRegisterOptionsReq {
+    pub username: String,
+    pub display_name: String,
+    pub rp_id: String,
+    #[serde(default)]
+    pub client_scope: String,
+}
+
+/// 内部集群 RPC：为只读观测端已登录账号签发 Passkey 绑定挑战。
+pub async fn internal_desk_passkey_register_options(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<InternalPasskeyRegisterOptionsReq>,
+) -> impl IntoResponse {
+    if let Err(resp) = verify_internal_passkey_rpc(
+        &headers,
+        &engine,
+        "/api/v1/cluster/internal/passkey/register/options",
+    ) {
+        return resp;
+    }
+    match engine
+        .rbac
+        .begin_passkey_registration(&req.username, &req.rp_id, &req.client_scope)
+    {
+        Ok((challenge_id, challenge, rp_id, exclude_ids)) => {
+            let user_id_b64 = crate::security::passkey::encode_b64url(req.username.as_bytes());
+            let exclude_credentials: Vec<_> = exclude_ids
+                .into_iter()
+                .map(|id| json!({ "type": "public-key", "id": id }))
+                .collect();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "challenge_id": challenge_id,
+                    "publicKey": {
+                        "challenge": challenge,
+                        "rp": { "name": "ArbitrageOS Desk", "id": rp_id },
+                        "user": {
+                            "id": user_id_b64,
+                            "name": req.username,
+                            "displayName": req.display_name
+                        },
+                        "pubKeyCredParams": [
+                            { "type": "public-key", "alg": -7 }
+                        ],
+                        "timeout": 120000,
+                        "attestation": "none",
+                        "authenticatorSelection": {
+                            "residentKey": "preferred",
+                            "requireResidentKey": false,
+                            "userVerification": "required"
+                        },
+                        "excludeCredentials": exclude_credentials
+                    }
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InternalPasskeyRegisterVerifyReq {
+    pub username: String,
+    pub challenge_id: String,
+    #[serde(default)]
+    pub label: String,
+    pub credential_id: String,
+    pub public_key_spki: String,
+    pub client_data_json: String,
+    pub authenticator_data: String,
+    #[serde(default)]
+    pub client_scope: String,
+}
+
+/// 内部集群 RPC：完成只读观测端用户的 Passkey 绑定验签并持久化。
+pub async fn internal_desk_passkey_register_verify(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<InternalPasskeyRegisterVerifyReq>,
+) -> impl IntoResponse {
+    if let Err(resp) = verify_internal_passkey_rpc(
+        &headers,
+        &engine,
+        "/api/v1/cluster/internal/passkey/register/verify",
+    ) {
+        return resp;
+    }
+    match engine.rbac.complete_passkey_registration(
+        &req.username,
+        &req.challenge_id,
+        &req.label,
+        &req.credential_id,
+        &req.public_key_spki,
+        &req.client_data_json,
+        &req.authenticator_data,
+        &req.client_scope,
+    ) {
+        Ok(cred) => {
+            engine.audit_store.record(
+                req.username,
+                "security",
+                "desk_register_passkey",
+                format!("Registered Desk Passkey '{}' (rp_id={})", cred.label, cred.rp_id),
+                engine.config_mgr.version(),
+            );
+            (StatusCode::OK, Json(json!({ "ok": true, "passkey": cred }))).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InternalPasskeyDeleteReq {
+    pub username: String,
+    pub credential_id: String,
+}
+
+/// 内部集群 RPC：解绑指定账号下的 Passkey 凭据（供只读观测端用户自管理）。
+pub async fn internal_desk_passkey_delete(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<InternalPasskeyDeleteReq>,
+) -> impl IntoResponse {
+    if let Err(resp) = verify_internal_passkey_rpc(
+        &headers,
+        &engine,
+        "/api/v1/cluster/internal/passkey/delete",
+    ) {
+        return resp;
+    }
+    match engine.rbac.delete_user_passkey(&req.username, &req.credential_id) {
+        Ok(()) => {
+            engine.audit_store.record(
+                req.username,
+                "security",
+                "desk_delete_passkey",
+                "Removed a Passkey credential via Desk Portal".to_string(),
+                engine.config_mgr.version(),
+            );
+            (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
 }

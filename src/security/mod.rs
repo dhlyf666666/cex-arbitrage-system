@@ -1215,11 +1215,12 @@ impl RbacManager {
         Ok(())
     }
 
-    /// 签发管理台 Passkey 登录挑战（支持无用户名免输入一键登录，也支持填入用户名限定凭据）。
+    /// 签发 Passkey 登录挑战（支持无用户名免输入一键登录，按 `portal` 过滤允许访问该端点的账号）。
     pub fn begin_passkey_login(
         &self,
         username_opt: Option<&str>,
         raw_rp_id: &str,
+        portal: &str,
         client_scope: &str,
     ) -> Result<(String, String, String, Vec<String>)> {
         let rp_id = passkey::normalize_rp_id(raw_rp_id)?;
@@ -1228,6 +1229,7 @@ impl RbacManager {
         let normalized_user = username_opt
             .map(|s| s.trim().to_lowercase())
             .filter(|s| !s.is_empty());
+        let is_desk = portal.eq_ignore_ascii_case("desk");
 
         let allow_ids = {
             let guard = self.users.read();
@@ -1252,7 +1254,14 @@ impl RbacManager {
             } else {
                 guard
                     .values()
-                    .filter(|u| u.enabled && u.role.can_access_admin_portal())
+                    .filter(|u| {
+                        u.enabled
+                            && if is_desk {
+                                u.role.can_access_desk_portal()
+                            } else {
+                                u.role.can_access_admin_portal()
+                            }
+                    })
                     .flat_map(|u| u.passkeys.iter())
                     .filter(|p| p.rp_id == rp_id)
                     .map(|p| p.credential_id_b64.clone())
@@ -1270,20 +1279,19 @@ impl RbacManager {
         Ok((challenge_id, challenge_b64, rp_id, allow_ids))
     }
 
-    /// 校验 Passkey 登录断言签名，验签通过后原样衔接 Google Authenticator 二步认证流程。
+    /// 校验 Passkey 登录断言签名与端点权限，返回通过验签的账号记录（供管理台与只读观测端共用）。
     #[allow(clippy::too_many_arguments)]
-    pub fn complete_passkey_login(
+    fn verify_passkey_assertion_for_portal(
         &self,
         challenge_id: &str,
         credential_id_b64: &str,
         client_data_b64: &str,
         auth_data_b64: &str,
         signature_b64: &str,
-        totp_code: Option<&str>,
-        client_scope: &str,
-    ) -> Result<AdminLoginOutcome> {
-        let now_ms = Utc::now().timestamp_millis();
-        let scope = Self::normalize_client_scope(client_scope);
+        portal: &str,
+        scope: &str,
+        now_ms: i64,
+    ) -> Result<(String, String, RbacUser)> {
         let chg = self.consume_passkey_challenge(
             challenge_id,
             passkey::PasskeyChallengeKind::Login,
@@ -1316,10 +1324,17 @@ impl RbacManager {
         if !user_snapshot.enabled {
             anyhow::bail!("Account '{}' has been disabled", matched_key);
         }
-        if !user_snapshot.role.can_access_admin_portal() {
+        let is_desk = portal.eq_ignore_ascii_case("desk");
+        let portal_ok = if is_desk {
+            user_snapshot.role.can_access_desk_portal()
+        } else {
+            user_snapshot.role.can_access_admin_portal()
+        };
+        if !portal_ok {
             anyhow::bail!(
-                "Access Denied: Role '{:?}' is restricted to Read-Only Desk Portal",
-                user_snapshot.role
+                "Access Denied: Role '{:?}' is not permitted on {} portal",
+                user_snapshot.role,
+                portal
             );
         }
 
@@ -1350,7 +1365,6 @@ impl RbacManager {
             return Err(err);
         }
 
-        // 更新 Passkey 签名计数与最近使用时间并持久化
         let updated_user = {
             let mut guard = self.users.write();
             let user = guard
@@ -1366,11 +1380,67 @@ impl RbacManager {
                 }
                 slot.last_used_ms = Some(now_ms);
             }
+            if is_desk {
+                user.last_login_ms = Some(now_ms);
+            }
             user.clone()
         };
         self.persist_user(&updated_user);
+        Ok((matched_key, attempt_key, updated_user))
+    }
 
+    /// 校验管理台 Passkey 登录断言签名，验签通过后原样衔接 Google Authenticator 二步认证流程。
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_passkey_login(
+        &self,
+        challenge_id: &str,
+        credential_id_b64: &str,
+        client_data_b64: &str,
+        auth_data_b64: &str,
+        signature_b64: &str,
+        totp_code: Option<&str>,
+        client_scope: &str,
+    ) -> Result<AdminLoginOutcome> {
+        let now_ms = Utc::now().timestamp_millis();
+        let scope = Self::normalize_client_scope(client_scope);
+        let (matched_key, attempt_key, updated_user) = self.verify_passkey_assertion_for_portal(
+            challenge_id,
+            credential_id_b64,
+            client_data_b64,
+            auth_data_b64,
+            signature_b64,
+            "admin",
+            scope,
+            now_ms,
+        )?;
         self.finalize_admin_step1(matched_key, attempt_key, updated_user, totp_code, scope, now_ms)
+    }
+
+    /// 校验只读观测端（Desk）Passkey 登录断言签名，通过后直接返回脱敏用户资料供观测端签发只读会话。
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_desk_passkey_login(
+        &self,
+        challenge_id: &str,
+        credential_id_b64: &str,
+        client_data_b64: &str,
+        auth_data_b64: &str,
+        signature_b64: &str,
+        client_scope: &str,
+    ) -> Result<RbacUserPublic> {
+        let now_ms = Utc::now().timestamp_millis();
+        let scope = Self::normalize_client_scope(client_scope);
+        let (_, attempt_key, updated_user) = self.verify_passkey_assertion_for_portal(
+            challenge_id,
+            credential_id_b64,
+            client_data_b64,
+            auth_data_b64,
+            signature_b64,
+            "desk",
+            scope,
+            now_ms,
+        )?;
+        self.failed_attempts.write().remove(&attempt_key);
+        Ok(RbacUserPublic::from(&updated_user))
     }
 
     /// 管理台登录第二步认证：凭首步签发的挑战令牌与 6 位 Google Authenticator 动态码完成首次绑定或二次校验并签发会话。
