@@ -171,6 +171,7 @@ async fn main() -> Result<()> {
     engine.cluster.attach_wal_telemetry(wal_tel);
     engine.publish_rcu_snapshot();
 
+    let leverage_handle = engine.fleet.spawn_leverage_checks(engine.clone(), shutdown_rx.clone())?;
     let watchdog_handle = engine
         .fleet
         .spawn_watchdog(engine.clone(), shutdown_rx.clone());
@@ -189,12 +190,11 @@ async fn main() -> Result<()> {
         }
     });
 
-    // 后台非阻塞自动检测各交易所账户的服务器时区、推荐部署地区与时钟偏移，并周期性同步实盘账户真实钱包余额
+    // 首次校时后和每轮定期校时后检查密钥，余额同步无需等待密钥验证。
     let probe_engine = engine.clone();
     let mut probe_shutdown = shutdown_rx.clone();
     let probe_handle = tokio::spawn(async move {
-        probe_engine.auto_detect_all_accounts().await;
-        probe_engine.sync_live_exchange_balances().await;
+        probe_engine.sync_calibrated_accounts().await;
         tokio::select! {
             _ = probe_shutdown.changed() => return,
             _ = tokio::time::sleep(Duration::from_millis(3500)) => {
@@ -202,7 +202,9 @@ async fn main() -> Result<()> {
                 probe_engine.sync_live_exchange_balances().await;
             }
         }
-        let mut balance_ticker = tokio::time::interval(Duration::from_secs(20));
+        const BALANCE_INTERVAL: Duration = Duration::from_secs(20);
+        const CALIBRATION_TICKS: u64 = 6;
+        let mut balance_ticker = tokio::time::interval(BALANCE_INTERVAL);
         balance_ticker.tick().await;
         let mut tick_idx = 0u64;
         loop {
@@ -210,9 +212,6 @@ async fn main() -> Result<()> {
                 _ = probe_shutdown.changed() => break,
                 _ = balance_ticker.tick() => {
                     tick_idx += 1;
-                    if tick_idx.is_multiple_of(6) {
-                        probe_engine.auto_detect_all_accounts().await;
-                    }
                     if tick_idx.is_multiple_of(1080) {
                         let db_maint = probe_engine.db.clone();
                         let _ = tokio::task::spawn_blocking(move || {
@@ -220,7 +219,11 @@ async fn main() -> Result<()> {
                         })
                         .await;
                     }
-                    probe_engine.sync_live_exchange_balances().await;
+                    if tick_idx.is_multiple_of(CALIBRATION_TICKS) {
+                        probe_engine.sync_calibrated_accounts().await;
+                    } else {
+                        probe_engine.sync_live_exchange_balances().await;
+                    }
                 }
             }
         }
@@ -289,6 +292,7 @@ async fn main() -> Result<()> {
         })
         .await?;
 
+    leverage_handle.await?;
     let _ = watchdog_handle.await;
     let _ = rcu_handle.await;
     let _ = probe_handle.await;

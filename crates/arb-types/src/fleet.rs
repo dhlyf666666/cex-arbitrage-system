@@ -100,6 +100,30 @@ pub struct StrategyAssignmentLease {
     pub max_loss_usd: Decimal,
     #[serde(default)]
     pub remaining_loss_budget_usd: Option<Decimal>,
+    /// 单策略目标最优永续合约杠杆倍数。
+    #[serde(default)]
+    pub target_leverage: Decimal,
+    /// 暂停新订单开关：开启后拒绝一切新开仓信号，仅维护已有存量仓位与挂单。
+    #[serde(default)]
+    pub pause_new_orders: bool,
+    /// 账户池抢占后分配给该策略各交易所及币对的实际执行账户映射（`"exchange:symbol" -> "account_id"`）。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub claimed_accounts: std::collections::BTreeMap<String, String>,
+}
+
+/// 控制面向执行节点下发的单个实盘子账户执行凭据包（按 `account_id` 独立路由签名）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeasedAccountCredentials {
+    pub account_id: String,
+    pub exchange: ExchangeId,
+    #[serde(default)]
+    pub is_testnet: bool,
+    pub api_key: String,
+    pub api_secret: String,
+    #[serde(default)]
+    pub passphrase: String,
+    #[serde(default)]
+    pub clock_offset_ms: i64,
 }
 
 /// 校验跨所策略的双腿执行路径是否严格符合「主交易所（基准/对冲） + 套利交易所（目标从盘）」角色分工。
@@ -355,6 +379,15 @@ pub struct WorkerRuntimeConfigSync {
     pub hyperliquid_secret: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub live_perp_positions: Vec<(ExchangeId, String, Decimal)>,
+    /// 实盘核验通过的策略实例、交易所和合约币对，空集合禁止新增合约仓位。
+    #[serde(default)]
+    pub verified_perps: Vec<(String, ExchangeId, String)>,
+    /// 实盘核验通过的合约授权及对应抢占到的执行账户 `(instance_id, exchange, symbol, account_id)`。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verified_perp_accounts: Vec<(String, ExchangeId, String, String)>,
+    /// 当前节点承载租约所抢占到的全部实盘子账户凭据字典（`account_id -> LeasedAccountCredentials`）。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub account_credentials: std::collections::BTreeMap<String, LeasedAccountCredentials>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

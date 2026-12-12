@@ -1,3 +1,6 @@
+mod leverage;
+pub use leverage::{AccountClaimedStrategySummary, AccountPoolUsageView, StrategyPoolConflict};
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -64,6 +67,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[derive(Clone)]
 pub struct ClusterFleetCoordinator {
     cluster_secret: String,
+    leverage_checks: Arc<RwLock<Vec<leverage::Check>>>,
     nodes: Arc<DashMap<String, WorkerNodeInfo>>,
     worker_runtimes: Arc<DashMap<String, ClusterRuntimeSnapshot>>,
     assignments: Arc<RwLock<HashMap<String, StrategyAssignmentLease>>>,
@@ -100,6 +104,7 @@ impl ClusterFleetCoordinator {
 
         Self {
             cluster_secret: secret,
+            leverage_checks: Arc::default(),
             nodes: Arc::new(DashMap::new()),
             worker_runtimes: Arc::new(DashMap::new()),
             assignments: Arc::new(RwLock::new(HashMap::new())),
@@ -510,6 +515,9 @@ impl ClusterFleetCoordinator {
                     enabled: effective_enabled,
                     max_loss_usd: inst.max_loss_usd,
                     remaining_loss_budget_usd: rem_loss_budget,
+                    target_leverage: inst.effective_target_leverage(),
+                    pause_new_orders: inst.pause_new_orders,
+                    claimed_accounts: std::collections::BTreeMap::new(),
                 });
 
             // Sync latest strategy parameters
@@ -529,6 +537,8 @@ impl ClusterFleetCoordinator {
             entry.enabled = effective_enabled;
             entry.max_loss_usd = inst.max_loss_usd;
             entry.remaining_loss_budget_usd = rem_loss_budget;
+            entry.target_leverage = inst.effective_target_leverage();
+            entry.pause_new_orders = inst.pause_new_orders;
 
             if !effective_enabled || online_set.is_empty() {
                 if online_set.is_empty() {
@@ -744,7 +754,7 @@ impl ClusterFleetCoordinator {
             .ok_or_else(|| anyhow!("Worker node '{}' is not registered", node_id))?
             .clone();
         node.risk_quota.global_trading_paused = self.cluster_paused.load(Ordering::Relaxed);
-        let assigned_leases: Vec<StrategyAssignmentLease> = self
+        let mut assigned_leases: Vec<StrategyAssignmentLease> = self
             .assignments
             .read()
             .values()
@@ -849,7 +859,23 @@ impl ClusterFleetCoordinator {
             Vec::new()
         };
 
+        // 保留原始租约的平仓凭据，仅对新开仓下发已核验的合约范围与抢占子账户凭据。
+        let perp_bundle = if cfg.execution_mode == ExecutionMode::Live {
+            let checks_legs = node.tags.iter().any(|tag| tag == "perp-leverage-v1");
+            self.verified_perp_bundle(engine, &mut assigned_leases, checks_legs)
+        } else {
+            for lease in &mut assigned_leases {
+                if let Some(inst) = engine.rule_engine.get_instance(&lease.instance_id) {
+                    lease.target_leverage = inst.effective_target_leverage();
+                    lease.pause_new_orders = inst.pause_new_orders;
+                }
+            }
+            leverage::VerifiedPerpBundle::default()
+        };
         let runtime_config = WorkerRuntimeConfigSync {
+            verified_perps: perp_bundle.verified_perps,
+            verified_perp_accounts: perp_bundle.verified_perp_accounts,
+            account_credentials: perp_bundle.account_credentials,
             execution_mode: match cfg.execution_mode {
                 ExecutionMode::Live => "live".to_string(),
                 ExecutionMode::Paper => "paper".to_string(),

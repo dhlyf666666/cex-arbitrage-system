@@ -202,6 +202,25 @@ impl StrategyArchetype {
         )
     }
 
+    /// 返回该策略模型推荐的默认最优永续合约杠杆倍数（纯现货模型返回 `1x`）。
+    pub fn default_optimal_leverage(self) -> Decimal {
+        match self {
+            Self::SpatialMakerTaker | Self::PerpSpatialTaker => dec!(5),
+            Self::CrossPerpFundingArb
+            | Self::DerivativesFundingLifecycle
+            | Self::PerpBasisMeanReversion => dec!(3),
+            Self::DislocationWickSniper | Self::QuantOnchainLiquidationCascade => dec!(2),
+            Self::QuantCrossSectionalMomentum
+            | Self::QuantMicroObiReversal
+            | Self::QuantVolatilityBreakout
+            | Self::QuantSelfEvolvingMl => dec!(3),
+            Self::SpatialTakerTaker
+            | Self::AutoGraphTriangular
+            | Self::StablecoinBridgeFx
+            | Self::VipVolumeRebalanceAssist => Decimal::ONE,
+        }
+    }
+
     /// 返回与前端及分布式租约协议一致的策略模型蛇形键名。
     pub fn as_key(self) -> &'static str {
         match self {
@@ -304,6 +323,15 @@ pub struct StrategyInstance {
     /// 最近一次触发单策略亏损保护的毫秒时间戳。
     #[serde(default)]
     pub loss_guard_tripped_at_ms: Option<i64>,
+    /// 单策略目标最优永续合约杠杆倍数（`<= 0` 时自动取当前策略模型的推荐最优杠杆）。
+    #[serde(default)]
+    pub target_leverage: Decimal,
+    /// 暂停新订单开关：开启后拒绝一切新开仓信号，但保持策略租约与行情订阅以继续维护存量仓位和在途挂单。
+    #[serde(default)]
+    pub pause_new_orders: bool,
+    /// 策略最近一次启用的单调递增毫秒序号（用于同账户池抢占时保障先运行策略优先）。
+    #[serde(default)]
+    pub activated_at_ms: i64,
 }
 
 impl Default for StrategyInstance {
@@ -336,11 +364,27 @@ impl Default for StrategyInstance {
             loss_guard_tripped: false,
             loss_guard_reason: None,
             loss_guard_tripped_at_ms: None,
+            target_leverage: Decimal::ZERO,
+            pause_new_orders: false,
+            activated_at_ms: 0,
         }
     }
 }
 
 impl StrategyInstance {
+    /// 返回当前策略实际生效的目标最优杠杆倍数（纯现货固定 `1x`，未显式指定时取策略模型推荐值并限制在 `1x~20x`）。
+    pub fn effective_target_leverage(&self) -> Decimal {
+        if !self.archetype.uses_perp() {
+            return Decimal::ONE;
+        }
+        let raw = if self.target_leverage >= Decimal::ONE {
+            self.target_leverage
+        } else {
+            self.archetype.default_optimal_leverage()
+        };
+        raw.clamp(Decimal::ONE, dec!(20))
+    }
+
     fn infer_exchange_from_account_id(acc_id: &str) -> Option<ExchangeId> {
         let lower = acc_id.trim().to_lowercase();
         if lower.starts_with("bn") || lower.contains("binance") {
@@ -812,6 +856,10 @@ pub struct InstanceLiveMonitorView {
     pub loss_guard_tripped: bool,
     #[serde(default)]
     pub loss_guard_reason: Option<String>,
+    #[serde(default)]
+    pub target_leverage: Decimal,
+    #[serde(default)]
+    pub pause_new_orders: bool,
     pub last_execution_at_ms: Option<i64>,
     pub recent_candidates: Vec<crate::types::ArbitrageOpportunity>,
     pub recent_executions: Vec<crate::types::ExecutionReport>,
@@ -1587,6 +1635,11 @@ impl RuleAndInstanceEngine {
     ) -> Option<StrategyInstance> {
         let updated = {
             let mut guard = self.instances.write();
+            let max_seq = guard
+                .values()
+                .map(|x| x.activated_at_ms)
+                .max()
+                .unwrap_or(0);
             let inst = guard.get_mut(instance_id)?;
             if enabled
                 && (inst.loss_guard_tripped
@@ -1598,7 +1651,29 @@ impl RuleAndInstanceEngine {
                 inst.loss_guard_reason = None;
                 inst.loss_guard_tripped_at_ms = None;
             }
+            if enabled && !inst.enabled {
+                inst.activated_at_ms = chrono::Utc::now().timestamp_millis().max(max_seq + 1);
+            }
+            if !enabled {
+                inst.pause_new_orders = false;
+            }
             inst.enabled = enabled;
+            inst.clone()
+        };
+        self.persist_instance(&updated);
+        Some(updated)
+    }
+
+    /// 切换指定策略实例的「暂停新单 · 仅维护存量」模式并立即持久化。
+    pub fn set_instance_pause_new_orders(
+        &self,
+        instance_id: &str,
+        pause_new_orders: bool,
+    ) -> Option<StrategyInstance> {
+        let updated = {
+            let mut guard = self.instances.write();
+            let inst = guard.get_mut(instance_id)?;
+            inst.pause_new_orders = pause_new_orders;
             inst.clone()
         };
         self.persist_instance(&updated);
@@ -1630,9 +1705,25 @@ impl RuleAndInstanceEngine {
 
     pub fn upsert_instance(&self, mut inst: StrategyInstance) -> StrategyInstance {
         inst.normalize_account_roles(None);
+        if inst.target_leverage <= Decimal::ZERO {
+            inst.target_leverage = inst.archetype.default_optimal_leverage();
+        }
         {
             let guard = self.instances.read();
+            let max_seq = guard
+                .values()
+                .map(|x| x.activated_at_ms)
+                .max()
+                .unwrap_or(0);
             if let Some(prev) = guard.get(&inst.instance_id) {
+                if inst.enabled && prev.enabled && prev.activated_at_ms > 0 {
+                    inst.activated_at_ms = prev.activated_at_ms;
+                } else if inst.enabled && (!prev.enabled || inst.activated_at_ms <= 0) {
+                    inst.activated_at_ms = chrono::Utc::now().timestamp_millis().max(max_seq + 1);
+                }
+                if !inst.enabled {
+                    inst.pause_new_orders = false;
+                }
                 if inst.enabled
                     && (prev.loss_guard_tripped
                         || (!prev.enabled
@@ -1644,6 +1735,8 @@ impl RuleAndInstanceEngine {
                     inst.loss_guard_reason = None;
                     inst.loss_guard_tripped_at_ms = None;
                 }
+            } else if inst.enabled && inst.activated_at_ms <= 0 {
+                inst.activated_at_ms = chrono::Utc::now().timestamp_millis().max(max_seq + 1);
             }
         }
         self.instances
@@ -1886,6 +1979,7 @@ impl RuleAndInstanceEngine {
         let rt = acc_map.get(&inst.instance_id).cloned().unwrap_or_default();
 
         let tracked_loss = inst.current_tracked_loss_usd(Decimal::ZERO);
+        let effective_target_lev = inst.effective_target_leverage();
         InstanceLiveMonitorView {
             instance_id: inst.instance_id,
             name: inst.name,
@@ -1921,6 +2015,8 @@ impl RuleAndInstanceEngine {
             current_tracked_loss_usd: tracked_loss,
             loss_guard_tripped: inst.loss_guard_tripped,
             loss_guard_reason: inst.loss_guard_reason,
+            target_leverage: effective_target_lev,
+            pause_new_orders: inst.pause_new_orders,
             last_execution_at_ms: rt.last_execution_at_ms,
             recent_candidates: rt.recent_candidates.into_iter().collect(),
             recent_executions: rt.recent_executions.into_iter().collect(),

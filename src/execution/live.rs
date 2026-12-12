@@ -1908,7 +1908,7 @@ fn hl_asset_cache() -> &'static dashmap::DashMap<HlAssetCacheKey, (u32, u32)> {
     CACHE.get_or_init(dashmap::DashMap::new)
 }
 
-async fn resolve_hyperliquid_asset_meta(
+pub(super) async fn resolve_hyperliquid_asset_meta(
     client: &Client,
     base_url: &str,
     is_mainnet: bool,
@@ -2458,7 +2458,7 @@ async fn verify_binance_credentials(
     }
 }
 
-async fn verify_hyperliquid_agent_authorization(
+pub(super) async fn verify_hyperliquid_agent_authorization(
     client: &Client,
     info_url: &str,
     user_addr: &str,

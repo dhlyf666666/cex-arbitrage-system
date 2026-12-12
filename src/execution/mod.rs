@@ -1,6 +1,7 @@
 pub mod coordinator;
 pub mod exchange_ledger;
 pub mod hyperliquid_signer;
+pub(crate) mod leverage;
 pub mod live;
 pub mod paper;
 pub mod portfolio;

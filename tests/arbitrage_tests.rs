@@ -6460,6 +6460,37 @@ async fn test_view_scoped_ws_slicing_and_live_strategy_runtime_monitor() {
             .unwrap();
     let token = s2["session"]["token"].as_str().unwrap();
 
+    // 汇总接口同时覆盖实盘和影子策略，两条访问路径都需要鉴权。
+    let shadow = engine.rule_engine.upsert_instance(StrategyInstance {
+        instance_id: "shadow-records".into(),
+        stage: InstanceLifecycleStage::ShadowPaper,
+        ..live_inst.clone()
+    });
+    let desk_path = "/api/v1/cluster/internal/desk-strategy-records";
+    let admin_path = "/api/admin/strategy-records";
+    for path in [desk_path, admin_path] {
+        let req = Request::builder().uri(path).body(Body::empty()).unwrap();
+        let response = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+    let requests = [
+        Request::builder().uri(admin_path).header("authorization", format!("Bearer {token}")),
+        Request::builder().uri(desk_path).header("x-cluster-node-token", engine.fleet.cluster_secret()),
+    ];
+    for builder in requests {
+        let response = app.clone().oneshot(builder.body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let data: Value = serde_json::from_slice(&body).unwrap();
+        let strategies = data["strategies"].as_array().unwrap();
+        assert!(strategies.iter().any(|s| s["instance_id"] == shadow.instance_id));
+        let live = strategies.iter().find(|s| s["instance_id"] == live_inst.instance_id).unwrap();
+        assert_eq!(live["recent_executions"].as_array().unwrap().len(), 1);
+        assert_eq!(live["recent_candidates"].as_array().unwrap().len(), 1);
+        assert!(live.get("account_ids").is_none());
+        assert!(data.get("accounts").is_none());
+    }
+
     let rt_resp = app
         .oneshot(
             Request::builder()
@@ -6521,10 +6552,17 @@ fn test_exchange_ledger_parsers_across_hyperliquid_binance_okx_and_bybit() {
 
     let hl_hist = parse_hyperliquid_historical_orders(
         "acc-hl-01",
-        &json!([{ "order": { "coin": "SOL", "side": "A", "limitPx": "152.0", "sz": "0.0", "origSz": "1.0", "oid": 9002, "timestamp": 1100 }, "status": "filled", "statusTimestamp": 1200 }]),
+        &json!([
+            { "order": { "coin": "ETC", "side": "A", "limitPx": "4.6132", "sz": "5.41", "origSz": "5.41", "oid": 633055005892u64, "timestamp": 1100 }, "status": "open", "statusTimestamp": 1100 },
+            { "order": { "coin": "ETC", "side": "A", "limitPx": "4.6132", "sz": "5.41", "origSz": "5.41", "oid": 633055005892u64, "timestamp": 1100 }, "status": "canceled", "statusTimestamp": 1500 },
+            { "order": { "coin": "SOL", "side": "A", "limitPx": "152.0", "sz": "0.0", "origSz": "1.0", "oid": 9002, "timestamp": 1100 }, "status": "filled", "statusTimestamp": 1200 }
+        ]),
     );
-    assert_eq!(hl_hist[0].status, "FILLED");
-    assert_eq!(hl_hist[0].side, Side::Sell);
+    assert_eq!(hl_hist.len(), 2);
+    assert_eq!(hl_hist[0].order_id, "633055005892");
+    assert_eq!(hl_hist[0].status, "CANCELED");
+    assert_eq!(hl_hist[1].status, "FILLED");
+    assert_eq!(hl_hist[1].side, Side::Sell);
 
     let hl_fills = parse_hyperliquid_user_fills(
         "acc-hl-01",

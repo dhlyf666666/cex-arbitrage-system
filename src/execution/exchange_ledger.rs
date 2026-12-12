@@ -22,7 +22,7 @@ use crate::types::{
     InstrumentType, Side,
 };
 
-const LEDGER_RECV_WINDOW_MS: u64 = 10_000;
+pub(super) const LEDGER_RECV_WINDOW_MS: u64 = 10_000;
 const PER_ACCOUNT_ORDERS_CAP: usize = 120;
 const PER_ACCOUNT_TRADES_CAP: usize = 150;
 const PER_ACCOUNT_CLOSED_POSITIONS_CAP: usize = 80;
@@ -414,6 +414,24 @@ impl ExchangeLedgerStore {
         out
     }
 
+    /// 判断指定实盘账户在给定永续合约币对上是否仍存在未平持仓或未成交活跃挂单。
+    pub fn account_has_active_perp_exposure(&self, account_id: &str, symbol: &str) -> bool {
+        let guard = self.accounts.read();
+        let Some(entry) = guard.get(account_id) else {
+            return false;
+        };
+        let has_pos = entry
+            .positions
+            .iter()
+            .any(|p| p.symbol == symbol && !p.quantity.is_zero());
+        let has_open_ord = entry.orders.iter().any(|o| {
+            o.instrument == InstrumentType::Perp
+                && o.symbol == symbol
+                && is_open_order_status(&o.status)
+        });
+        has_pos || has_open_ord
+    }
+
     /// 生成跨交易所聚合的委托订单、成交明细与实时仓位快照。
     pub fn snapshot(&self, max_orders: usize, max_trades: usize) -> ExchangeLedgerSnapshot {
         let guard = self.accounts.read();
@@ -621,7 +639,15 @@ async fn pull_hyperliquid_account_ledger(
         }
     }
     if let Ok(open_json) = open_res {
-        for ord in parse_hyperliquid_open_orders(q.account_id, &open_json) {
+        let live_opens = parse_hyperliquid_open_orders(q.account_id, &open_json);
+        let live_open_uids: std::collections::HashSet<String> =
+            live_opens.iter().map(|o| o.uid.clone()).collect();
+        for ord in order_map.values_mut() {
+            if is_open_order_status(&ord.status) && !live_open_uids.contains(&ord.uid) {
+                ord.status = "CANCELED".to_string();
+            }
+        }
+        for ord in live_opens {
             order_map.insert(ord.uid.clone(), ord);
         }
     }
@@ -633,7 +659,7 @@ async fn pull_hyperliquid_account_ledger(
     Ok((positions, orders, trades))
 }
 
-async fn post_hl_info(client: &Client, info_url: &str, body: Value) -> anyhow::Result<Value> {
+pub(super) async fn post_hl_info(client: &Client, info_url: &str, body: Value) -> anyhow::Result<Value> {
     let resp = client.post(info_url).json(&body).send().await?;
     let status = resp.status();
     let txt = resp.text().await.unwrap_or_default();
@@ -731,7 +757,7 @@ pub fn parse_hyperliquid_open_orders(account_id: &str, arr: &Value) -> Vec<Excha
         .collect()
 }
 
-/// 解析 Hyperliquid `historicalOrders` 历史委托单（含全部成交、撤单、拒单）。
+/// 解析 Hyperliquid `historicalOrders` 历史委托单（按同一 `uid` 保留最新终态事件，防止早期 `open` 状态覆盖后续撤单/成交状态）。
 pub fn parse_hyperliquid_historical_orders(
     account_id: &str,
     arr: &Value,
@@ -739,18 +765,34 @@ pub fn parse_hyperliquid_historical_orders(
     let Some(items) = arr.as_array() else {
         return Vec::new();
     };
-    items
-        .iter()
-        .rev()
-        .take(HL_HISTORICAL_ORDERS_FETCH_CAP)
-        .filter_map(|wrap| {
-            let ord = wrap.get("order").unwrap_or(wrap);
-            let raw_st = wrap.get("status").and_then(Value::as_str).unwrap_or("filled");
-            let norm_st = normalize_hl_order_status(raw_st);
-            let st_ts = parse_json_i64(wrap.get("statusTimestamp"));
+    let mut latest_by_uid: HashMap<String, ExchangeSyncedOrder> = HashMap::new();
+    for wrap in items {
+        let ord = wrap.get("order").unwrap_or(wrap);
+        let raw_st = wrap.get("status").and_then(Value::as_str).unwrap_or("filled");
+        let norm_st = normalize_hl_order_status(raw_st);
+        let st_ts = parse_json_i64(wrap.get("statusTimestamp"));
+        let Some(parsed) =
             parse_single_hl_order_node(account_id, ord, norm_st, (st_ts > 0).then_some(st_ts))
-        })
-        .collect()
+        else {
+            continue;
+        };
+        let replace = match latest_by_uid.get(&parsed.uid) {
+            None => true,
+            Some(prev) => {
+                let prev_terminal = !is_open_order_status(&prev.status);
+                let new_terminal = !is_open_order_status(&parsed.status);
+                (parsed.updated_at_ms > prev.updated_at_ms && (new_terminal || !prev_terminal))
+                    || (new_terminal && !prev_terminal)
+            }
+        };
+        if replace {
+            latest_by_uid.insert(parsed.uid.clone(), parsed);
+        }
+    }
+    let mut deduped: Vec<ExchangeSyncedOrder> = latest_by_uid.into_values().collect();
+    deduped.sort_by_key(|o| std::cmp::Reverse(o.updated_at_ms));
+    deduped.truncate(HL_HISTORICAL_ORDERS_FETCH_CAP);
+    deduped
 }
 
 fn normalize_hl_order_status(raw: &str) -> &'static str {
@@ -880,7 +922,7 @@ pub fn parse_hyperliquid_user_fills(account_id: &str, arr: &Value) -> Vec<Exchan
 
 // ======================= 2. Binance U本位合约 + 现货 订单 / 成交 / 仓位同步 =======================
 
-async fn binance_get_json(
+pub(super) async fn binance_get_json(
     client: &Client,
     base_url: &str,
     path: &str,
@@ -1340,7 +1382,7 @@ pub fn parse_binance_trades(
 
 // ======================= 3. OKX V5 订单 / 成交 / 仓位同步 =======================
 
-async fn okx_get_json(client: &Client, path: &str, q: &WalletBalanceQuery<'_>) -> anyhow::Result<Value> {
+pub(super) async fn okx_get_json(client: &Client, path: &str, q: &WalletBalanceQuery<'_>) -> anyhow::Result<Value> {
     let adjusted = Utc::now() + chrono::Duration::milliseconds(q.clock_offset_ms);
     let iso_ts = adjusted.to_rfc3339_opts(SecondsFormat::Millis, true);
     let sig = sign_okx_request(q.api_secret.trim(), &iso_ts, "GET", path, "");
@@ -1586,7 +1628,7 @@ pub fn parse_okx_fills(account_id: &str, resp: &Value) -> Vec<ExchangeSyncedTrad
 
 // ======================= 4. Bybit V5 订单 / 成交 / 仓位同步 =======================
 
-async fn bybit_get_json(
+pub(super) async fn bybit_get_json(
     client: &Client,
     base: &str,
     path: &str,

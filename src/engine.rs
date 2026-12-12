@@ -1,3 +1,5 @@
+mod strategy_records;
+
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -384,6 +386,10 @@ pub struct DashboardStatePayload {
     pub fleet: FleetClusterSnapshot,
     #[serde(default)]
     pub quant_feature_store: FeatureStoreStatusSnapshot,
+    #[serde(default)]
+    pub pool_conflicts: Vec<crate::fleet::StrategyPoolConflict>,
+    #[serde(default)]
+    pub account_pool_usage: Vec<crate::fleet::AccountPoolUsageView>,
 }
 
 struct TelemetryInner {
@@ -895,6 +901,7 @@ impl ArbitrageEngine {
                 None,
             );
         }
+        self.fleet.refresh_leverage_scopes(self);
         let sub_cfg = self.sub_governor.config();
         let mut desired = self.rule_engine.build_desired_subscription_set(
             &self.account_registry,
@@ -996,18 +1003,11 @@ impl ArbitrageEngine {
         }
     }
 
-    /// 组装单套策略详情弹窗所需的关联当前仓位、仓位历史、委托订单历史、成交历史及现货余额快照。
+    /// 按单套策略的交易所和币对范围汇总持仓、订单、成交和现货余额。
     pub fn build_strategy_detail_ledger(&self, inst: &StrategyInstance) -> serde_json::Value {
         let exchanges = self.resolve_instance_exchanges(inst);
-        let sym_set: std::collections::HashSet<String> = inst
-            .symbols
-            .iter()
-            .map(|s| s.trim().to_uppercase())
-            .filter(|s| !s.is_empty())
-            .collect();
-        let match_scope = |ex: ExchangeId, sym: &str| {
-            exchanges.contains(&ex) && (sym_set.is_empty() || sym_set.contains(&sym.to_uppercase()))
-        };
+        let scope = strategy_records::StrategyScope::new(inst, exchanges.clone());
+        let match_scope = |ex, sym: &str| scope.matches(ex, sym);
         let ledger = self.exchange_ledger.snapshot(
             crate::execution::exchange_ledger::REST_LEDGER_ORDERS_CAP,
             crate::execution::exchange_ledger::REST_LEDGER_TRADES_CAP,
@@ -2383,10 +2383,12 @@ impl ArbitrageEngine {
             }
             if !matching_insts.is_empty() {
                 let live_inst = matching_insts.iter().find(|i| {
-                    matches!(
-                        i.stage,
-                        InstanceLifecycleStage::CanaryLive | InstanceLifecycleStage::ProductionLive
-                    )
+                    !i.pause_new_orders
+                        && matches!(
+                            i.stage,
+                            InstanceLifecycleStage::CanaryLive
+                                | InstanceLifecycleStage::ProductionLive
+                        )
                 });
                 if let Some(inst) = live_inst {
                     matched_live_instance_id = Some(inst.instance_id.clone());
@@ -2482,6 +2484,10 @@ impl ArbitrageEngine {
 
             // Serialize OMS validation + order dispatch across concurrent shards to prevent double-spending margin
             let _oms_lock = self.exec_gate.lock().await;
+            // 在整组订单进入执行器前核验所有永续腿，避免一侧已成交才发现另一侧尚未就绪。
+            if sys_cfg.execution_mode == ExecutionMode::Live && !self.fleet.permits_perp_entry(matched_live_instance_id.as_deref(), &opp) {
+                continue;
+            }
             if self
                 .risk_engine
                 .validate_opportunity(&opp, &self.store, &self.portfolio, now_ms)
@@ -2828,6 +2834,8 @@ impl ArbitrageEngine {
                 .aggregated_cluster_runtime(self.cluster.snapshot()),
             fleet: fleet_snap,
             quant_feature_store: self.feature_store_status(),
+            pool_conflicts: self.fleet.strategy_pool_conflicts(self),
+            account_pool_usage: self.fleet.account_pool_usage(self),
         }
     }
 
@@ -2876,6 +2884,21 @@ impl ArbitrageEngine {
             .iter()
             .map(|id| self.probe_account_region(id.as_str()));
         let _ = futures_util::future::join_all(tasks).await;
+        self.publish_rcu_snapshot();
+    }
+
+    /// 校时后并行同步余额和验证密钥访问，避免慢速鉴权推迟本轮持仓与风控同步。
+    pub async fn sync_calibrated_accounts(&self) {
+        self.auto_detect_all_accounts().await;
+        let accounts = self.account_registry.list();
+        let tasks = accounts.iter().map(|account| {
+            self.account_registry
+                .refresh_credential_access(&account.account_id)
+        });
+        tokio::join!(
+            self.sync_live_exchange_balances(),
+            futures_util::future::join_all(tasks)
+        );
         self.publish_rcu_snapshot();
     }
 

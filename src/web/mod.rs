@@ -276,6 +276,10 @@ pub fn build_router(engine: ArbitrageEngine) -> Router {
             get(enterprise::internal_desk_user_status),
         )
         .route(
+            "/api/v1/cluster/internal/desk-strategy-records",
+            get(enterprise::internal_desk_strategy_records),
+        )
+        .route(
             "/api/v1/cluster/internal/desk-snapshot",
             get(enterprise::internal_desk_snapshot),
         )
@@ -300,6 +304,7 @@ pub fn build_router(engine: ArbitrageEngine) -> Router {
             "/api/admin/accounts/:id/diagnostics",
             post(enterprise::diagnose_account),
         )
+        .route("/api/admin/strategy-records", get(enterprise::get_strategy_records))
         .route(
             "/api/admin/exchange-ledger",
             get(enterprise::get_admin_exchange_ledger),
@@ -346,6 +351,10 @@ pub fn build_router(engine: ArbitrageEngine) -> Router {
         .route(
             "/api/admin/instances/:id/toggle",
             post(enterprise::toggle_instance_enabled),
+        )
+        .route(
+            "/api/admin/instances/:id/pause-new-orders",
+            post(enterprise::set_instance_pause_new_orders_api),
         )
         .route(
             "/api/admin/instances/:id/close-positions",

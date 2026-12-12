@@ -10,6 +10,7 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 
+use crate::execution::live::{verify_exchange_credentials, WalletBalanceQuery};
 use crate::persistence::RelationalStore;
 use crate::security::{mask_api_key, SecretCipher};
 use crate::types::ExchangeId;
@@ -29,6 +30,13 @@ pub enum AccountMarginMode {
     ClassicSplit,
     /// Unified Trading Account (UTA / Portfolio Margin) sharing collateral across Spot & Perp
     UnifiedTradingAccount,
+}
+
+/// 当前密钥最近一次只读验证的结果。仅保留状态和检查时间，重启后重新验证。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct CredentialAccess {
+    pub authenticated: bool,
+    pub checked_at_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,6 +73,8 @@ pub struct ExchangeAccount {
     pub clock_offset_ms: i64,
     pub last_rtt_ms: Option<u64>,
     pub last_health_status: String,
+    #[serde(default)]
+    pub credential_access: Option<CredentialAccess>,
     pub withdraw_permission_warning: bool,
     #[serde(default)]
     pub recommended_region: String,
@@ -76,6 +86,9 @@ pub struct ExchangeAccount {
     pub detected_edge_pop: String,
     #[serde(default)]
     pub region_detect_source: String,
+    /// 底层物理账户/密钥脱敏指纹（同一 Hyperliquid 主钱包地址或同一 API Key 共享相同指纹，用于识别假子账户与多策略密钥共用）。
+    #[serde(default)]
+    pub credential_fingerprint: String,
 }
 
 /// Internal database storage model that preserves AES-256-GCM `enc:v1:...` ciphertexts at rest
@@ -178,6 +191,7 @@ impl From<PersistedExchangeAccount> for ExchangeAccount {
             has_api_key: !a.encrypted_api_key.is_empty(),
             has_api_secret: !a.encrypted_api_secret.is_empty(),
             has_passphrase: !a.encrypted_passphrase.is_empty(),
+            credential_access: None,
             encrypted_api_key: a.encrypted_api_key,
             encrypted_api_secret: a.encrypted_api_secret,
             encrypted_passphrase: a.encrypted_passphrase,
@@ -190,13 +204,52 @@ impl From<PersistedExchangeAccount> for ExchangeAccount {
             server_utc_offset: a.server_utc_offset,
             detected_edge_pop: a.detected_edge_pop,
             region_detect_source: a.region_detect_source,
+            credential_fingerprint: String::new(),
         };
         acc.ensure_region_populated();
         acc
     }
 }
 
+/// 根据交易所与明文 API Key（Hyperliquid 为主钱包/子账户 `0x...` 地址）生成不可逆物理身份指纹。
+pub fn compute_credential_fingerprint(exchange: ExchangeId, raw_api_key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let trimmed = raw_api_key.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let canonical = if exchange == ExchangeId::Hyperliquid {
+        let stripped = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+            .unwrap_or(trimmed)
+            .to_ascii_lowercase();
+        format!("hyperliquid:wallet:0x{}", stripped)
+    } else {
+        format!("{}:key:{}", exchange.as_str(), trimmed)
+    };
+    let digest = Sha256::digest(canonical.as_bytes());
+    format!("{}:{}", exchange.as_str(), hex::encode(&digest[..8]))
+}
+
 impl ExchangeAccount {
+    /// 返回账户底层物理身份键（优先使用密钥/钱包地址指纹，未配密钥时回退为 `account_id`）。
+    pub fn physical_identity_key(&self) -> String {
+        if !self.credential_fingerprint.is_empty() {
+            self.credential_fingerprint.clone()
+        } else {
+            format!("acct:{}:{}", self.exchange.as_str(), self.account_id)
+        }
+    }
+
+    /// 校验检测所用的交易所、环境和加密凭证是否仍与当前账户一致。
+    pub(crate) fn same_credentials(&self, tested: &Self) -> bool {
+        let same_venue = self.exchange == tested.exchange && self.environment == tested.environment;
+        let same_key_pair = self.encrypted_api_key == tested.encrypted_api_key
+            && self.encrypted_api_secret == tested.encrypted_api_secret;
+        same_venue && same_key_pair && self.encrypted_passphrase == tested.encrypted_passphrase
+    }
+
     /// 判断该账户是否已具备对应交易所所需的 API 凭证（AstralX 支持单 API Key 模式，OKX 需同时具备口令）。
     pub fn has_api_credentials(&self) -> bool {
         match self.exchange {
@@ -513,7 +566,13 @@ impl AccountRegistry {
                 let mut lim_guard = reg.limiters.lock();
                 for raw in rows {
                     if let Ok(persisted) = serde_json::from_str::<PersistedExchangeAccount>(&raw) {
-                        let acc = ExchangeAccount::from(persisted);
+                        let mut acc = ExchangeAccount::from(persisted);
+                        if !acc.encrypted_api_key.is_empty() {
+                            if let Ok(raw_k) = reg.cipher.decrypt(&acc.encrypted_api_key) {
+                                acc.credential_fingerprint =
+                                    compute_credential_fingerprint(acc.exchange, &raw_k);
+                            }
+                        }
                         lim_guard.insert(
                             acc.account_id.clone(),
                             AccountRateLimiter::new(acc.max_orders_per_sec),
@@ -586,12 +645,14 @@ impl AccountRegistry {
             clock_offset_ms: 0,
             last_rtt_ms: Some(15),
             last_health_status: "READY (L1 PAPER)".to_string(),
+            credential_access: None,
             withdraw_permission_warning: false,
             recommended_region: "ap-northeast-1".to_string(),
             server_timezone: "Asia/Tokyo".to_string(),
             server_utc_offset: "UTC+9".to_string(),
             detected_edge_pop: String::new(),
             region_detect_source: "topology_auto".to_string(),
+            credential_fingerprint: String::new(),
         }
     }
 
@@ -642,12 +703,14 @@ impl AccountRegistry {
             clock_offset_ms: 0,
             last_rtt_ms: Some(16),
             last_health_status: "READY (PAPER)".to_string(),
+            credential_access: None,
             withdraw_permission_warning: false,
             recommended_region: "ap-southeast-1".to_string(),
             server_timezone: "Asia/Singapore".to_string(),
             server_utc_offset: "UTC+8".to_string(),
             detected_edge_pop: String::new(),
             region_detect_source: "topology_auto".to_string(),
+            credential_fingerprint: String::new(),
         }
     }
 
@@ -699,12 +762,14 @@ impl AccountRegistry {
                 clock_offset_ms: 0,
                 last_rtt_ms: Some(12),
                 last_health_status: "READY (PAPER)".to_string(),
+                credential_access: None,
                 withdraw_permission_warning: false,
                 recommended_region: "ap-northeast-1".to_string(),
                 server_timezone: "Asia/Tokyo".to_string(),
                 server_utc_offset: "UTC+9".to_string(),
                 detected_edge_pop: String::new(),
                 region_detect_source: "topology_auto".to_string(),
+                credential_fingerprint: String::new(),
             },
             ExchangeAccount {
                 account_id: "okx-uta-01".to_string(),
@@ -731,12 +796,14 @@ impl AccountRegistry {
                 clock_offset_ms: 0,
                 last_rtt_ms: Some(15),
                 last_health_status: "READY (UTA PAPER)".to_string(),
+                credential_access: None,
                 withdraw_permission_warning: false,
                 recommended_region: "ap-east-1".to_string(),
                 server_timezone: "Asia/Hong_Kong".to_string(),
                 server_utc_offset: "UTC+8".to_string(),
                 detected_edge_pop: String::new(),
                 region_detect_source: "topology_auto".to_string(),
+                credential_fingerprint: String::new(),
             },
             ExchangeAccount {
                 account_id: "bybit-uta-01".to_string(),
@@ -763,12 +830,14 @@ impl AccountRegistry {
                 clock_offset_ms: 0,
                 last_rtt_ms: Some(18),
                 last_health_status: "READY (UTA PAPER)".to_string(),
+                credential_access: None,
                 withdraw_permission_warning: false,
                 recommended_region: "ap-southeast-1".to_string(),
                 server_timezone: "Asia/Singapore".to_string(),
                 server_utc_offset: "UTC+8".to_string(),
                 detected_edge_pop: String::new(),
                 region_detect_source: "topology_auto".to_string(),
+                credential_fingerprint: String::new(),
             },
             ExchangeAccount {
                 account_id: "astralx-main".to_string(),
@@ -795,12 +864,14 @@ impl AccountRegistry {
                 clock_offset_ms: 0,
                 last_rtt_ms: Some(14),
                 last_health_status: "READY (PAPER)".to_string(),
+                credential_access: None,
                 withdraw_permission_warning: false,
                 recommended_region: "ap-east-1".to_string(),
                 server_timezone: "Asia/Hong_Kong".to_string(),
                 server_utc_offset: "UTC+8".to_string(),
                 detected_edge_pop: String::new(),
                 region_detect_source: "topology_auto".to_string(),
+                credential_fingerprint: String::new(),
             },
             Self::default_hotcoin_account(),
             Self::default_hyperliquid_account(),
@@ -834,12 +905,95 @@ impl AccountRegistry {
 
     /// 返回指定交易所的主可用账户（优先选取已配置完整 API 凭证且启用的账户，其次为任意已启用账户）。
     pub fn primary_for_exchange(&self, ex: ExchangeId) -> Option<ExchangeAccount> {
-        let guard = self.accounts.read();
-        guard
+        self.mainnet_pool_for_exchange(ex)
+            .into_iter()
+            .next()
+            .or_else(|| {
+                let mut all: Vec<ExchangeAccount> = self
+                    .accounts
+                    .read()
+                    .values()
+                    .filter(|a| a.exchange == ex && a.enabled)
+                    .cloned()
+                    .collect();
+                all.sort_by(Self::compare_pool_order);
+                all.into_iter().find(|a| a.has_api_credentials()).or_else(|| {
+                    let mut fallback: Vec<ExchangeAccount> = self
+                        .accounts
+                        .read()
+                        .values()
+                        .filter(|a| a.exchange == ex && a.enabled)
+                        .cloned()
+                        .collect();
+                    fallback.sort_by(Self::compare_pool_order);
+                    fallback.into_iter().next()
+                })
+            })
+    }
+
+    fn compare_pool_order(a: &ExchangeAccount, b: &ExchangeAccount) -> std::cmp::Ordering {
+        let rank = |id: &str| -> u8 {
+            if id.contains("main") || id.contains("master") {
+                0
+            } else {
+                1
+            }
+        };
+        rank(&a.account_id)
+            .cmp(&rank(&b.account_id))
+            .then_with(|| a.account_id.cmp(&b.account_id))
+    }
+
+    /// 返回指定交易所下可用于实盘抢占的全部启用正式网（Mainnet）且凭证齐全的账户池（主账户优先，子账户按 ID 稳定排序）。
+    pub fn mainnet_pool_for_exchange(&self, ex: ExchangeId) -> Vec<ExchangeAccount> {
+        let mut pool: Vec<ExchangeAccount> = self
+            .accounts
+            .read()
             .values()
-            .find(|a| a.exchange == ex && a.enabled && a.has_api_credentials())
-            .or_else(|| guard.values().find(|a| a.exchange == ex && a.enabled))
+            .filter(|a| {
+                a.exchange == ex
+                    && a.enabled
+                    && a.environment == AccountEnvironment::Mainnet
+                    && a.has_api_credentials()
+            })
             .cloned()
+            .collect();
+        pool.sort_by(Self::compare_pool_order);
+        pool
+    }
+
+    /// 查询指定账户 ID 的底层物理身份键（用于多子账户与同密钥冲突识别）。
+    pub fn physical_identity_for(&self, account_id: &str) -> String {
+        self.accounts
+            .read()
+            .get(account_id)
+            .map_or_else(|| format!("acct:{}", account_id), ExchangeAccount::physical_identity_key)
+    }
+
+    /// 检测注册表内共享同一底层物理密钥/钱包地址的账户，返回 `account_id -> [共享同一底层密钥的其他 account_id]`。
+    pub fn duplicate_credential_peers(&self) -> HashMap<String, Vec<String>> {
+        let guard = self.accounts.read();
+        let mut by_fp: HashMap<String, Vec<String>> = HashMap::new();
+        for acc in guard.values() {
+            if !acc.credential_fingerprint.is_empty() {
+                by_fp
+                    .entry(acc.credential_fingerprint.clone())
+                    .or_default()
+                    .push(acc.account_id.clone());
+            }
+        }
+        let mut out = HashMap::new();
+        for (_, mut ids) in by_fp {
+            if ids.len() > 1 {
+                ids.sort();
+                for id in &ids {
+                    let others: Vec<String> =
+                        ids.iter().filter(|other| *other != id).cloned().collect();
+                    out.insert(id.clone(), others);
+                }
+            }
+        }
+        out
     }
 
     /// 根据入参中的新密钥或 `clear_credentials` 清空指令，结合既有加密记录解析更新后的加密凭证三元组。
@@ -960,6 +1114,15 @@ impl AccountRegistry {
             ),
         };
 
+        let fingerprint = if enc_key.is_empty() {
+            String::new()
+        } else {
+            self.cipher
+                .decrypt(&enc_key)
+                .map(|raw_k| compute_credential_fingerprint(payload.exchange, &raw_k))
+                .unwrap_or_default()
+        };
+
         let updated = ExchangeAccount {
             account_id: id.clone(),
             label: payload.label,
@@ -985,12 +1148,14 @@ impl AccountRegistry {
             clock_offset_ms: existing.as_ref().map_or(0, |e| e.clock_offset_ms),
             last_rtt_ms: existing.as_ref().and_then(|e| e.last_rtt_ms),
             last_health_status: format!("READY ({:?})", payload.environment),
+            credential_access: None,
             withdraw_permission_warning: false,
             recommended_region: rec_reg,
             server_timezone: srv_tz,
             server_utc_offset: srv_off,
             detected_edge_pop: edge_pop,
             region_detect_source: detect_src,
+            credential_fingerprint: fingerprint,
         };
 
         self.limiters.lock().insert(
@@ -1024,10 +1189,19 @@ impl AccountRegistry {
         }
     }
 
+    /// 读取指定账户的密钥、签名私钥和口令。
     pub fn decrypt_credentials(&self, account_id: &str) -> Result<(String, String, String)> {
         let acc = self
             .get(account_id)
             .ok_or_else(|| anyhow::anyhow!("Account '{}' not found", account_id))?;
+        self.decrypt_account_snapshot(&acc)
+    }
+
+    /// 从同一份账户快照解密三项凭证，避免异步检测期间切换到其他密钥。
+    pub(crate) fn decrypt_account_snapshot(
+        &self,
+        acc: &ExchangeAccount,
+    ) -> Result<(String, String, String)> {
         Ok((
             self.cipher.decrypt(&acc.encrypted_api_key)?,
             self.cipher.decrypt(&acc.encrypted_api_secret)?,
@@ -1102,21 +1276,69 @@ impl AccountRegistry {
         }
     }
 
-    /// 将已保存账户的密钥连通性与提币权限校验结果写回注册表并同步持久化。
+    /// 只读验证已启用的实盘和测试网账户，跳过刚保存或手动验证过的账户。
+    pub async fn refresh_credential_access(&self, account_id: &str) {
+        const MIN_CHECK_INTERVAL_MS: i64 = 60_000;
+        let Some(acc) = self.get(account_id) else {
+            return;
+        };
+        let active = acc.enabled && acc.environment != AccountEnvironment::LocalPaper;
+        if !active || !acc.has_api_credentials() {
+            return;
+        }
+        let checked_at_ms = Utc::now().timestamp_millis();
+        if let Some(previous) = acc.credential_access {
+            if checked_at_ms - previous.checked_at_ms < MIN_CHECK_INTERVAL_MS {
+                return;
+            }
+        }
+        let mut access = CredentialAccess {
+            authenticated: false,
+            checked_at_ms,
+        };
+        let Ok((key, secret, passphrase)) = self.decrypt_account_snapshot(&acc) else {
+            self.update_credential_verify_status(&acc, access, None);
+            return;
+        };
+        let query = WalletBalanceQuery {
+            exchange: acc.exchange,
+            is_testnet: acc.environment == AccountEnvironment::ExchangeTestnet,
+            api_key: &key,
+            api_secret: &secret,
+            passphrase: &passphrase,
+            clock_offset_ms: acc.clock_offset_ms,
+        };
+        let report = verify_exchange_credentials(&self.http, &query).await;
+        access.authenticated = report.authenticated;
+        self.update_credential_verify_status(&acc, access, None);
+    }
+
+    /// 按请求发起时间写入匹配当前密钥的结果，忽略换钥、删除或乱序返回的旧请求。
+    /// 自动检查仅更新实时快照，手动测试传入提币权限结果时才更新持久化警告。
     pub fn update_credential_verify_status(
         &self,
-        account_id: &str,
-        status_note: String,
-        withdraw_warn: bool,
+        tested: &ExchangeAccount,
+        access: CredentialAccess,
+        withdraw_warn: Option<bool>,
     ) {
-        let mut updated_opt = None;
-        if let Some(slot) = self.accounts.write().get_mut(account_id) {
-            slot.last_health_status = status_note;
-            slot.withdraw_permission_warning = withdraw_warn;
-            updated_opt = Some(slot.clone());
+        let mut accounts = self.accounts.write();
+        let Some(slot) = accounts.get_mut(&tested.account_id) else {
+            return;
+        };
+        let outdated = slot
+            .credential_access
+            .is_some_and(|check| check.checked_at_ms > access.checked_at_ms);
+        if outdated || !slot.same_credentials(tested) {
+            return;
         }
-        if let Some(ref updated) = updated_opt {
-            self.persist_account(updated);
+        slot.credential_access = Some(access);
+        let changed_warning =
+            withdraw_warn.filter(|warning| *warning != slot.withdraw_permission_warning);
+        if let Some(withdraw_warn) = changed_warning {
+            slot.withdraw_permission_warning = withdraw_warn;
+            let updated = slot.clone();
+            drop(accounts);
+            self.persist_account(&updated);
         }
     }
 
@@ -1268,5 +1490,106 @@ trait MutexExt<T> {
 impl<T> MutexExt<T> for Mutex<T> {
     fn write_or_init(&self) -> parking_lot::MutexGuard<'_, T> {
         self.lock()
+    }
+}
+
+#[cfg(test)]
+mod credential_access_tests {
+    use super::*;
+
+    /// 同一交易所各账户的验证结果独立，公开测速与乱序请求均不能覆盖最近的验证结果。
+    #[test]
+    fn access_is_per_account_and_independent_of_network_health() {
+        let registry = AccountRegistry::default();
+        let mut first = AccountRegistry::default_hotcoin_account();
+        first.last_health_status = "ONLINE (4ms, drift +1ms)".into();
+        let mut second = first.clone();
+        second.account_id = "second".into();
+        for account in [&first, &second] {
+            registry
+                .accounts
+                .write()
+                .insert(account.account_id.clone(), account.clone());
+        }
+        let failed = CredentialAccess {
+            authenticated: false,
+            checked_at_ms: 200,
+        };
+        let passed = CredentialAccess {
+            authenticated: true,
+            checked_at_ms: 100,
+        };
+        registry.update_credential_verify_status(&first, failed, None);
+        registry.update_credential_verify_status(&first, passed, Some(true));
+        registry.update_credential_verify_status(&second, passed, None);
+
+        let current = registry.get(&first.account_id).unwrap();
+        assert_eq!(current.last_health_status, first.last_health_status);
+        assert!(!current.credential_access.unwrap().authenticated);
+        assert!(
+            registry
+                .get(&second.account_id)
+                .unwrap()
+                .credential_access
+                .unwrap()
+                .authenticated
+        );
+        let payload = serde_json::to_value(current).unwrap();
+        assert_eq!(payload["credential_access"]["checked_at_ms"], 200);
+        assert_eq!(payload["credential_access"].as_object().unwrap().len(), 2);
+    }
+
+    /// 检测过程中更换私钥或切换环境，旧请求不得把新配置标成已通过。
+    #[test]
+    fn rejects_results_from_previous_credentials_or_environment() {
+        let registry = AccountRegistry::default();
+        let tested = AccountRegistry::default_hotcoin_account();
+        let mut rotated = tested.clone();
+        rotated.encrypted_api_secret = "replaced".into();
+        let mut switched = tested.clone();
+        switched.environment = AccountEnvironment::ExchangeTestnet;
+        let passed = CredentialAccess {
+            authenticated: true,
+            checked_at_ms: 100,
+        };
+        for updated in [rotated, switched] {
+            registry
+                .accounts
+                .write()
+                .insert(updated.account_id.clone(), updated);
+            registry.update_credential_verify_status(&tested, passed, Some(true));
+            let current = registry.get(&tested.account_id).unwrap();
+            assert!(current.credential_access.is_none());
+            assert!(!current.withdraw_permission_warning);
+        }
+    }
+
+    /// 通过无法解密的测试占位符验证自动检测的范围和失败状态，全程不访问交易所。
+    #[tokio::test]
+    async fn automatic_checks_skip_paper_and_disabled_accounts() {
+        let registry = AccountRegistry::default();
+        let mut account = AccountRegistry::default_hotcoin_account();
+        let id = account.account_id.clone();
+        account.encrypted_api_key = "invalid-ciphertext".into();
+        account.encrypted_api_secret = "invalid-ciphertext".into();
+        for (environment, enabled) in [
+            (AccountEnvironment::LocalPaper, true),
+            (AccountEnvironment::Mainnet, false),
+        ] {
+            account.environment = environment;
+            account.enabled = enabled;
+            registry
+                .accounts
+                .write()
+                .insert(id.clone(), account.clone());
+            registry.refresh_credential_access(&id).await;
+            assert!(registry.get(&id).unwrap().credential_access.is_none());
+        }
+        account.enabled = true;
+        registry.accounts.write().insert(id.clone(), account);
+        registry.refresh_credential_access(&id).await;
+        let result = registry.get(&id).unwrap().credential_access.unwrap();
+        assert!(!result.authenticated);
+        assert!(result.checked_at_ms > 0);
     }
 }

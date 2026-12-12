@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::accounts::UpsertAccountPayload;
+use crate::accounts::{CredentialAccess, UpsertAccountPayload};
 use crate::backtest::BacktestRequest;
 use crate::catalog::{CatalogFilterQuery, InstrumentSpec};
 use crate::engine::ArbitrageEngine;
@@ -886,7 +886,8 @@ pub async fn list_accounts(
     }
     Json(json!({
         "ok": true,
-        "accounts": engine.account_registry.list()
+        "accounts": engine.account_registry.list(),
+        "account_pool_usage": engine.fleet.account_pool_usage(&engine),
     }))
     .into_response()
 }
@@ -956,7 +957,13 @@ pub async fn upsert_account(
             let bg_has_key = acc.has_api_key;
             tokio::spawn(async move {
                 let _ = bg_engine.probe_account_region(&bg_acc_id).await;
-                bg_engine.sync_live_exchange_balances().await;
+                // 保存后按新凭证验证，余额同步独立进行。
+                tokio::join!(
+                    bg_engine
+                        .account_registry
+                        .refresh_credential_access(&bg_acc_id),
+                    bg_engine.sync_live_exchange_balances()
+                );
                 if bg_has_key {
                     let _ = bg_engine.sync_exchange_catalog(Some(bg_exchange)).await;
                 }
@@ -967,6 +974,8 @@ pub async fn upsert_account(
                     "ok": true,
                     "account": acc,
                     "accounts": engine.account_registry.list(),
+                    "account_pool_usage": engine.fleet.account_pool_usage(&engine),
+                    "pool_conflicts": engine.fleet.strategy_pool_conflicts(&engine),
                     "message": format!("Account '{}' saved (AES-256-GCM vault) & subscriptions reconciled", acc.account_id)
                 })),
             )
@@ -1071,6 +1080,7 @@ struct ResolvedCredentialTestInput {
     has_unsaved_override: bool,
 }
 
+/// 将表单字段与同一份账户快照中的凭证合并，标记尚未保存的输入。
 fn resolve_credential_test_input(
     req: TestAccountCredentialsPayload,
     engine: &ArbitrageEngine,
@@ -1083,7 +1093,10 @@ fn resolve_credential_test_input(
     let existing = acc_id
         .as_deref()
         .and_then(|id| engine.account_registry.get(id));
-    let Some(exchange) = req.exchange.or_else(|| existing.as_ref().map(|a| a.exchange)) else {
+    let Some(exchange) = req
+        .exchange
+        .or_else(|| existing.as_ref().map(|a| a.exchange))
+    else {
         return Err("缺少目标交易所标识或有效的账户 ID".to_string());
     };
     let environment = req
@@ -1091,13 +1104,21 @@ fn resolve_credential_test_input(
         .or_else(|| existing.as_ref().map(|a| a.environment))
         .unwrap_or(crate::accounts::AccountEnvironment::Mainnet);
 
-    let (saved_k, saved_s, saved_p) = acc_id
-        .as_deref()
-        .filter(|_| existing.as_ref().is_some_and(|e| e.exchange == exchange))
-        .and_then(|id| engine.account_registry.decrypt_credentials(id).ok())
+    let (saved_k, saved_s, saved_p) = existing
+        .as_ref()
+        .filter(|account| account.exchange == exchange)
+        .and_then(|account| {
+            engine
+                .account_registry
+                .decrypt_account_snapshot(account)
+                .ok()
+        })
         .unwrap_or_default();
     let pick = |typed: Option<String>, saved: String| -> (String, bool) {
-        match typed.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        match typed
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
             Some(v) => (v, true),
             None => (saved, false),
         }
@@ -1142,26 +1163,31 @@ fn build_local_paper_unconfigured_response(
     .into_response()
 }
 
+/// 手动验证仅回写同一环境下已保存的凭证，编辑表单的试填结果只在表单内展示。
 fn persist_saved_account_verify_result(
     engine: &ArbitrageEngine,
     input: &ResolvedCredentialTestInput,
     report: &crate::execution::live::CredentialVerifyReport,
+    checked_at_ms: i64,
 ) {
-    if input.has_unsaved_override || input.existing.is_none() {
+    let Some(account) = input.existing.as_ref() else {
+        return;
+    };
+    let same_target =
+        account.exchange == input.exchange && account.environment == input.environment;
+    if input.has_unsaved_override || !same_target {
         return;
     }
-    let Some(ref id) = input.acc_id else {
-        return;
-    };
-    let status_badge = if report.authenticated {
-        format!("AUTH_OK ({}ms · {})", report.latency_ms, report.balance_summary)
-    } else {
-        format!("AUTH_ERR ({})", report.summary)
+    let access = CredentialAccess {
+        authenticated: report.authenticated,
+        checked_at_ms,
     };
     engine.account_registry.update_credential_verify_status(
-        id,
-        status_badge,
-        report.withdraw_enabled_warning,
+        account,
+        access,
+        report
+            .authenticated
+            .then_some(report.withdraw_enabled_warning),
     );
     if report.authenticated {
         let bg_engine = engine.clone();
@@ -1170,6 +1196,23 @@ fn persist_saved_account_verify_result(
         });
     }
     engine.publish_rcu_snapshot();
+}
+
+/// 返回已保存账户的时钟偏移，尚未校准时先请求交易所公开时间。
+async fn credential_check_clock_offset(
+    input: &ResolvedCredentialTestInput,
+    engine: &ArbitrageEngine,
+) -> i64 {
+    let Some(account) = input.existing.as_ref() else {
+        return 0;
+    };
+    if account.clock_offset_ms != 0 {
+        return account.clock_offset_ms;
+    }
+    engine
+        .probe_account_region(&account.account_id)
+        .await
+        .map_or(0, |report| report.server_clock_offset_ms)
 }
 
 /// 校验交易所账户的 API Key / Secret / Passphrase 签名鉴权、交易权限与实时余额（零真实下单，绝不回传明文密钥）。
@@ -1195,28 +1238,23 @@ pub async fn test_account_credentials(
     let input = match resolve_credential_test_input(req, &engine) {
         Ok(v) => v,
         Err(msg) => {
-            return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": msg })))
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": msg })),
+            )
                 .into_response();
         }
     };
-    if input.environment == crate::accounts::AccountEnvironment::LocalPaper
-        && input.api_key.trim().is_empty()
-        && input.api_secret.trim().is_empty()
-    {
+    let no_key_pair = input.api_key.trim().is_empty() && input.api_secret.trim().is_empty();
+    if input.environment == crate::accounts::AccountEnvironment::LocalPaper && no_key_pair {
         return build_local_paper_unconfigured_response(input.exchange, &engine);
     }
 
-    let mut clock_offset_ms = input.existing.as_ref().map_or(0, |a| a.clock_offset_ms);
-    if let Some(ref id) = input.acc_id {
-        if input.existing.is_some() && clock_offset_ms == 0 {
-            if let Ok(diag) = engine.probe_account_region(id).await {
-                clock_offset_ms = diag.server_clock_offset_ms;
-            }
-        }
-    }
+    const CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+    let clock_offset_ms = credential_check_clock_offset(&input, &engine).await;
     let client = reqwest::Client::builder()
         .tcp_nodelay(true)
-        .timeout(std::time::Duration::from_millis(5_000))
+        .timeout(CHECK_TIMEOUT)
         .build()
         .unwrap_or_default();
     let is_testnet = input.environment == crate::accounts::AccountEnvironment::ExchangeTestnet;
@@ -1228,8 +1266,9 @@ pub async fn test_account_credentials(
         passphrase: &input.passphrase,
         clock_offset_ms,
     };
+    let checked_at_ms = chrono::Utc::now().timestamp_millis();
     let report = crate::execution::live::verify_exchange_credentials(&client, &query).await;
-    persist_saved_account_verify_result(&engine, &input, &report);
+    persist_saved_account_verify_result(&engine, &input, &report, checked_at_ms);
 
     engine.audit_store.record(
         sess.username,
@@ -1237,7 +1276,11 @@ pub async fn test_account_credentials(
         "test_account_credentials",
         format!(
             "Tested credentials for account={:?} ({}, env={:?}): auth_ok={}, latency={}ms",
-            input.acc_id, input.exchange, input.environment, report.authenticated, report.latency_ms
+            input.acc_id,
+            input.exchange,
+            input.environment,
+            report.authenticated,
+            report.latency_ms
         ),
         engine.config_mgr.version(),
     );
@@ -1628,6 +1671,8 @@ pub async fn list_instances(
     Json(json!({
         "ok": true,
         "instances": engine.rule_engine.list_instances(),
+        "pool_conflicts": engine.fleet.strategy_pool_conflicts(&engine),
+        "account_pool_usage": engine.fleet.account_pool_usage(&engine),
         "presets": RuleAndInstanceEngine::preset_templates(),
     }))
     .into_response()
@@ -1682,6 +1727,8 @@ pub async fn upsert_instance(
         "ok": true,
         "instance": saved,
         "instances": engine.rule_engine.list_instances(),
+        "pool_conflicts": engine.fleet.strategy_pool_conflicts(&engine),
+        "account_pool_usage": engine.fleet.account_pool_usage(&engine),
         "subscriptions": engine.sub_governor.snapshot(),
     }))
     .into_response()
@@ -1731,6 +1778,8 @@ fn assemble_instance_detail_response(
         "ok": true,
         "instance": inst,
         "instances": engine.rule_engine.list_instances(),
+        "pool_conflicts": engine.fleet.strategy_pool_conflicts(engine),
+        "account_pool_usage": engine.fleet.account_pool_usage(engine),
         "detail": detail,
         "strategy_ledger": strategy_ledger,
         "wallets": engine.portfolio.snapshot_wallets(&engine.store),
@@ -1820,6 +1869,56 @@ pub async fn toggle_instance_enabled(
         .unwrap_or_else(|| json!({ "ok": true }));
     resp["close_report"] = json!(close_report);
     resp["sell_report"] = json!(sell_report);
+    resp["message"] = json!(format!("{}: {}", action_desc, updated.name));
+    Json(resp).into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct PauseNewOrdersPayload {
+    pub pause_new_orders: bool,
+}
+
+/// 切换指定策略实例的「暂停新订单 · 仅维护存量仓位与挂单」运行模式。
+pub async fn set_instance_pause_new_orders_api(
+    headers: HeaderMap,
+    Path(instance_id): Path<String>,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<PauseNewOrdersPayload>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    let Some(updated) = engine
+        .rule_engine
+        .set_instance_pause_new_orders(&instance_id, req.pause_new_orders)
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Strategy instance not found" })),
+        )
+            .into_response();
+    };
+    let _ = engine.reconcile_subscriptions();
+    engine.publish_rcu_snapshot();
+    let action_desc = if req.pause_new_orders {
+        "已开启暂停新单（仅维护存量仓位与挂单）"
+    } else {
+        "已恢复接收新机会订单"
+    };
+    engine.audit_store.record(
+        sess.username,
+        "instances",
+        if req.pause_new_orders {
+            "pause_instance_new_orders"
+        } else {
+            "resume_instance_new_orders"
+        },
+        format!("{} '{}'", action_desc, instance_id),
+        engine.config_mgr.version(),
+    );
+    let mut resp = assemble_instance_detail_response(&engine, &instance_id)
+        .unwrap_or_else(|| json!({ "ok": true }));
     resp["message"] = json!(format!("{}: {}", action_desc, updated.name));
     Json(resp).into_response()
 }
@@ -1938,6 +2037,17 @@ pub async fn sell_instance_spot(
         .unwrap_or_else(|| json!({ "ok": true }));
     resp["sell_report"] = report;
     Json(resp).into_response()
+}
+
+/// 校验管理会话后返回全部策略的明细快照。
+pub async fn get_strategy_records(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    if let Err(err) = resolve_request_session(&headers, &engine) {
+        return err.into_response();
+    }
+    Json(engine.strategy_records()).into_response()
 }
 
 /// 查询已同步的各交易所真实委托订单、成交明细与实时合约仓位完整快照。
@@ -2090,6 +2200,8 @@ pub async fn instantiate_preset(
         "ok": true,
         "instance": saved,
         "instances": engine.rule_engine.list_instances(),
+        "pool_conflicts": engine.fleet.strategy_pool_conflicts(&engine),
+        "account_pool_usage": engine.fleet.account_pool_usage(&engine),
         "subscriptions": engine.sub_governor.snapshot(),
     }))
     .into_response()
@@ -3472,7 +3584,19 @@ pub fn build_sanitized_desk_snapshot_json(engine: &ArbitrageEngine) -> serde_jso
     if let Some(obj) = full.as_object_mut() {
         // Strip internal Admin configuration & exchange account vault records from Observation Desk payload
         obj.remove("accounts");
+        obj.remove("account_pool_usage");
         obj.remove("rules");
+        if let Some(conflicts) = obj.get_mut("pool_conflicts").and_then(|v| v.as_array_mut()) {
+            for row in conflicts {
+                if let Some(row_obj) = row.as_object_mut() {
+                    row_obj.remove("shared_account_id");
+                    row_obj.insert(
+                        "shared_account_label".to_string(),
+                        serde_json::Value::String("共用实盘主账户".to_string()),
+                    );
+                }
+            }
+        }
         if let Some(ledger_obj) = obj
             .get_mut("exchange_ledger")
             .and_then(|v| v.as_object_mut())
@@ -3575,6 +3699,18 @@ pub async fn internal_desk_user_status(
         )
             .into_response(),
     }
+}
+
+/// 验证集群签名后返回只读的跨策略明细快照。
+pub async fn internal_desk_strategy_records(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    const PATH: &str = "/api/v1/cluster/internal/desk-strategy-records";
+    if !verify_internal_cluster_rpc(&headers, &engine, "GET", PATH) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    Json(engine.strategy_records()).into_response()
 }
 
 pub async fn internal_desk_snapshot(

@@ -47,7 +47,7 @@ pub struct HyperliquidSignedPayload {
     pub vault_address: Option<String>,
 }
 
-/// 负责 Hyperliquid L1 订单、撤单与 HLP 金库划转的确定性 MsgPack 编码、Keccak-256 `connectionId` 计算及 EIP-712 `Phantom Agent` 离线签名。
+/// 负责 Hyperliquid L1 订单、撤单、杠杆调整与 HLP 金库划转的确定性 MsgPack 编码、Keccak-256 `connectionId` 计算及 EIP-712 `Phantom Agent` 离线签名。
 pub struct HyperliquidEip712Signer {
     signing_key: SigningKey,
     wallet_address: String,
@@ -129,6 +129,24 @@ impl HyperliquidEip712Signer {
             signature,
             vault_address: norm_vault,
         })
+    }
+
+    /// 按交易所规定的字段顺序签署杠杆调整动作，沿用原保证金模式，返回可提交的签名载荷。
+    pub fn sign_leverage_action(&self, asset: u32, cross: bool, leverage: u32, nonce: u64, is_mainnet: bool) -> Result<HyperliquidSignedPayload> {
+        let mut wire = Vec::with_capacity(64);
+        mp_write_map_len(&mut wire, 4);
+        mp_write_str(&mut wire, "type");
+        mp_write_str(&mut wire, "updateLeverage");
+        mp_write_str(&mut wire, "asset");
+        mp_write_uint(&mut wire, u64::from(asset));
+        mp_write_str(&mut wire, "isCross");
+        mp_write_bool(&mut wire, cross);
+        mp_write_str(&mut wire, "leverage");
+        mp_write_uint(&mut wire, u64::from(leverage));
+        let connection = compute_l1_connection_id(&wire, nonce, None)?;
+        let signature = self.sign_phantom_agent(&connection, is_mainnet)?;
+        let action = json!({"type":"updateLeverage", "asset":asset, "isCross":cross, "leverage":leverage});
+        Ok(HyperliquidSignedPayload { action, nonce, signature, vault_address: None })
     }
 
     /// 对 HLP 做市金库 `vaultTransfer` 存入或赎回动作（`usd_micro` 为 `USDC * 1e6` 整数）执行 L1 Phantom Agent EIP-712 签名。
