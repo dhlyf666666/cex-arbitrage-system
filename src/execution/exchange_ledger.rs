@@ -432,6 +432,18 @@ impl ExchangeLedgerStore {
         has_pos || has_open_ord
     }
 
+    /// 同一读锁下提取关联所需的完整持仓与平仓记录，避免订单分页截断平仓证据。
+    pub(crate) fn position_evidence(&self) -> ExchangeLedgerSnapshot {
+        let accounts = self.accounts.read();
+        let mut evidence = ExchangeLedgerSnapshot::default();
+        for entry in accounts.values() {
+            evidence.account_statuses.push(entry.status.clone());
+            evidence.positions.extend_from_slice(&entry.positions);
+            evidence.closed_positions.extend_from_slice(&entry.closed_positions);
+        }
+        evidence
+    }
+
     /// 生成跨交易所聚合的委托订单、成交明细与实时仓位快照。
     pub fn snapshot(&self, max_orders: usize, max_trades: usize) -> ExchangeLedgerSnapshot {
         let guard = self.accounts.read();

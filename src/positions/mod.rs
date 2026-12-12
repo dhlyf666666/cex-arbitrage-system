@@ -113,7 +113,17 @@ pub struct HedgedPosition {
     pub close_reason: Option<String>,
 }
 
+mod spatial;
+
 impl HedgedPosition {
+    /// 只有资金费率组合参与年化退出与周期结算。
+    fn is_funding(&self) -> bool {
+        matches!(
+            self.position_archetype.as_str(),
+            "spot_perp_funding" | "cross_perp_funding"
+        )
+    }
+
     /// 返回空头永续腿所在交易所（同所期现时与 `exchange` 一致，跨所双永续时返回 `short_exchange`）。
     pub fn short_venue(&self) -> ExchangeId {
         self.short_exchange.unwrap_or(self.exchange)
@@ -133,6 +143,27 @@ impl PositionManager {
             positions: Arc::new(RwLock::new(loaded)),
             db,
         }
+    }
+
+    /// 统计占用资金费率策略持仓额度的组合。
+    pub fn funding_open_count(&self) -> usize {
+        self.positions
+            .read()
+            .iter()
+            .filter(|p| p.status == PositionStatus::Open && p.is_funding())
+            .count()
+    }
+
+    /// 提供允许工作节点恢复资金费率管理的跨所实仓范围。
+    pub fn funding_perp_pairs(&self) -> Vec<(String, ExchangeId, ExchangeId, Decimal)> {
+        self.positions
+            .read()
+            .iter()
+            .filter(|p| {
+                p.status == PositionStatus::Open && p.position_archetype == "cross_perp_funding"
+            })
+            .map(|p| (p.symbol.clone(), p.exchange, p.short_venue(), p.base_qty))
+            .collect()
     }
 
     pub fn open_count(&self) -> usize {
@@ -182,7 +213,53 @@ impl PositionManager {
         });
     }
 
+    /// 资金费率策略同向加仓时合并成本和开仓实例。
     fn upsert_hedged_entry(&self, params: SystemHedgedEntryParams<'_>) {
+        let SystemHedgedEntryParams {
+            report,
+            long_leg,
+            short_leg,
+            ..
+        } = params;
+        let Some(pos) = Self::build_entry(params) else {
+            return;
+        };
+        let qty = long_leg.filled_qty.min(short_leg.filled_qty);
+        let fees = long_leg.fee_usd + short_leg.fee_usd;
+        let mut guard = self.positions.write();
+        if let Some(existing) = guard.iter_mut().find(|p| {
+            p.status == PositionStatus::Open
+                && p.position_archetype == pos.position_archetype
+                && p.exchange == long_leg.exchange
+                && p.short_venue() == short_leg.exchange
+                && p.long_instrument == long_leg.instrument
+                && p.symbol == long_leg.symbol
+        }) {
+            if let Some(id) = &report.execution_instance_id {
+                if !existing.opening_strategy_ids.contains(id) {
+                    existing.opening_strategy_ids.push(id.clone());
+                }
+            }
+            let total_qty = existing.base_qty + qty;
+            existing.entry_spot_price = ((existing.entry_spot_price * existing.base_qty)
+                + (long_leg.avg_fill_price * qty))
+                / total_qty;
+            existing.entry_perp_price = ((existing.entry_perp_price * existing.base_qty)
+                + (short_leg.avg_fill_price * qty))
+                / total_qty;
+            existing.base_qty = total_qty.round_dp(6);
+            existing.notional_usd = (existing.notional_usd + report.notional_usd).round_dp(2);
+            existing.total_fees_usd = (existing.total_fees_usd + fees).round_dp(4);
+            let _ = self.db.upsert_position(existing);
+            return;
+        }
+
+        let _ = self.db.upsert_position(&pos);
+        guard.insert(0, pos);
+    }
+
+    /// 根据成交均价与实际费用建立双腿开仓记录。
+    fn build_entry(params: SystemHedgedEntryParams<'_>) -> Option<HedgedPosition> {
         let SystemHedgedEntryParams {
             report,
             long_leg,
@@ -192,7 +269,7 @@ impl PositionManager {
         } = params;
         let qty = long_leg.filled_qty.min(short_leg.filled_qty);
         if qty <= Decimal::ZERO || long_leg.avg_fill_price <= Decimal::ZERO {
-            return;
+            return None;
         }
         let entry_basis_bps = ((short_leg.avg_fill_price - long_leg.avg_fill_price)
             / long_leg.avg_fill_price)
@@ -222,34 +299,7 @@ impl PositionManager {
             "spot_perp_funding".to_string()
         };
 
-        let mut guard = self.positions.write();
-        if let Some(existing) = guard.iter_mut().find(|p| {
-            p.status == PositionStatus::Open
-                && p.exchange == long_leg.exchange
-                && p.short_venue() == short_leg.exchange
-                && p.long_instrument == long_leg.instrument
-                && p.symbol == long_leg.symbol
-        }) {
-            if let Some(id) = &report.execution_instance_id {
-                if !existing.opening_strategy_ids.contains(id) {
-                    existing.opening_strategy_ids.push(id.clone());
-                }
-            }
-            let total_qty = existing.base_qty + qty;
-            existing.entry_spot_price = ((existing.entry_spot_price * existing.base_qty)
-                + (long_leg.avg_fill_price * qty))
-                / total_qty;
-            existing.entry_perp_price = ((existing.entry_perp_price * existing.base_qty)
-                + (short_leg.avg_fill_price * qty))
-                / total_qty;
-            existing.base_qty = total_qty.round_dp(6);
-            existing.notional_usd = (existing.notional_usd + report.notional_usd).round_dp(2);
-            existing.total_fees_usd = (existing.total_fees_usd + fees).round_dp(4);
-            let _ = self.db.upsert_position(existing);
-            return;
-        }
-
-        let pos = HedgedPosition {
+        Some(HedgedPosition {
             opening_strategy_ids: report.execution_instance_id.iter().cloned().collect(),
             id: Uuid::new_v4(),
             exchange: long_leg.exchange,
@@ -282,10 +332,7 @@ impl PositionManager {
             opened_at_ms: report.timestamp_ms,
             closed_at_ms: None,
             close_reason: None,
-        };
-
-        let _ = self.db.upsert_position(&pos);
-        guard.insert(0, pos);
+        })
     }
 
     /// 对齐交易所真实合约持仓与本地 `HedgedPosition`：自动升级旧版缺失 `short_exchange` 的跨所记录，并归档已在交易所平空的仓位。
@@ -348,6 +395,10 @@ impl PositionManager {
             }
             let has_live_apr = Self::refresh_position_quotes_and_apr(pos, store);
             Self::refresh_position_risk_and_pnl(pos);
+            // 价差组合由执行节点管理退出，控制端只更新行情和盈亏。
+            if !pos.is_funding() {
+                continue;
+            }
             let yield_collapsed = has_live_apr
                 && (now_ms - pos.opened_at_ms) > MIN_HOLD_BEFORE_YIELD_EXIT_MS
                 && pos.current_apr_pct < auto_exit_apr_pct;
@@ -379,11 +430,18 @@ impl PositionManager {
             .round_dp(2);
         }
 
+        if !pos.is_funding() {
+            return false;
+        }
         if pos.position_archetype == "cross_perp_funding"
             || pos.long_instrument == InstrumentType::Perp
         {
-            let long_hrs = store.funding_interval_hours(pos.exchange, &pos.symbol).max(1);
-            let short_hrs = store.funding_interval_hours(short_venue, &pos.symbol).max(1);
+            let long_hrs = store
+                .funding_interval_hours(pos.exchange, &pos.symbol)
+                .max(1);
+            let short_hrs = store
+                .funding_interval_hours(short_venue, &pos.symbol)
+                .max(1);
             pos.funding_interval_hours = long_hrs.min(short_hrs);
             if let (Some(lft), Some(sft)) = (
                 store.get_funding(pos.exchange, &pos.symbol),
@@ -443,9 +501,9 @@ impl PositionManager {
         let spot_leg_pnl = (pos.current_spot_price - pos.entry_spot_price) * pos.base_qty;
         let perp_leg_pnl = (pos.entry_perp_price - pos.current_perp_price) * pos.base_qty;
         pos.unrealized_basis_pnl_usd = (spot_leg_pnl + perp_leg_pnl).round_dp(4);
-        pos.net_pnl_usd =
-            (pos.unrealized_basis_pnl_usd + pos.accrued_funding_usd - pos.total_fees_usd)
-                .round_dp(4);
+        pos.net_pnl_usd = (pos.unrealized_basis_pnl_usd + pos.accrued_funding_usd
+            - pos.total_fees_usd)
+            .round_dp(4);
     }
 
     /// Simulates or settles an 8-hour funding interval across all open Spot-Perp positions.
@@ -458,7 +516,7 @@ impl PositionManager {
         let mut guard = self.positions.write();
 
         for pos in guard.iter_mut() {
-            if pos.status != PositionStatus::Open || pos.position_archetype == "perp_basis_mr" {
+            if pos.status != PositionStatus::Open || !pos.is_funding() {
                 continue;
             }
             let short_venue = pos.short_venue();

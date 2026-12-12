@@ -918,6 +918,7 @@ impl ClusterFleetCoordinator {
             hotcoin_secret,
             hyperliquid_key,
             hyperliquid_secret,
+            funding_perp_pairs: engine.position_mgr.funding_perp_pairs(),
             live_perp_positions,
         };
 

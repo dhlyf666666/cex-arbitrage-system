@@ -380,6 +380,9 @@ pub struct WorkerRuntimeConfigSync {
     /// 实盘当前各交易所真实非零永续合约净头寸快照，空集合必须原样下发以清空工作节点残留持仓。
     #[serde(default)]
     pub live_perp_positions: Vec<(ExchangeId, String, Decimal)>,
+    /// 可恢复资金费率生命周期的组合，依次为币对、多所、空所、每腿数量。
+    #[serde(default)]
+    pub funding_perp_pairs: Vec<(String, ExchangeId, ExchangeId, Decimal)>,
     /// 实盘核验通过的策略实例、交易所和合约币对，空集合禁止新增合约仓位。
     #[serde(default)]
     pub verified_perps: Vec<(String, ExchangeId, String)>,

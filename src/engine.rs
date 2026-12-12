@@ -1103,14 +1103,14 @@ impl ArbitrageEngine {
                     "kind": "hedged_spot_perp",
                     "exchange": hp.exchange,
                     "symbol": hp.symbol,
-                    "direction": "SPOT+SHORT_PERP",
+                    "direction": if hp.long_instrument == InstrumentType::Perp { "LONG_PERP+SHORT_PERP" } else { "SPOT+SHORT_PERP" },
                     "closed_qty": hp.base_qty,
                     "notional_usd": hp.notional_usd,
                     "entry_price": hp.entry_perp_price,
                     "exit_price": hp.current_perp_price,
                     "realized_pnl_usd": hp.net_pnl_usd,
                     "funding_usd": hp.accrued_funding_usd,
-                    "close_reason": hp.close_reason.clone().unwrap_or_else(|| "期现双腿平仓".to_string()),
+                    "close_reason": hp.close_reason.clone().unwrap_or_else(|| "对冲双腿平仓".to_string()),
                     "opened_at_ms": hp.opened_at_ms,
                     "closed_at_ms": closed_ms,
                 }),
@@ -2382,7 +2382,8 @@ impl ArbitrageEngine {
 
         for mut opp in opportunities.into_iter().take(3) {
             if opp.strategy == StrategyKind::FundingRate
-                && self.position_mgr.open_count() >= sys_cfg.strategies.funding.max_open_positions
+                && self.position_mgr.funding_open_count()
+                    >= sys_cfg.strategies.funding.max_open_positions
             {
                 continue;
             }
@@ -3060,6 +3061,15 @@ impl ArbitrageEngine {
         }
         self.position_mgr
             .reconcile_with_live_portfolio(&self.portfolio);
+        if self.config_mgr.get().execution_mode == ExecutionMode::Live {
+            let reports = self.telemetry.read().recent_executions.clone();
+            let ledger = self.exchange_ledger.position_evidence();
+            self.position_mgr.reconcile_spatial(&ledger, &reports, |id| {
+                self.rule_engine
+                    .get_instance(id)
+                    .map(|inst| inst.archetype.as_key())
+            });
+        }
     }
 
     fn collect_recent_execution_symbols(&self) -> Vec<String> {
