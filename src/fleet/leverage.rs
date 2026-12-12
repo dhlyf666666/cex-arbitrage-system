@@ -174,6 +174,13 @@ pub(super) struct VerifiedPerpBundle {
     pub account_credentials: BTreeMap<String, LeasedAccountCredentials>,
 }
 
+struct DecryptedScopeCredential {
+    api_key: String,
+    api_secret: String,
+    passphrase: String,
+    clock_offset_ms: i64,
+}
+
 impl ClusterFleetCoordinator {
     /// 判断指定账户在某币对上是否存在未平永续仓位或活跃挂单（用于优先锁住存量持仓及禁止持仓中途改杠杆）。
     fn account_symbol_has_live_exposure(
@@ -716,6 +723,33 @@ impl ClusterFleetCoordinator {
         }
     }
 
+    /// 解密并校验当前策略币对作用域内全部参与账户的正式网执行凭据与时钟偏移。
+    fn decrypt_scope_credentials(
+        engine: &ArbitrageEngine,
+        scope: &Scope,
+    ) -> Result<Vec<DecryptedScopeCredential>> {
+        let mut keys = Vec::with_capacity(scope.accounts.len());
+        for acc in scope.accounts.values() {
+            let current = engine
+                .account_registry
+                .get(&acc.account_id)
+                .filter(|a| a.enabled && a.environment == AccountEnvironment::Mainnet)
+                .context("执行账户已禁用或切出正式网")?;
+            ensure!(current.same_credentials(acc), "执行账户凭据已变化");
+            let (api_key, api_secret, passphrase) = engine
+                .account_registry
+                .decrypt_credentials(&acc.account_id)
+                .map_err(|_| anyhow::anyhow!("账户凭据不可用"))?;
+            keys.push(DecryptedScopeCredential {
+                api_key,
+                api_secret,
+                passphrase,
+                clock_offset_ms: current.clock_offset_ms,
+            });
+        }
+        Ok(keys)
+    }
+
     /// 读取抢占账户组当前杠杆并计算策略实际对齐目标，仅在空仓无挂单时双向调升/调降并回读全组确认。
     async fn align_leverage(
         &self,
@@ -724,22 +758,9 @@ impl ClusterFleetCoordinator {
         scope: &Arc<Scope>,
     ) -> Result<()> {
         let cfg = engine.config_mgr.get();
-        let mut keys = Vec::new();
-        for acc in scope.accounts.values() {
-            let current = engine
-                .account_registry
-                .get(&acc.account_id)
-                .filter(|a| a.enabled && a.environment == AccountEnvironment::Mainnet)
-                .context("执行账户已禁用或切出正式网")?;
-            ensure!(current.same_credentials(acc), "执行账户凭据已变化");
-            let credentials = engine
-                .account_registry
-                .decrypt_credentials(&acc.account_id)
-                .map_err(|_| anyhow::anyhow!("账户凭据不可用"))?;
-            keys.push((credentials, current.clock_offset_ms));
-        }
-        let mut configs = Vec::new();
-        for (acc, ((key, secret, pass), offset)) in scope.accounts.values().zip(&keys) {
+        let keys = Self::decrypt_scope_credentials(engine, scope)?;
+        let mut configs = Vec::with_capacity(scope.accounts.len());
+        for (acc, cred) in scope.accounts.values().zip(&keys) {
             let base = cfg
                 .exchanges
                 .get(acc.exchange)
@@ -748,10 +769,10 @@ impl ClusterFleetCoordinator {
             let wallet = WalletBalanceQuery {
                 exchange: acc.exchange,
                 is_testnet: false,
-                api_key: key.trim(),
-                api_secret: secret.trim(),
-                passphrase: pass.trim(),
-                clock_offset_ms: *offset,
+                api_key: cred.api_key.trim(),
+                api_secret: cred.api_secret.trim(),
+                passphrase: cred.passphrase.trim(),
+                clock_offset_ms: cred.clock_offset_ms,
             };
             configs.push((
                 acc,
@@ -763,13 +784,14 @@ impl ClusterFleetCoordinator {
                 },
             ));
         }
-        let readings = Self::read_leverage(&configs).await?;
-        let ceiling_cap = MAX_LEVERAGE_CAP;
-        let target = Scope::effective_target(scope.desired_leverage, &readings, ceiling_cap);
-        if readings.iter().all(|v| v.aligned(target)) {
-            return Ok(());
+
+        let mut readings = Self::read_leverage(&configs).await?;
+        for ((_, perp_cfg), reading) in configs.iter().zip(readings.iter_mut()) {
+            if !reading.aligned(scope.desired_leverage) {
+                perp_cfg.enrich_max_leverage(reading).await;
+            }
         }
-        self.record_check(scope, false);
+        let raw_target = Scope::effective_target(scope.desired_leverage, &readings, MAX_LEVERAGE_CAP);
         let whole_only = scope.accounts.keys().any(|ex| {
             matches!(
                 ex,
@@ -777,11 +799,34 @@ impl ClusterFleetCoordinator {
             )
         });
         let target = if whole_only {
-            target.trunc().max(Decimal::ONE)
+            raw_target.trunc().max(Decimal::ONE)
         } else {
-            target
+            raw_target
         };
+        if readings.iter().all(|v| v.aligned(target)) {
+            return Ok(());
+        }
+        self.record_check(scope, false);
+        self.apply_venue_leverage_updates(engine, scope, &configs, readings, target)
+            .await?;
 
+        let confirmed = Self::read_leverage(&configs).await?;
+        ensure!(
+            confirmed.iter().all(|v| v.aligned(target)),
+            "交易所杠杆回读不一致"
+        );
+        Ok(())
+    }
+
+    /// 逐交易所在确认空仓无挂单后向远端提交杠杆对齐请求。
+    async fn apply_venue_leverage_updates(
+        &self,
+        engine: &ArbitrageEngine,
+        scope: &Arc<Scope>,
+        configs: &[(&ExchangeAccount, PerpConfig<'_>)],
+        readings: Vec<Leverage>,
+        target: Decimal,
+    ) -> Result<()> {
         for ((acc, perp_cfg), observed) in configs.iter().zip(readings) {
             if observed.aligned(target) {
                 continue;
@@ -814,11 +859,6 @@ impl ClusterFleetCoordinator {
                 "已完成策略最优合约杠杆对齐提交，等待全组回读确认"
             );
         }
-        let confirmed = Self::read_leverage(&configs).await?;
-        ensure!(
-            confirmed.iter().all(|v| v.aligned(target)),
-            "交易所杠杆回读不一致"
-        );
         Ok(())
     }
 

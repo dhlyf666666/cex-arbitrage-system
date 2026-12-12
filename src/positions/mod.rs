@@ -17,6 +17,13 @@ use crate::types::{
     StrategyKind,
 };
 
+/// 永续合约单腿触发防强平紧急双边减仓的距离阈值（15%）。
+const MIN_SAFE_LIQ_DISTANCE_PCT: Decimal = dec!(15.0);
+/// 资金费率持仓允许触发低年化自动平仓的最短持有毫秒数（10 秒）。
+const MIN_HOLD_BEFORE_YIELD_EXIT_MS: i64 = 10_000;
+/// 永续合约维持保证金安全缓冲比例（1.8%）。
+const PERP_MAINT_MARGIN_BUFFER: Decimal = dec!(0.018);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PositionStatus {
@@ -320,8 +327,7 @@ impl PositionManager {
         }
     }
 
-    /// Updates live mark-to-market basis PnL, liquidation distance & current funding APR across all open positions.
-    /// Returns IDs of positions whose APR fell below `auto_exit_apr_pct` OR whose `distance_to_liq_pct < 15%`.
+    /// 刷新全部在途对冲持仓的实时盘口价差、强平距离与年化费率，返回满足风控减仓或真实费率收敛退出的持仓 ID。
     pub fn mark_to_market(&self, store: &MarketStore, auto_exit_apr_pct: Decimal) -> Vec<Uuid> {
         let mut to_close = Vec::new();
         let now_ms = Utc::now().timestamp_millis();
@@ -331,101 +337,106 @@ impl PositionManager {
             if pos.status != PositionStatus::Open {
                 continue;
             }
-
-            let short_venue = pos.short_venue();
-            if let Some(long_book) =
-                store.get_book(pos.exchange, &pos.symbol, pos.long_instrument)
-            {
-                if let Some(bid) = long_book.best_bid() {
-                    pos.current_spot_price = bid.price;
-                }
-            }
-            if let Some(perp_book) =
-                store.get_book(short_venue, &pos.symbol, InstrumentType::Perp)
-            {
-                if let Some(ask) = perp_book.best_ask() {
-                    pos.current_perp_price = ask.price;
-                }
-            }
-            if pos.position_archetype == "cross_perp_funding"
-                || pos.long_instrument == InstrumentType::Perp
-            {
-                let long_hrs = store.funding_interval_hours(pos.exchange, &pos.symbol).max(1);
-                let short_hrs = store.funding_interval_hours(short_venue, &pos.symbol).max(1);
-                pos.funding_interval_hours = long_hrs.min(short_hrs);
-                if let (Some(lft), Some(sft)) = (
-                    store.get_funding(pos.exchange, &pos.symbol),
-                    store.get_funding(short_venue, &pos.symbol),
-                ) {
-                    let net_apr = sft.annualized_yield_pct_for_interval(short_hrs)
-                        - lft.annualized_yield_pct_for_interval(long_hrs);
-                    pos.current_apr_pct = net_apr.round_dp(2);
-                }
-            } else if let Some(ft) = store.get_funding(short_venue, &pos.symbol) {
-                let cycles_per_day = Decimal::from(24 / pos.funding_interval_hours.max(1));
-                pos.current_apr_pct =
-                    (ft.funding_rate * cycles_per_day * dec!(365) * dec!(100)).round_dp(2);
-            }
-
-            if pos.current_spot_price > Decimal::ZERO {
-                pos.current_basis_bps = (((pos.current_perp_price - pos.current_spot_price)
-                    / pos.current_spot_price)
-                    * dec!(10000))
-                .round_dp(2);
-            }
-
-            if pos.current_perp_price > Decimal::ZERO && pos.leverage > Decimal::ZERO {
-                let maint_buffer = dec!(0.018);
-                let short_liq_px =
-                    pos.entry_perp_price * (dec!(1) + (dec!(1) / pos.leverage) - maint_buffer);
-                let short_dist =
-                    ((short_liq_px - pos.current_perp_price) / pos.current_perp_price) * dec!(100);
-                let min_dist = if pos.long_instrument == InstrumentType::Perp
-                    && pos.current_spot_price > Decimal::ZERO
-                {
-                    let long_liq_px =
-                        pos.entry_spot_price * (dec!(1) - (dec!(1) / pos.leverage) + maint_buffer);
-                    let long_dist = ((pos.current_spot_price - long_liq_px)
-                        / pos.current_spot_price)
-                        * dec!(100);
-                    short_dist.min(long_dist)
-                } else {
-                    short_dist
-                };
-                pos.distance_to_liq_pct = min_dist.max(Decimal::ZERO).round_dp(2);
-                pos.margin_ratio_pct = (dec!(100)
-                    / (pos.leverage * (dec!(1) + min_dist / dec!(100)).max(dec!(0.2))))
-                .min(dec!(99.9))
-                .round_dp(1);
-            }
-
-            pos.adl_lights = if pos.current_apr_pct >= dec!(80) {
-                4
-            } else if pos.current_apr_pct >= dec!(50) {
-                3
-            } else if pos.current_apr_pct >= dec!(20) {
-                2
-            } else {
-                1
-            };
-
-            // Long Spot PnL + Short Perp PnL
-            let spot_leg_pnl = (pos.current_spot_price - pos.entry_spot_price) * pos.base_qty;
-            let perp_leg_pnl = (pos.entry_perp_price - pos.current_perp_price) * pos.base_qty;
-            pos.unrealized_basis_pnl_usd = (spot_leg_pnl + perp_leg_pnl).round_dp(4);
-            pos.net_pnl_usd = (pos.unrealized_basis_pnl_usd + pos.accrued_funding_usd
-                - pos.total_fees_usd)
-                .round_dp(4);
-
-            // Black-Swan Shield 5: Emergency auto-deleverage / unwind if perp short approaches liquidation (< 15% distance)!
-            let yield_collapsed =
-                (now_ms - pos.opened_at_ms) > 10_000 && pos.current_apr_pct < auto_exit_apr_pct;
-            if pos.distance_to_liq_pct < dec!(15.0) || yield_collapsed {
+            let has_live_apr = Self::refresh_position_quotes_and_apr(pos, store);
+            Self::refresh_position_risk_and_pnl(pos);
+            let yield_collapsed = has_live_apr
+                && (now_ms - pos.opened_at_ms) > MIN_HOLD_BEFORE_YIELD_EXIT_MS
+                && pos.current_apr_pct < auto_exit_apr_pct;
+            if pos.distance_to_liq_pct < MIN_SAFE_LIQ_DISTANCE_PCT || yield_collapsed {
                 to_close.push(pos.id);
             }
         }
 
         to_close
+    }
+
+    /// 用最新盘口与资金费率行情刷新持仓报价与年化收益率；仅当所需费率腿均已在行情库就绪时返回 `true`。
+    fn refresh_position_quotes_and_apr(pos: &mut HedgedPosition, store: &MarketStore) -> bool {
+        let short_venue = pos.short_venue();
+        if let Some(long_book) = store.get_book(pos.exchange, &pos.symbol, pos.long_instrument) {
+            if let Some(bid) = long_book.best_bid() {
+                pos.current_spot_price = bid.price;
+            }
+        }
+        if let Some(perp_book) = store.get_book(short_venue, &pos.symbol, InstrumentType::Perp) {
+            if let Some(ask) = perp_book.best_ask() {
+                pos.current_perp_price = ask.price;
+            }
+        }
+        if pos.current_spot_price > Decimal::ZERO {
+            pos.current_basis_bps = (((pos.current_perp_price - pos.current_spot_price)
+                / pos.current_spot_price)
+                * dec!(10000))
+            .round_dp(2);
+        }
+
+        if pos.position_archetype == "cross_perp_funding"
+            || pos.long_instrument == InstrumentType::Perp
+        {
+            let long_hrs = store.funding_interval_hours(pos.exchange, &pos.symbol).max(1);
+            let short_hrs = store.funding_interval_hours(short_venue, &pos.symbol).max(1);
+            pos.funding_interval_hours = long_hrs.min(short_hrs);
+            if let (Some(lft), Some(sft)) = (
+                store.get_funding(pos.exchange, &pos.symbol),
+                store.get_funding(short_venue, &pos.symbol),
+            ) {
+                let net_apr = sft.annualized_yield_pct_for_interval(short_hrs)
+                    - lft.annualized_yield_pct_for_interval(long_hrs);
+                pos.current_apr_pct = net_apr.round_dp(2);
+                return true;
+            }
+            return false;
+        }
+        if let Some(ft) = store.get_funding(short_venue, &pos.symbol) {
+            let cycles_per_day = Decimal::from(24 / pos.funding_interval_hours.max(1));
+            pos.current_apr_pct =
+                (ft.funding_rate * cycles_per_day * dec!(365) * dec!(100)).round_dp(2);
+            return true;
+        }
+        false
+    }
+
+    /// 计算双腿距强平百分比、保证金占用率、ADL 档位与未实现净盈亏。
+    fn refresh_position_risk_and_pnl(pos: &mut HedgedPosition) {
+        if pos.current_perp_price > Decimal::ZERO && pos.leverage > Decimal::ZERO {
+            let short_liq_px = pos.entry_perp_price
+                * (dec!(1) + (dec!(1) / pos.leverage) - PERP_MAINT_MARGIN_BUFFER);
+            let short_dist =
+                ((short_liq_px - pos.current_perp_price) / pos.current_perp_price) * dec!(100);
+            let min_dist = if pos.long_instrument == InstrumentType::Perp
+                && pos.current_spot_price > Decimal::ZERO
+            {
+                let long_liq_px = pos.entry_spot_price
+                    * (dec!(1) - (dec!(1) / pos.leverage) + PERP_MAINT_MARGIN_BUFFER);
+                let long_dist =
+                    ((pos.current_spot_price - long_liq_px) / pos.current_spot_price) * dec!(100);
+                short_dist.min(long_dist)
+            } else {
+                short_dist
+            };
+            pos.distance_to_liq_pct = min_dist.max(Decimal::ZERO).round_dp(2);
+            pos.margin_ratio_pct = (dec!(100)
+                / (pos.leverage * (dec!(1) + min_dist / dec!(100)).max(dec!(0.2))))
+            .min(dec!(99.9))
+            .round_dp(1);
+        }
+
+        pos.adl_lights = if pos.current_apr_pct >= dec!(80) {
+            4
+        } else if pos.current_apr_pct >= dec!(50) {
+            3
+        } else if pos.current_apr_pct >= dec!(20) {
+            2
+        } else {
+            1
+        };
+
+        let spot_leg_pnl = (pos.current_spot_price - pos.entry_spot_price) * pos.base_qty;
+        let perp_leg_pnl = (pos.entry_perp_price - pos.current_perp_price) * pos.base_qty;
+        pos.unrealized_basis_pnl_usd = (spot_leg_pnl + perp_leg_pnl).round_dp(4);
+        pos.net_pnl_usd =
+            (pos.unrealized_basis_pnl_usd + pos.accrued_funding_usd - pos.total_fees_usd)
+                .round_dp(4);
     }
 
     /// Simulates or settles an 8-hour funding interval across all open Spot-Perp positions.

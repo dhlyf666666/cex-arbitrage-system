@@ -1908,6 +1908,12 @@ fn hl_asset_cache() -> &'static dashmap::DashMap<HlAssetCacheKey, (u32, u32)> {
     CACHE.get_or_init(dashmap::DashMap::new)
 }
 
+fn hl_perp_max_leverage_cache() -> &'static dashmap::DashMap<(bool, String), u32> {
+    static MAX_LEV_CACHE: std::sync::OnceLock<dashmap::DashMap<(bool, String), u32>> =
+        std::sync::OnceLock::new();
+    MAX_LEV_CACHE.get_or_init(dashmap::DashMap::new)
+}
+
 pub(super) async fn resolve_hyperliquid_asset_meta(
     client: &Client,
     base_url: &str,
@@ -1938,11 +1944,15 @@ pub(super) async fn resolve_hyperliquid_asset_meta(
         if let Some(arr) = meta["universe"].as_array() {
             for (idx, item) in arr.iter().enumerate() {
                 if let Some(name) = item["name"].as_str() {
+                    let norm_coin = name.trim().to_uppercase();
                     let sz_d = (item["szDecimals"].as_u64().unwrap_or(3) as u32).min(8);
                     hl_asset_cache().insert(
-                        (is_mainnet, InstrumentType::Perp, name.trim().to_uppercase()),
+                        (is_mainnet, InstrumentType::Perp, norm_coin.clone()),
                         (idx as u32, sz_d),
                     );
+                    if let Some(max_lev) = item["maxLeverage"].as_u64().filter(|&v| v >= 1) {
+                        hl_perp_max_leverage_cache().insert((is_mainnet, norm_coin), max_lev as u32);
+                    }
                 }
             }
         }
@@ -1962,6 +1972,34 @@ pub(super) async fn resolve_hyperliquid_asset_meta(
         .get(&cache_key)
         .map(|v| *v.value())
         .with_context(|| format!("Hyperliquid asset '{}' not found in L1 universe", coin))
+}
+
+/// 查询并缓存 Hyperliquid 永续合约在 `meta.universe` 中声明的单币最高允许杠杆倍数。
+pub(super) async fn resolve_hyperliquid_perp_max_leverage(
+    client: &Client,
+    base_url: &str,
+    is_mainnet: bool,
+    symbol: &str,
+) -> Result<Option<Decimal>> {
+    let coin = split_symbol(symbol)
+        .map(|(b, _)| b)
+        .unwrap_or(symbol)
+        .trim()
+        .to_uppercase();
+    if let Some(hit) = hl_perp_max_leverage_cache().get(&(is_mainnet, coin.clone())) {
+        return Ok(Some(Decimal::from(*hit.value())));
+    }
+    let _ = resolve_hyperliquid_asset_meta(
+        client,
+        base_url,
+        is_mainnet,
+        InstrumentType::Perp,
+        symbol,
+    )
+    .await?;
+    Ok(hl_perp_max_leverage_cache()
+        .get(&(is_mainnet, coin))
+        .map(|v| Decimal::from(*v.value())))
 }
 
 fn cache_hyperliquid_spot_meta(meta: &Value, is_mainnet: bool) {

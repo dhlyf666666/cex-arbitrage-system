@@ -9,8 +9,11 @@ use serde_json::{json, Value};
 
 use super::exchange_ledger::{binance_get_json, bybit_get_json, okx_get_json, post_hl_info, LEDGER_RECV_WINDOW_MS};
 use super::hyperliquid_signer::{normalize_eth_address, HyperliquidEip712Signer};
-use super::live::{hotcoin_percent_encode, parse_json_decimal, resolve_hyperliquid_asset_meta, sign_binance_query,
-    sign_bybit_v5_request, sign_hotcoin_v2, sign_okx_request, verify_hyperliquid_agent_authorization, WalletBalanceQuery};
+use super::live::{
+    hotcoin_percent_encode, parse_json_decimal, resolve_hyperliquid_asset_meta,
+    resolve_hyperliquid_perp_max_leverage, sign_binance_query, sign_bybit_v5_request,
+    sign_hotcoin_v2, sign_okx_request, verify_hyperliquid_agent_authorization, WalletBalanceQuery,
+};
 use crate::types::{split_symbol, to_exchange_symbol, ExchangeId, InstrumentType};
 
 const BINANCE_CONFIG: &str = "/fapi/v1/symbolConfig";
@@ -143,6 +146,23 @@ impl PerpConfig<'_> {
         let code = to_exchange_symbol(ex, self.symbol, InstrumentType::Perp);
         let body = self.fetch(&code).await.map_err(|_| anyhow::anyhow!("查询杠杆失败"))?;
         Leverage::parse(ex, &code, &body)
+    }
+
+    /// 当 `activeAssetData` 未携带单币最高杠杆字段时，从 Hyperliquid `meta.universe` 补充读取币对最高杠杆上限。
+    pub async fn enrich_max_leverage(&self, reading: &mut Leverage) {
+        if self.wallet.exchange != ExchangeId::Hyperliquid || reading.max_leverage.is_some() {
+            return;
+        }
+        if let Ok(Some(max_lev)) = resolve_hyperliquid_perp_max_leverage(
+            self.client,
+            self.base,
+            !self.wallet.is_testnet,
+            self.symbol,
+        )
+        .await
+        {
+            reading.max_leverage = Some(max_lev);
+        }
     }
 
     /// 使用交易所币对配置接口获取多空档位，保留空仓币对。

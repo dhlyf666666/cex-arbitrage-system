@@ -377,7 +377,8 @@ pub struct WorkerRuntimeConfigSync {
     pub hyperliquid_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hyperliquid_secret: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// 实盘当前各交易所真实非零永续合约净头寸快照，空集合必须原样下发以清空工作节点残留持仓。
+    #[serde(default)]
     pub live_perp_positions: Vec<(ExchangeId, String, Decimal)>,
     /// 实盘核验通过的策略实例、交易所和合约币对，空集合禁止新增合约仓位。
     #[serde(default)]

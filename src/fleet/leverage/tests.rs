@@ -492,3 +492,59 @@ async fn hyperliquid_keeps_mode_and_rechecks_before_writing() {
     assert_eq!(current.load(Ordering::SeqCst), 2);
     server.abort();
 }
+
+/// 当策略目标为 5x 而 Hyperliquid `meta.universe` 单币上限仅 3x（如 AERO/USDT）时，自动将双边对齐至 3x 并授予实盘权限。
+#[tokio::test]
+async fn clamps_pair_to_hyperliquid_meta_max_leverage_when_below_strategy_target() {
+    let bn_current = Arc::new(AtomicU32::new(5));
+    let bn_read = bn_current.clone();
+    let bn_write = bn_current.clone();
+    let config = get(move || async move {
+        Json(json!([{"symbol":"AEROUSDT","leverage":bn_read.load(Ordering::SeqCst)}]))
+    });
+    let change = post(move |Query(params): Query<HashMap<String, String>>| async move {
+        assert_eq!(params["symbol"], "AEROUSDT");
+        assert_eq!(params["leverage"], "3");
+        bn_write.store(3, Ordering::SeqCst);
+        Json(json!({"symbol":"AEROUSDT","leverage":3}))
+    });
+    let info = post(|Json(request): Json<Value>| async move {
+        let response = match request["type"].as_str().unwrap() {
+            "meta" => json!({"universe":[{"name":"AERO","szDecimals":0,"maxLeverage":3}]}),
+            "activeAssetData" => json!({
+                "coin":"AERO",
+                "user":request["user"],
+                "leverage":{"type":"cross","value":3}
+            }),
+            _ => panic!("未预期的 Hyperliquid info 请求"),
+        };
+        Json(response)
+    });
+    let app = Router::new()
+        .route("/fapi/v1/symbolConfig", config)
+        .route("/fapi/v1/leverage", change)
+        .route("/info", info);
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let engine = fixture(&format!("http://{}", socket.local_addr().unwrap()));
+    let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+
+    let mut inst = engine.rule_engine.get_instance("funding").unwrap();
+    inst.archetype = StrategyArchetype::SpatialMakerTaker;
+    inst.target_leverage = dec!(5);
+    inst.symbols = vec!["AERO/USDT".into()];
+    inst.primary_account_id = Some("binance".into());
+    inst.target_account_ids = vec!["hyperliquid".into()];
+    engine.rule_engine.upsert_instance(inst);
+    engine.reconcile_subscriptions();
+
+    let client = Client::builder().no_proxy().build().unwrap();
+    let (_tx, rx) = watch::channel(false);
+    engine.fleet.check_due_leverage(&engine, &client, &rx).await;
+    assert_eq!(bn_current.load(Ordering::SeqCst), 3);
+
+    let lease = engine.fleet.assignments.read()["funding"].clone();
+    let grants = engine.fleet.verified_perps(&engine, &mut [lease], true);
+    assert_eq!(grants.len(), 2);
+    assert!(grants.iter().all(|(_, _, sym)| sym == "AERO/USDT"));
+    server.abort();
+}
