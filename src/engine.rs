@@ -1012,6 +1012,7 @@ impl ArbitrageEngine {
             crate::execution::exchange_ledger::REST_LEDGER_ORDERS_CAP,
             crate::execution::exchange_ledger::REST_LEDGER_TRADES_CAP,
         );
+        let venue_sync = strategy_records::venue_sync(&ledger, &exchanges);
         let open_perp: Vec<_> = ledger
             .positions
             .into_iter()
@@ -1045,6 +1046,8 @@ impl ArbitrageEngine {
             "uses_perp": inst.archetype.uses_perp(),
             "bound_exchanges": exchanges,
             "symbols": inst.symbols,
+            "account_statuses": venue_sync,
+            "last_synced_at_ms": ledger.last_synced_at_ms,
             "open_perp_positions": open_perp,
             "open_hedged_positions": open_hedged,
             "position_history": position_history,

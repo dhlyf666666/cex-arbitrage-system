@@ -6937,6 +6937,12 @@ async fn test_strategy_stop_start_position_history_close_and_spot_sell_endpoints
             .len(),
         2
     );
+    // 持仓汇总仅依赖交易所同步结果，状态列表不能包含账户信息。
+    assert_eq!(rt_json["strategy_ledger"]["last_synced_at_ms"], 1_765_500_002_000_i64);
+    assert_eq!(
+        rt_json["strategy_ledger"]["account_statuses"],
+        serde_json::json!([{"exchange": "binance", "sync_ok": true}])
+    );
     let sol_spot = rt_json["strategy_ledger"]["spot_balances"]
         .as_array()
         .unwrap()

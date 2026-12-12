@@ -165,6 +165,14 @@ fn order_records(
     (orders, trades)
 }
 
+/// 仅提供核对持仓所需的交易所同步状态，避免暴露账户标识和错误详情。
+pub(super) fn venue_sync(ledger: &ExchangeLedgerSnapshot, exchanges: &[ExchangeId]) -> Vec<Value> {
+    ledger.account_statuses.iter()
+        .filter(|status| exchanges.contains(&status.exchange))
+        .map(|status| json!({"exchange": status.exchange, "sync_ok": status.sync_ok}))
+        .collect()
+}
+
 impl ArbitrageEngine {
     /// 按执行编号合并各实例与全局回报，返回脱敏流水和订单归属。
     fn record_activity(
@@ -221,11 +229,6 @@ impl ArbitrageEngine {
                 row
             })
             .collect();
-        let sync: Vec<_> = ledger
-            .account_statuses
-            .iter()
-            .map(|s| json!({"exchange": s.exchange, "sync_ok": s.sync_ok}))
-            .collect();
         let mut balances = self.collect_strategy_spot_balances(&ExchangeId::ALL, &[]);
         for balance in &mut balances {
             balance["strategy_ids"] = json!([]);
@@ -234,7 +237,8 @@ impl ArbitrageEngine {
             "ok": true, "attribution": "execution", "updated_at_ms": chrono::Utc::now().timestamp_millis(),
             "strategies": strategies, "positions": positions, "hedges": hedges,
             "history": history, "orders": orders, "trades": trades, "balances": balances,
-            "executions": executions, "account_statuses": sync, "last_synced_at_ms": ledger.last_synced_at_ms,
+            "executions": executions, "account_statuses": venue_sync(&ledger, &ExchangeId::ALL),
+            "last_synced_at_ms": ledger.last_synced_at_ms,
         })
     }
 }
