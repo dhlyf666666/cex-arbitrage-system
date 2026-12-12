@@ -1,3 +1,5 @@
+mod realized;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -63,6 +65,8 @@ pub struct AccountLedgerPullResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedAccountLedger {
+    #[serde(default)]
+    settlement: Option<realized::Settlement>,
     status: ExchangeAccountLedgerStatus,
     positions: Vec<ExchangeSyncedPosition>,
     #[serde(default)]
@@ -74,6 +78,7 @@ struct PersistedAccountLedger {
 /// 维护各交易所账户已同步的真实委托订单、成交明细与合约仓位内存状态并落库持久化。
 #[derive(Clone, Default)]
 pub struct ExchangeLedgerStore {
+    settled: Arc<RwLock<(i64, Option<crate::types::RealizedLedgerPnl>)>>,
     accounts: Arc<RwLock<HashMap<String, PersistedAccountLedger>>>,
     db: Option<RelationalStore>,
 }
@@ -82,6 +87,7 @@ impl ExchangeLedgerStore {
     /// 创建带关系型持久化后端的交易所账本存储，并在启动时自动恢复历史已同步的订单、成交与仓位。
     pub fn new_with_db(db: Option<RelationalStore>) -> Self {
         let store = Self {
+            settled: Arc::default(),
             accounts: Arc::new(RwLock::new(HashMap::new())),
             db,
         };
@@ -100,20 +106,40 @@ impl ExchangeLedgerStore {
 
     /// 归并单个账户的最新拉取结果：成功时权威替换在途仓位并按唯一键合并委托与成交历史；失败时保留历史明细并记录告警原因。
     pub fn ingest_account_pull(&self, pull: AccountLedgerPullResult) {
+        self.ingest_with_settlement(pull, None);
+    }
+
+    /// 同步保存账户账本与当次完整的结算结果，失败时保留上次的回补起点。
+    fn ingest_with_settlement(
+        &self,
+        pull: AccountLedgerPullResult,
+        settlement: Option<realized::Settlement>,
+    ) {
         let mut guard = self.accounts.write();
-        let entry = if pull.sync_ok {
+        let mut entry = if pull.sync_ok {
             Self::merge_successful_pull(guard.get(&pull.account_id), pull)
         } else {
             Self::record_failed_pull(guard.get(&pull.account_id), pull)
         };
+        if let Some(next) = settlement {
+            if entry.settlement.as_ref().is_none_or(|last| last.through_ms < next.through_ms) {
+                entry.settlement = Some(next);
+            }
+        }
         if let Some(ref rel) = self.db {
-            if let Ok(raw) = serde_json::to_string(&entry) {
-                let _ = rel.upsert_exchange_ledger_json(
-                    &entry.status.account_id,
-                    entry.status.exchange.as_str(),
-                    entry.status.last_synced_at_ms,
-                    &raw,
-                );
+            let saved = serde_json::to_string(&entry)
+                .map_err(anyhow::Error::from)
+                .and_then(|raw| {
+                    rel.upsert_exchange_ledger_json(
+                        &entry.status.account_id,
+                        entry.status.exchange.as_str(),
+                        entry.status.last_synced_at_ms,
+                        &raw,
+                    )
+                });
+            if saved.is_err() {
+                tracing::warn!(exchange = %entry.status.exchange, "账本保存失败，暂停发布本批结算");
+                entry.settlement = guard.get(&entry.status.account_id).and_then(|old| old.settlement.clone());
             }
         }
         guard.insert(entry.status.account_id.clone(), entry);
@@ -174,6 +200,7 @@ impl ExchangeLedgerStore {
             error_message: None,
         };
         PersistedAccountLedger {
+            settlement: prev.and_then(|old| old.settlement.clone()),
             status,
             positions: pull.positions,
             closed_positions,
@@ -261,6 +288,7 @@ impl ExchangeLedgerStore {
             return cloned;
         }
         PersistedAccountLedger {
+            settlement: None,
             status: ExchangeAccountLedgerStatus {
                 account_id: pull.account_id,
                 exchange: pull.exchange,
@@ -359,6 +387,9 @@ impl ExchangeLedgerStore {
             }
             stale
         };
+        if !removed_ids.is_empty() {
+            self.settled.write().1 = None;
+        }
         if let Some(ref rel) = self.db {
             for id in removed_ids {
                 let _ = rel.delete_exchange_ledger(&id);
@@ -369,6 +400,7 @@ impl ExchangeLedgerStore {
     /// 清空全部内存账本缓存。
     pub fn clear_all(&self) {
         self.accounts.write().clear();
+        *self.settled.write() = Default::default();
     }
 
     /// 返回指定账户已知的历史活跃币对集合，用于下轮按需定向增量拉取 Binance 订单与成交。
@@ -499,6 +531,7 @@ impl ExchangeLedgerStore {
         closed_positions.truncate(max_orders);
 
         ExchangeLedgerSnapshot {
+            realized_pnl: self.settled.read().1.clone(),
             last_synced_at_ms,
             open_orders_count,
             total_orders_count,
@@ -612,14 +645,8 @@ pub async fn fetch_account_exchange_ledger(
 
 // ======================= 1. Hyperliquid L1 订单 / 成交 / 仓位同步 =======================
 
-async fn pull_hyperliquid_account_ledger(
-    client: &Client,
-    q: &ExchangeLedgerQuery<'_>,
-) -> anyhow::Result<(
-    Vec<ExchangeSyncedPosition>,
-    Vec<ExchangeSyncedOrder>,
-    Vec<ExchangeSyncedTrade>,
-)> {
+/// 为账户仓位及结算流水选取一致的网络和地址。
+fn hyperliquid_info_target(q: &ExchangeLedgerQuery<'_>) -> anyhow::Result<(String, String)> {
     let base = if q.wallet.is_testnet {
         "https://api.hyperliquid-testnet.xyz"
     } else {
@@ -634,6 +661,18 @@ async fn pull_hyperliquid_account_ledger(
     };
     let info_url = format!("{}/info", base);
 
+    Ok((info_url, user_addr))
+}
+
+async fn pull_hyperliquid_account_ledger(
+    client: &Client,
+    q: &ExchangeLedgerQuery<'_>,
+) -> anyhow::Result<(
+    Vec<ExchangeSyncedPosition>,
+    Vec<ExchangeSyncedOrder>,
+    Vec<ExchangeSyncedTrade>,
+)> {
+    let (info_url, user_addr) = hyperliquid_info_target(q)?;
     let (state_res, open_res, hist_res, fills_res) = tokio::join!(
         post_hl_info(client, &info_url, json!({ "type": "clearinghouseState", "user": user_addr })),
         post_hl_info(client, &info_url, json!({ "type": "frontendOpenOrders", "user": user_addr })),

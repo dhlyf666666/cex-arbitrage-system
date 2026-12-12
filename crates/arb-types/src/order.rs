@@ -224,9 +224,24 @@ pub struct ExchangeAccountLedgerStatus {
     pub error_message: Option<String>,
 }
 
+/// 主网永续账本实收实付汇总。费用为正表示支出，负值表示返佣。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RealizedLedgerPnl {
+    pub start_ms: i64,
+    pub through_ms: i64,
+    pub trading_usd: Decimal,
+    pub funding_usd: Decimal,
+    pub fees_usd: Decimal,
+    pub net_usd: Decimal,
+    pub venues: Vec<ExchangeId>,
+}
+
 /// 跨交易所统一聚合的真实委托订单、成交明细与实时合约仓位总账快照（同时供管理台与只读观测台消费）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExchangeLedgerSnapshot {
+    /// 所有纳入统计的账户同一批次同步成功后才返回金额。
+    #[serde(default)]
+    pub realized_pnl: Option<RealizedLedgerPnl>,
     pub last_synced_at_ms: i64,
     pub open_orders_count: usize,
     pub total_orders_count: usize,

@@ -3009,6 +3009,7 @@ impl ArbitrageEngine {
             live_accs.iter().map(|a| a.account_id.clone()).collect();
         self.exchange_ledger.retain_active_accounts(&active_ids);
 
+        let settlement = self.exchange_ledger.settlement_scope(&live_accs);
         let exec_hint_syms = self.collect_recent_execution_symbols();
         let wallet_views = self.portfolio.snapshot_wallets(&self.store);
 
@@ -3042,11 +3043,11 @@ impl ArbitrageEngine {
                 hint_symbols: &hints,
                 spot_assets: &spot_assets,
             };
-            let pull =
-                crate::execution::exchange_ledger::fetch_account_exchange_ledger(client, &query)
-                    .await;
-            self.exchange_ledger.ingest_account_pull(pull);
+            self.exchange_ledger
+                .sync_account(client, &query, &settlement)
+                .await;
         }
+        self.exchange_ledger.publish_settlement(settlement);
 
         let seed_demo = self.config_mgr.get().seed_demo_data;
         for ex in ExchangeId::ALL {
