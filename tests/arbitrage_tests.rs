@@ -7466,6 +7466,17 @@ fn test_cross_perp_funding_signed_apr_legacy_healing_static_dedup_and_quant_serd
         .find(|row| row["symbol"] == "ATOM/USDT").unwrap();
     assert_eq!(hedge["strategy_ids"], serde_json::json!(["carry-a", "carry-b"]));
 
+    // 导出保留实例、回滚失败状态和逐腿回报，包含引号的描述仍在单个字段中。
+    exec.status = ExecutionStatus::RollbackFailed;
+    exec.summary = "=1,\"test\"".into();
+    exec.rollback_results.push(exec.leg_results[0].clone());
+    engine.record_execution(exec);
+    let csv = engine.export_executions_csv();
+    assert!(csv.contains("execution_instance_id,leg_results,rollback_results"));
+    assert!(csv.contains(",RollbackFailed,"));
+    assert!(csv.contains(r#""'=1,""test""","carry-b","["#));
+    assert_eq!(csv.matches("hl-1").count(), 2);
+
     // 3. Static 1-tick spread spam is suppressed until spread jumps >= 0.5 bps
     let mk_atom_opp = |edge_bps: Decimal| ArbitrageOpportunity {
         id: uuid::Uuid::new_v4(),

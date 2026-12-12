@@ -1846,28 +1846,49 @@ impl ArbitrageEngine {
         });
     }
 
+    /// 导出近期执行流水，保留原始状态及列顺序，追加实际执行实例和逐腿回报。
     pub fn export_executions_csv(&self) -> String {
-        let guard = self.telemetry.read();
-        let mut out = String::from(
-            "execution_id,timestamp_ms,strategy,status,notional_usd,expected_profit_usd,realized_pnl_usd,total_fees_usd,latency_us,summary\n",
-        );
-        for ex in guard.recent_executions.iter().rev() {
-            let safe_summary = ex.summary.replace('"', "'");
-            out.push_str(&format!(
-                "{},{},{:?},{:?},{},{},{},{},{},\"{}\"\n",
-                ex.execution_id,
-                ex.timestamp_ms,
-                ex.strategy,
-                ex.status,
-                ex.notional_usd,
-                ex.expected_profit_usd,
-                ex.realized_pnl_usd,
-                ex.total_fees_usd,
-                ex.total_latency_us,
-                safe_summary
-            ));
+        let reports = self.telemetry.read().recent_executions.clone();
+        let mut out = String::from(concat!(
+            "execution_id,timestamp_ms,strategy,status,notional_usd,expected_profit_usd,",
+            "realized_pnl_usd,total_fees_usd,latency_us,summary,execution_instance_id,leg_results,rollback_results\n"
+        ));
+        for ex in reports.iter().rev() {
+            let fields = [
+                ex.execution_id.to_string(),
+                ex.timestamp_ms.to_string(),
+                format!("{:?}", ex.strategy),
+                format!("{:?}", ex.status),
+                ex.notional_usd.to_string(),
+                ex.expected_profit_usd.to_string(),
+                ex.realized_pnl_usd.to_string(),
+                ex.total_fees_usd.to_string(),
+                ex.total_latency_us.to_string(),
+                Self::csv_text(&ex.summary),
+                Self::csv_text(ex.execution_instance_id.as_deref().unwrap_or_default()),
+                Self::csv_legs(&ex.leg_results, false),
+                Self::csv_legs(&ex.rollback_results, true),
+            ];
+            out.push_str(&fields.join(","));
+            out.push('\n');
         }
         out
+    }
+
+    /// 将成交和回滚腿编码为可逐笔解析的 JSON 数组，仅导出对账字段。
+    fn csv_legs(legs: &[crate::types::LegExecutionResult], rollback: bool) -> String {
+        let values = legs
+            .iter()
+            .map(|leg| strategy_records::execution_leg(leg, rollback))
+            .collect();
+        Self::csv_text(&serde_json::Value::Array(values).to_string())
+    }
+
+    /// 双写文本内的引号，避免外部文本被电子表格当成公式执行。
+    fn csv_text(value: &str) -> String {
+        let formula = value.trim_start().starts_with(['=', '+', '-', '@']);
+        let prefix = if formula { "'" } else { "" };
+        format!("\"{prefix}{}\"", value.replace('"', "\"\""))
     }
 
     /// Exports Prometheus OpenMetrics text format for institutional Grafana scraping (`GET /metrics`).

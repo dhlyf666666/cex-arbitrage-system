@@ -74,21 +74,21 @@ fn ledger_record(mut row: Value, owner: Option<&String>) -> Value {
     row
 }
 
+/// 生成单腿对账字段，按回报中的分组标明回滚，保留失败时的实际成交量。
+pub(super) fn execution_leg(leg: &crate::types::LegExecutionResult, rollback: bool) -> Value {
+    json!({
+        "exchange": leg.exchange, "instrument": leg.instrument,
+        "symbol": leg.symbol, "side": leg.side, "success": leg.success,
+        "avg_fill_price": leg.avg_fill_price, "filled_qty": leg.filled_qty,
+        "is_rollback": rollback || leg.is_rollback, "exchange_order_id": leg.exchange_order_id,
+    })
+}
+
 /// 按执行顺序返回成交和回滚腿，只保留可展示的市场数据与订单关联信息。
 fn execution_record(execution: &ExecutionReport) -> Value {
-    let legs: Vec<_> = execution
-        .leg_results
-        .iter()
-        .chain(&execution.rollback_results)
-        .map(|leg| {
-            json!({
-                "exchange": leg.exchange, "instrument": leg.instrument,
-                "symbol": leg.symbol, "side": leg.side,
-                "avg_fill_price": leg.avg_fill_price, "filled_qty": leg.filled_qty,
-                "is_rollback": leg.is_rollback, "exchange_order_id": leg.exchange_order_id,
-            })
-        })
-        .collect();
+    let fills = execution.leg_results.iter().map(|leg| execution_leg(leg, false));
+    let rollbacks = execution.rollback_results.iter().map(|leg| execution_leg(leg, true));
+    let legs: Vec<_> = fills.chain(rollbacks).collect();
     json!({
         "execution_instance_id": execution.execution_instance_id,
         "execution_id": execution.execution_id, "timestamp_ms": execution.timestamp_ms,
