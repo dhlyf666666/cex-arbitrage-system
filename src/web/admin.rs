@@ -610,6 +610,65 @@ pub async fn close_position_handler(
     }
 }
 
+/// 一键平掉当前全部实盘永续仓位（直连 Binance + Hyperliquid 发送 reduceOnly 市价平仓单）并清理本地持仓记录。
+pub async fn close_all_positions_handler(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+
+    let live_exec = crate::execution::live::LiveRestExecutor::new(
+        engine.config_mgr.clone(),
+        engine.build_effective_credential_vault(),
+        engine.store.clone(),
+        engine.portfolio.clone(),
+    );
+    let flatten = if engine.config_mgr.get().execution_mode == crate::config::ExecutionMode::Live {
+        live_exec.flatten_all_live_perp_positions().await
+    } else {
+        crate::execution::live::LiveFlattenReport::default()
+    };
+    let local_closed = engine
+        .position_mgr
+        .mark_all_open_positions_closed("Manual operator close-all via Admin Console");
+
+    let summary = format!(
+        "一键全平完成：Binance 平仓 {} 笔、Hyperliquid 平仓 {} 笔、本地记录归档 {} 笔{}",
+        flatten.binance_closed,
+        flatten.hyperliquid_closed,
+        local_closed,
+        if flatten.errors.is_empty() {
+            String::new()
+        } else {
+            format!("（异常 {} 项：{}）", flatten.errors.len(), flatten.errors.join("; "))
+        }
+    );
+    engine.audit_store.record(
+        sess.username,
+        "positions",
+        "close_all_positions",
+        summary.clone(),
+        engine.config_mgr.version(),
+    );
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": flatten.errors.is_empty(),
+            "binance_closed": flatten.binance_closed,
+            "hyperliquid_closed": flatten.hyperliquid_closed,
+            "local_closed": local_closed,
+            "closed_orders": flatten.closed_orders,
+            "errors": flatten.errors,
+            "message": summary,
+        })),
+    )
+        .into_response()
+}
+
 pub async fn settle_funding_handler(
     headers: HeaderMap,
     State(engine): State<ArbitrageEngine>,

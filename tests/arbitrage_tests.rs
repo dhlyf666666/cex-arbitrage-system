@@ -2502,6 +2502,7 @@ fn test_full_9_table_governance_and_encrypted_vault_restart_recovery() {
             trades_count: 0,
             shadow_signals_count: 0,
             alpha_decay_50ms_survival_pct: dec!(92.0),
+            ..Default::default()
         });
     }
 
@@ -2793,6 +2794,7 @@ async fn test_same_symbol_btc_exchange_a_runs_strategy_a_exchange_b_runs_strateg
         trades_count: 0,
         shadow_signals_count: 0,
         alpha_decay_50ms_survival_pct: dec!(88.0),
+        ..Default::default()
     });
 
     let _strat_b_okx_btc = engine.rule_engine.upsert_instance(StrategyInstance {
@@ -2817,6 +2819,7 @@ async fn test_same_symbol_btc_exchange_a_runs_strategy_a_exchange_b_runs_strateg
         trades_count: 0,
         shadow_signals_count: 0,
         alpha_decay_50ms_survival_pct: dec!(94.0),
+        ..Default::default()
     });
 
     let _ = engine.reconcile_subscriptions();
@@ -3181,6 +3184,7 @@ async fn test_disabling_spot_on_pair_rule_halts_all_spot_strategies_unsubscribes
         trades_count: 0,
         shadow_signals_count: 0,
         alpha_decay_50ms_survival_pct: dec!(90.0),
+        ..Default::default()
     });
     assert!(btc_spot_inst.enabled);
 
@@ -3560,6 +3564,7 @@ fn test_cross_exchange_primary_vs_target_roles_and_two_venue_dislocation() {
         trades_count: 0,
         shadow_signals_count: 0,
         alpha_decay_50ms_survival_pct: dec!(90.0),
+        ..Default::default()
     });
     assert_eq!(sniper_inst.primary_account_id.as_deref(), Some("bn-main"));
     assert_eq!(
@@ -3620,6 +3625,7 @@ fn test_cross_exchange_primary_vs_target_roles_and_two_venue_dislocation() {
         trades_count: 0,
         shadow_signals_count: 0,
         alpha_decay_50ms_survival_pct: dec!(90.0),
+        ..Default::default()
     });
     let make_spatial = |ex0: ExchangeId, ex1: ExchangeId| ArbitrageOpportunity {
         id: uuid::Uuid::new_v4(),
@@ -3859,6 +3865,7 @@ fn test_hotcoin_account_seeding_primary_target_arbitrage_and_worker_lease_compat
         trades_count: 0,
         shadow_signals_count: 0,
         alpha_decay_50ms_survival_pct: dec!(90.0),
+        ..Default::default()
     });
     assert!(inst.matches_opportunity(hotcoin_wick, Some(&engine.account_registry)));
 
@@ -4045,6 +4052,7 @@ async fn test_runtime_diagnostics_stale_book_rejection_dedup_and_hotcoin_tuple_f
         trades_count: 0,
         shadow_signals_count: 0,
         alpha_decay_50ms_survival_pct: Decimal::ZERO,
+        ..Default::default()
     });
 
     let reg_sync = engine
@@ -6235,6 +6243,7 @@ async fn test_view_scoped_ws_slicing_and_live_strategy_runtime_monitor() {
         trades_count: 0,
         shadow_signals_count: 0,
         alpha_decay_50ms_survival_pct: dec!(90.0),
+        ..Default::default()
     });
     assert_eq!(live_inst.stage, InstanceLifecycleStage::ProductionLive);
 
@@ -6751,4 +6760,472 @@ async fn test_exchange_ledger_store_persistence_portfolio_sync_endpoints_and_des
         .is_none());
     assert_eq!(desk_json["exchange_ledger"]["positions"][0]["symbol"], "AERO/USDT");
     let _ = std::fs::remove_dir_all(sqlite_dir);
+}
+
+#[tokio::test]
+async fn test_strategy_stop_start_position_history_close_and_spot_sell_endpoints() {
+    use cex_arbitrage_system::execution::exchange_ledger::AccountLedgerPullResult;
+    use cex_arbitrage_system::types::{ExchangeSyncedPosition, Side};
+
+    let engine = ArbitrageEngine::new(SystemConfig::paper_sandbox_default());
+    // Seed live market books & spot balances on Binance for BTC/USDT & SOL/USDT
+    engine.store.update_book(make_book(
+        ExchangeId::Binance,
+        "SOL/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(150.0), dec!(20.0))],
+        vec![(dec!(150.2), dec!(20.0))],
+        1_765_500_000_000,
+    ));
+    engine
+        .portfolio
+        .set_spot_balance(ExchangeId::Binance, "USDT", dec!(100.0));
+    engine
+        .portfolio
+        .set_spot_balance(ExchangeId::Binance, "SOL", dec!(2.0));
+
+    // Seed 2 open Perp positions on Binance for `inst-uta-funding-carry` / `inst-wick-dislocation-sniper`
+    let pos_sol = ExchangeSyncedPosition {
+        uid: "bn-main:binance:SOL/USDT:SHORT".to_string(),
+        account_id: "bn-main".to_string(),
+        exchange: ExchangeId::Binance,
+        symbol: "SOL/USDT".to_string(),
+        instrument: InstrumentType::Perp,
+        direction: "SHORT".to_string(),
+        quantity: dec!(2.0),
+        notional_usd: dec!(300.0),
+        entry_price: dec!(151.0),
+        mark_price: dec!(150.0),
+        liquidation_price: Some(dec!(280.0)),
+        unrealized_pnl_usd: dec!(2.0),
+        cumulative_funding_usd: dec!(0.35),
+        leverage: dec!(3),
+        margin_mode: "cross".to_string(),
+        margin_used_usd: dec!(100.0),
+        updated_at_ms: 1_765_500_001_000,
+    };
+    let pos_eth = ExchangeSyncedPosition {
+        uid: "bn-main:binance:ETH/USDT:LONG".to_string(),
+        account_id: "bn-main".to_string(),
+        exchange: ExchangeId::Binance,
+        symbol: "ETH/USDT".to_string(),
+        instrument: InstrumentType::Perp,
+        direction: "LONG".to_string(),
+        quantity: dec!(0.1),
+        notional_usd: dec!(300.0),
+        entry_price: dec!(2990.0),
+        mark_price: dec!(3000.0),
+        liquidation_price: Some(dec!(1800.0)),
+        unrealized_pnl_usd: dec!(1.0),
+        cumulative_funding_usd: dec!(-0.10),
+        leverage: dec!(3),
+        margin_mode: "cross".to_string(),
+        margin_used_usd: dec!(100.0),
+        updated_at_ms: 1_765_500_001_000,
+    };
+    engine.exchange_ledger.ingest_account_pull(AccountLedgerPullResult {
+        account_id: "bn-main".to_string(),
+        exchange: ExchangeId::Binance,
+        synced_at_ms: 1_765_500_002_000,
+        sync_ok: true,
+        error_message: None,
+        positions: vec![pos_sol, pos_eth],
+        orders: Vec::new(),
+        trades: Vec::new(),
+    });
+
+    let app = build_router(engine.clone());
+    let bearer = login_bearer(&app, "/api/auth/login", "admin", "admin123").await;
+    let inst_id = "inst-wick-dislocation-sniper"; // uses_spot = true, uses_perp = true, symbols = SOL/USDT, ETH/USDT, ARB/USDT
+
+    // 1. Runtime detail includes strategy_ledger with 2 open perp positions & sellable SOL spot balance
+    let rt_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/admin/instances/{}/runtime", inst_id))
+                .header("authorization", &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rt_res.status(), StatusCode::OK);
+    let rt_json: Value =
+        serde_json::from_slice(&to_bytes(rt_res.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(rt_json["strategy_ledger"]["uses_spot"], true);
+    assert_eq!(rt_json["strategy_ledger"]["uses_perp"], true);
+    assert_eq!(
+        rt_json["strategy_ledger"]["open_perp_positions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let sol_spot = rt_json["strategy_ledger"]["spot_balances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["exchange"] == "binance" && b["asset"] == "SOL")
+        .expect("SOL spot balance");
+    assert_eq!(sol_spot["can_market_sell"], true);
+
+    // 2. Single-position close closes SOL/USDT only and archives it into position_history
+    let close_one = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/admin/instances/{}/close-positions", inst_id))
+                .header("authorization", &bearer)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "exchange": "binance", "symbol": "SOL/USDT" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(close_one.status(), StatusCode::OK);
+    let c1_json: Value =
+        serde_json::from_slice(&to_bytes(close_one.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    assert_eq!(c1_json["close_report"]["total_closed"], 1);
+    assert_eq!(
+        c1_json["strategy_ledger"]["open_perp_positions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        c1_json["strategy_ledger"]["position_history"][0]["symbol"],
+        "SOL/USDT"
+    );
+
+    // 3. One-click Spot sell liquidates SOL into USDT while preserving USDT quote cash
+    let sell_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/admin/instances/{}/sell-spot", inst_id))
+                .header("authorization", &bearer)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "exchange": "binance", "asset": "SOL" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sell_res.status(), StatusCode::OK);
+    let sell_json: Value =
+        serde_json::from_slice(&to_bytes(sell_res.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(sell_json["sell_report"]["sold_count"], 1);
+    assert_eq!(engine.portfolio.spot_balance(ExchangeId::Binance, "SOL"), Decimal::ZERO);
+    assert!(engine.portfolio.spot_balance(ExchangeId::Binance, "USDT") > dec!(390.0));
+
+    // 4. Emergency Stop-Loss (`toggle` enabled=false + auto_close_positions=true) halts strategy & closes ETH/USDT
+    let stop_res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/admin/instances/{}/toggle", inst_id))
+                .header("authorization", &bearer)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "enabled": false, "auto_close_positions": true, "auto_sell_spot": false })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stop_res.status(), StatusCode::OK);
+    let stop_json: Value =
+        serde_json::from_slice(&to_bytes(stop_res.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(stop_json["instance"]["enabled"], false);
+    assert_eq!(
+        stop_json["strategy_ledger"]["open_perp_positions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        stop_json["strategy_ledger"]["position_history"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let _ = Side::Buy;
+}
+
+#[tokio::test]
+async fn test_per_strategy_independent_loss_protection_unwind_isolation_and_rearm() {
+    use cex_arbitrage_system::execution::exchange_ledger::AccountLedgerPullResult;
+    use cex_arbitrage_system::persistence::ConfigManager;
+    use cex_arbitrage_system::rules::{
+        InstanceLifecycleStage, LossProtectionAction, StrategyArchetype, StrategyInstance,
+    };
+    use cex_arbitrage_system::subscription::DepthTier;
+    use cex_arbitrage_system::types::{
+        ExchangeId, ExchangeSyncedPosition, FeedSource, InstrumentType, OrderBookSnapshot,
+        PriceLevel, VenueLatencyProbe, WorkerHeartbeatRequest, WorkerRegisterRequest,
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!("arb_loss_guard_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let cfg_mgr = ConfigManager::new(SystemConfig::paper_sandbox_default(), Some(&tmp_dir));
+    let engine = ArbitrageEngine::try_new_with_persistence(cfg_mgr, Some(&tmp_dir)).unwrap();
+    let now = Utc::now().timestamp_millis();
+
+    for (ex, sym, px) in [
+        (ExchangeId::Binance, "SOL/USDT", dec!(150.0)),
+        (ExchangeId::Okx, "ETH/USDT", dec!(2500.0)),
+    ] {
+        engine.store.update_book(OrderBookSnapshot {
+            exchange: ex,
+            symbol: sym.to_string(),
+            instrument: InstrumentType::Perp,
+            bids: vec![PriceLevel {
+                price: px - dec!(0.10),
+                quantity: dec!(200.0),
+            }],
+            asks: vec![PriceLevel {
+                price: px + dec!(0.10),
+                quantity: dec!(200.0),
+            }],
+            sequence: 1,
+            timestamp_ms: now,
+            source: FeedSource::Simulated,
+        });
+    }
+
+    // Strategy A: ProductionLive on Binance + Bybit SOL/USDT, $10.00 independent loss guard with StopAndUnwind
+    engine.rule_engine.upsert_instance(StrategyInstance {
+        instance_id: "strat-loss-guard-a".to_string(),
+        name: "实盘策略A-独立亏损10U保护".to_string(),
+        archetype: StrategyArchetype::PerpSpatialTaker,
+        stage: InstanceLifecycleStage::ProductionLive,
+        enabled: true,
+        allocated_capital_usd: dec!(500),
+        symbols: vec!["SOL/USDT".to_string()],
+        account_ids: vec!["bn-main".to_string(), "bybit-uta-01".to_string()],
+        depth_tier: DepthTier::L2Top5,
+        min_net_spread_bps: dec!(5.0),
+        order_notional_usd: dec!(50),
+        max_loss_usd: dec!(10.0),
+        loss_protection_action: LossProtectionAction::StopAndUnwind,
+        ..Default::default()
+    });
+
+    // Strategy B: ProductionLive on OKX ETH/USDT, $50.00 independent loss guard (must stay running!)
+    engine.rule_engine.upsert_instance(StrategyInstance {
+        instance_id: "strat-loss-guard-b".to_string(),
+        name: "实盘策略B-独立亏损50U保护".to_string(),
+        archetype: StrategyArchetype::DerivativesFundingLifecycle,
+        stage: InstanceLifecycleStage::ProductionLive,
+        enabled: true,
+        allocated_capital_usd: dec!(1000),
+        symbols: vec!["ETH/USDT".to_string()],
+        account_ids: vec!["okx-uta-01".to_string()],
+        depth_tier: DepthTier::L2Top5,
+        min_net_spread_bps: dec!(5.0),
+        order_notional_usd: dec!(50),
+        max_loss_usd: dec!(50.0),
+        loss_protection_action: LossProtectionAction::StopAndUnwind,
+        ..Default::default()
+    });
+    let _ = engine.reconcile_subscriptions();
+
+    let reg_sync = engine
+        .fleet
+        .register_worker(
+            WorkerRegisterRequest {
+                node_id: "worker-loss-guard-01".to_string(),
+                hostname: "tyo".to_string(),
+                region: "ap-northeast-1".to_string(),
+                zone: "az1".to_string(),
+                listen_addr: "127.0.0.1:9091".to_string(),
+                worker_shards: 2,
+                venue_latencies: vec![
+                    VenueLatencyProbe {
+                        exchange: ExchangeId::Binance,
+                        rtt_ms: 3,
+                    },
+                    VenueLatencyProbe {
+                        exchange: ExchangeId::Bybit,
+                        rtt_ms: 4,
+                    },
+                    VenueLatencyProbe {
+                        exchange: ExchangeId::Okx,
+                        rtt_ms: 4,
+                    },
+                ],
+                tags: Vec::new(),
+                binary_version: "4.0.0".to_string(),
+            },
+            &engine,
+        )
+        .unwrap();
+    let lease_a = reg_sync
+        .assigned_leases
+        .iter()
+        .find(|l| l.instance_id == "strat-loss-guard-a")
+        .expect("Strategy A lease");
+    assert!(lease_a.enabled);
+    assert_eq!(lease_a.remaining_loss_budget_usd, Some(dec!(10.0)));
+
+    // Step 1: -$4.50 realized loss alone does NOT trip the $10.00 limit
+    engine
+        .rule_engine
+        .record_instance_pnl("strat-loss-guard-a", dec!(-4.50), false);
+    assert!(engine
+        .evaluate_all_strategies_loss_protection()
+        .await
+        .is_empty());
+
+    // Step 2: Open Perp position on bn-main SOL/USDT adds -$6.20 unrealized floating loss -> total -$10.70 >= $10.00!
+    engine.portfolio.replace_exchange_perp_positions(
+        ExchangeId::Binance,
+        std::collections::HashMap::from([("SOL/USDT".to_string(), dec!(2.0))]),
+    );
+    engine.exchange_ledger.ingest_account_pull(AccountLedgerPullResult {
+        account_id: "bn-main".to_string(),
+        exchange: ExchangeId::Binance,
+        synced_at_ms: now,
+        sync_ok: true,
+        error_message: None,
+        positions: vec![ExchangeSyncedPosition {
+            uid: "bn-main:binance:SOL/USDT:LONG".to_string(),
+            account_id: "bn-main".to_string(),
+            exchange: ExchangeId::Binance,
+            symbol: "SOL/USDT".to_string(),
+            instrument: InstrumentType::Perp,
+            direction: "LONG".to_string(),
+            quantity: dec!(2.0),
+            entry_price: dec!(153.10),
+            mark_price: dec!(150.00),
+            notional_usd: dec!(300.00),
+            unrealized_pnl_usd: dec!(-6.20),
+            cumulative_funding_usd: Decimal::ZERO,
+            leverage: dec!(3),
+            liquidation_price: Some(dec!(105.0)),
+            margin_mode: "cross".to_string(),
+            margin_used_usd: dec!(100.0),
+            updated_at_ms: now,
+        }],
+        orders: Vec::new(),
+        trades: Vec::new(),
+    });
+
+    let tripped = engine.evaluate_all_strategies_loss_protection().await;
+    assert_eq!(tripped, vec!["strat-loss-guard-a".to_string()]);
+
+    // Verify Strategy A halted & auto-closed its SOL/USDT position, while Strategy B & global breaker stay untouched
+    let inst_a = engine.rule_engine.get_instance("strat-loss-guard-a").unwrap();
+    assert!(!inst_a.enabled);
+    assert!(inst_a.loss_guard_tripped);
+    assert!(inst_a
+        .loss_guard_reason
+        .as_deref()
+        .unwrap_or_default()
+        .contains("10.70"));
+    assert_eq!(
+        engine.portfolio.perp_position(ExchangeId::Binance, "SOL/USDT"),
+        Decimal::ZERO,
+        "StopAndUnwind must automatically market-close Strategy A's open Perp position"
+    );
+    assert_eq!(
+        engine.exchange_ledger.snapshot(50, 50).closed_positions.len(),
+        1,
+        "Auto-unwound position must be recorded in closed position history"
+    );
+
+    let inst_b = engine.rule_engine.get_instance("strat-loss-guard-b").unwrap();
+    assert!(
+        inst_b.enabled && !inst_b.loss_guard_tripped,
+        "Strategy B must remain unaffected by Strategy A's independent loss guard"
+    );
+    assert!(
+        !engine.risk_engine.is_circuit_breaker_active(),
+        "Global circuit breaker must NOT trip when single-strategy loss guard triggers"
+    );
+
+    // Worker heartbeat sees Strategy A lease disabled & budget 0, Strategy B lease still active
+    let hb_sync = engine
+        .fleet
+        .heartbeat_worker(
+            WorkerHeartbeatRequest {
+                node_id: "worker-loss-guard-01".to_string(),
+                cpu_usage_pct: dec!(10.0),
+                memory_mb: 128,
+                worker_shards: 2,
+                active_ws_streams: 4,
+                venue_latencies: Vec::new(),
+                processed_ticks_total: 100,
+                opportunities_total: 2,
+                fills_total: 1,
+                realized_pnl_usd: dec!(-4.50),
+                current_exposure_usd: Decimal::ZERO,
+                outbox_buffered: 0,
+                in_flight_legs: 0,
+                shard_runtime: None,
+            },
+            &engine,
+        )
+        .unwrap();
+    assert!(
+        !hb_sync
+            .assigned_leases
+            .iter()
+            .any(|l| l.instance_id == "strat-loss-guard-a" && l.enabled),
+        "Tripped Strategy A must not remain enabled on worker leases"
+    );
+    assert!(
+        hb_sync
+            .assigned_leases
+            .iter()
+            .any(|l| l.instance_id == "strat-loss-guard-b" && l.enabled),
+        "Strategy B lease must continue running uninterrupted"
+    );
+
+    // Step 3: Even after additional realized loss (-$11.50 total), manual toggle(enabled=true) re-arms baseline
+    engine
+        .rule_engine
+        .record_instance_pnl("strat-loss-guard-a", dec!(-7.00), false);
+    let app = build_router(engine.clone());
+    let bearer = login_bearer(&app, "/api/auth/login", "admin", "admin123").await;
+    let rearm_res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/instances/strat-loss-guard-a/toggle")
+                .header("authorization", &bearer)
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "enabled": true }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rearm_res.status(), StatusCode::OK);
+
+    let rearmed_a = engine.rule_engine.get_instance("strat-loss-guard-a").unwrap();
+    assert!(rearmed_a.enabled);
+    assert!(!rearmed_a.loss_guard_tripped);
+    assert_eq!(rearmed_a.realized_pnl_usd, dec!(-11.50));
+    assert_eq!(rearmed_a.loss_guard_baseline_pnl_usd, dec!(-11.50));
+    assert_eq!(rearmed_a.remaining_loss_budget_usd(Decimal::ZERO), Some(dec!(10.0)));
+    assert!(
+        engine
+            .evaluate_all_strategies_loss_protection()
+            .await
+            .is_empty(),
+        "Re-armed strategy must get a fresh $10.00 loss budget from current PnL baseline"
+    );
+    let _ = std::fs::remove_dir_all(tmp_dir);
 }

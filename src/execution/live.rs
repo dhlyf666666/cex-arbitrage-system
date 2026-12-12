@@ -305,6 +305,13 @@ impl CredentialVault {
         }
     }
 
+    /// 基于已合并的各交易所解密凭证构造运行时凭证保险库实例。
+    pub fn from_credentials(creds: ExchangeCredentials) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(creds)),
+        }
+    }
+
     pub fn get(&self) -> ExchangeCredentials {
         self.inner.read().clone()
     }
@@ -459,11 +466,17 @@ impl LiveRestExecutor {
 
         let symbol = to_exchange_symbol(ExchangeId::Binance, &req.symbol, req.instrument);
         let ts = Utc::now().timestamp_millis();
+        let reduce_clause = if req.instrument == InstrumentType::Perp && req.is_rollback {
+            "&reduceOnly=true"
+        } else {
+            ""
+        };
         let query = format!(
-            "symbol={}&side={}&type=MARKET&quantity={}&newClientOrderId={}&recvWindow=5000&timestamp={}",
+            "symbol={}&side={}&type=MARKET&quantity={}{}&newClientOrderId={}&recvWindow=5000&timestamp={}",
             symbol,
             req.side.as_upper(),
             req.quantity.normalize(),
+            reduce_clause,
             req.client_order_id,
             ts
         );
@@ -524,7 +537,7 @@ impl LiveRestExecutor {
             Side::Sell => "sell",
         };
 
-        let body_json = json!({
+        let mut body_json = json!({
             "instId": inst_id,
             "tdMode": td_mode,
             "clOrdId": req.client_order_id.replace('-', ""),
@@ -533,6 +546,9 @@ impl LiveRestExecutor {
             "sz": req.quantity.normalize().to_string(),
             "tgtCcy": "base_ccy"
         });
+        if req.instrument == InstrumentType::Perp && req.is_rollback {
+            body_json["reduceOnly"] = json!(true);
+        }
         let body_str = body_json.to_string();
         let path = "/api/v5/trade/order";
         let iso_ts = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
@@ -597,6 +613,8 @@ impl LiveRestExecutor {
         });
         if req.instrument == InstrumentType::Spot {
             payload["marketUnit"] = json!("baseCoin");
+        } else if req.is_rollback {
+            payload["reduceOnly"] = json!(true);
         }
 
         let body_str = payload.to_string();
@@ -1105,6 +1123,327 @@ impl LiveRestExecutor {
         };
         Ok(base_px)
     }
+
+    /// 直连 Binance U 本位合约与 Hyperliquid 永续账户，查询当前全部非零实盘持仓并逐笔发送 `reduceOnly` 市价平仓单。
+    pub async fn flatten_all_live_perp_positions(&self) -> LiveFlattenReport {
+        self.flatten_scoped_live_perp_positions(&ExchangeId::ALL, None, &[])
+            .await
+    }
+
+    /// 按指定交易所范围与可选币对集合，查询并执行实盘永续合约 `reduceOnly` 市价平仓（支持单笔平仓与策略级一键止损全平）。
+    pub async fn flatten_scoped_live_perp_positions(
+        &self,
+        exchanges: &[ExchangeId],
+        symbol_allowlist: Option<&[String]>,
+        synced_positions: &[crate::types::ExchangeSyncedPosition],
+    ) -> LiveFlattenReport {
+        let mut report = LiveFlattenReport::default();
+        if exchanges.contains(&ExchangeId::Binance) {
+            self.flatten_binance_perps(&mut report, symbol_allowlist)
+                .await;
+        }
+        if exchanges.contains(&ExchangeId::Hyperliquid) {
+            self.flatten_hyperliquid_perps(&mut report, symbol_allowlist)
+                .await;
+        }
+        self.flatten_other_synced_perps(&mut report, exchanges, symbol_allowlist, synced_positions)
+            .await;
+        report
+    }
+
+    async fn flatten_other_synced_perps(
+        &self,
+        report: &mut LiveFlattenReport,
+        exchanges: &[ExchangeId],
+        symbol_allowlist: Option<&[String]>,
+        synced_positions: &[crate::types::ExchangeSyncedPosition],
+    ) {
+        for pos in synced_positions {
+            if matches!(pos.exchange, ExchangeId::Binance | ExchangeId::Hyperliquid)
+                || !exchanges.contains(&pos.exchange)
+                || pos.quantity <= Decimal::ZERO
+            {
+                continue;
+            }
+            if let Some(allow) = symbol_allowlist {
+                if !allow.iter().any(|s| s.eq_ignore_ascii_case(&pos.symbol)) {
+                    continue;
+                }
+            }
+            let close_side = if pos.direction.eq_ignore_ascii_case("LONG") {
+                Side::Sell
+            } else {
+                Side::Buy
+            };
+            let req = OrderRequest {
+                client_order_id: format!(
+                    "close-{}-{}",
+                    pos.exchange.as_str(),
+                    Utc::now().timestamp_millis() % 1_000_000
+                ),
+                exchange: pos.exchange,
+                symbol: pos.symbol.clone(),
+                instrument: InstrumentType::Perp,
+                side: close_side,
+                order_type: OrderType::Market,
+                quantity: pos.quantity,
+                limit_price: (pos.mark_price > Decimal::ZERO).then_some(pos.mark_price),
+                is_rollback: true,
+            };
+            let res = self.execute_order(0, req).await;
+            if res.success {
+                report.other_closed += 1;
+                report.closed_orders.push(format!(
+                    "{} {} {:?} {}",
+                    pos.exchange.as_str().to_uppercase(),
+                    pos.symbol,
+                    close_side,
+                    pos.quantity.normalize()
+                ));
+            } else {
+                report.errors.push(format!(
+                    "{} 平仓 {} 失败: {}",
+                    pos.exchange.as_str().to_uppercase(),
+                    pos.symbol,
+                    res.error.unwrap_or_else(|| "unknown error".to_string())
+                ));
+            }
+        }
+    }
+
+    async fn flatten_binance_perps(
+        &self,
+        report: &mut LiveFlattenReport,
+        symbol_allowlist: Option<&[String]>,
+    ) {
+        let creds = self.vault.get();
+        let (Some(api_key), Some(secret)) =
+            (creds.binance_key.as_deref(), creds.binance_secret.as_deref())
+        else {
+            return;
+        };
+        let base_url = self
+            .config_mgr
+            .get()
+            .exchanges
+            .binance
+            .perp_rest_url
+            .trim_end_matches('/')
+            .to_string();
+        let ts = Utc::now().timestamp_millis();
+        let query = format!("recvWindow=5000&timestamp={}", ts);
+        let sig = sign_binance_query(secret, &query);
+        let url = format!("{}/fapi/v2/positionRisk?{}&signature={}", base_url, query, sig);
+        let resp = match self
+            .client
+            .get(&url)
+            .header("X-MBX-APIKEY", api_key)
+            .send()
+            .await
+        {
+            Ok(r) => match r.error_for_status() {
+                Ok(ok) => ok.json::<Value>().await,
+                Err(e) => {
+                    report.errors.push(format!("Binance 查询持仓失败: {}", e));
+                    return;
+                }
+            },
+            Err(e) => {
+                report.errors.push(format!("Binance 查询持仓网络错误: {}", e));
+                return;
+            }
+        };
+        let Ok(Value::Array(items)) = resp else {
+            return;
+        };
+        for item in items {
+            let sym = item["symbol"].as_str().unwrap_or_default();
+            let amt = item["positionAmt"]
+                .as_str()
+                .and_then(|s| Decimal::from_str(s).ok())
+                .unwrap_or(Decimal::ZERO);
+            if sym.is_empty() || amt.is_zero() {
+                continue;
+            }
+            let norm_sym =
+                crate::execution::exchange_ledger::normalize_exchange_symbol(sym, "USDT");
+            if let Some(allow) = symbol_allowlist {
+                if !allow.iter().any(|s| s.eq_ignore_ascii_case(&norm_sym)) {
+                    continue;
+                }
+            }
+            let close_side = if amt > Decimal::ZERO { "SELL" } else { "BUY" };
+            let qty = amt.abs().normalize();
+            let ts_ord = Utc::now().timestamp_millis();
+            let q = format!(
+                "symbol={}&side={}&type=MARKET&quantity={}&reduceOnly=true&newOrderRespType=RESULT&recvWindow=5000&timestamp={}",
+                sym, close_side, qty, ts_ord
+            );
+            let s = sign_binance_query(secret, &q);
+            let ord_url = format!("{}/fapi/v1/order?{}&signature={}", base_url, q, s);
+            match self
+                .client
+                .post(&ord_url)
+                .header("X-MBX-APIKEY", api_key)
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => {
+                    report.binance_closed += 1;
+                    report
+                        .closed_orders
+                        .push(format!("Binance {} {} {}", sym, close_side, qty));
+                }
+                Ok(r) => {
+                    let body = r.text().await.unwrap_or_default();
+                    report
+                        .errors
+                        .push(format!("Binance 平仓 {} 失败: {}", sym, body));
+                }
+                Err(e) => {
+                    report
+                        .errors
+                        .push(format!("Binance 平仓 {} 网络错误: {}", sym, e));
+                }
+            }
+        }
+    }
+
+    async fn flatten_hyperliquid_perps(
+        &self,
+        report: &mut LiveFlattenReport,
+        symbol_allowlist: Option<&[String]>,
+    ) {
+        let creds = self.vault.get();
+        let Some(priv_key) = creds.hyperliquid_secret.as_deref() else {
+            return;
+        };
+        let user_addr = match creds
+            .hyperliquid_key
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|a| normalize_eth_address(a).ok())
+        {
+            Some(addr) => addr,
+            None => match HyperliquidEip712Signer::from_private_key_hex(priv_key) {
+                Ok(signer) => signer.address_hex().to_string(),
+                Err(_) => return,
+            },
+        };
+        let base_url = self
+            .config_mgr
+            .get()
+            .exchanges
+            .hyperliquid
+            .perp_rest_url
+            .trim_end_matches('/')
+            .to_string();
+        let resp = match self
+            .client
+            .post(format!("{}/info", base_url))
+            .json(&json!({ "type": "clearinghouseState", "user": user_addr }))
+            .send()
+            .await
+        {
+            Ok(r) => match r.error_for_status() {
+                Ok(ok) => ok.json::<Value>().await,
+                Err(e) => {
+                    report
+                        .errors
+                        .push(format!("Hyperliquid 查询持仓失败: {}", e));
+                    return;
+                }
+            },
+            Err(e) => {
+                report
+                    .errors
+                    .push(format!("Hyperliquid 查询持仓网络错误: {}", e));
+                return;
+            }
+        };
+        let Ok(val) = resp else {
+            return;
+        };
+        let Some(items) = val["assetPositions"].as_array() else {
+            return;
+        };
+        for entry in items {
+            let pos = &entry["position"];
+            let coin = pos["coin"].as_str().unwrap_or_default();
+            let szi = pos["szi"]
+                .as_str()
+                .and_then(|s| Decimal::from_str(s).ok())
+                .unwrap_or(Decimal::ZERO);
+            if coin.is_empty() || szi.is_zero() {
+                continue;
+            }
+            let norm_sym = format!("{}/USDT", coin.trim().to_uppercase());
+            if let Some(allow) = symbol_allowlist {
+                if !allow.iter().any(|s| s.eq_ignore_ascii_case(&norm_sym)) {
+                    continue;
+                }
+            }
+            let qty = szi.abs();
+            let side = if szi > Decimal::ZERO {
+                Side::Sell
+            } else {
+                Side::Buy
+            };
+            let pos_val = pos["positionValue"]
+                .as_str()
+                .and_then(|s| Decimal::from_str(s).ok())
+                .unwrap_or(Decimal::ZERO);
+            let entry_px = pos["entryPx"]
+                .as_str()
+                .and_then(|s| Decimal::from_str(s).ok())
+                .unwrap_or(Decimal::ZERO);
+            let ref_px = if pos_val > Decimal::ZERO && qty > Decimal::ZERO {
+                pos_val / qty
+            } else {
+                entry_px
+            };
+            // 给予额外 1.5% 保护滑点确保 Hyperliquid IOC reduceOnly 平仓单立刻全部成交
+            let slip_px = if side == Side::Buy {
+                ref_px * dec!(1.015)
+            } else {
+                ref_px * dec!(0.985)
+            };
+            let req = OrderRequest {
+                client_order_id: format!("flatten-hl-{}", coin.to_lowercase()),
+                exchange: ExchangeId::Hyperliquid,
+                symbol: format!("{}/USDT", coin.to_uppercase()),
+                instrument: InstrumentType::Perp,
+                side,
+                order_type: OrderType::Market,
+                quantity: qty,
+                limit_price: (slip_px > Decimal::ZERO).then_some(slip_px),
+                is_rollback: true,
+            };
+            match self.place_hyperliquid(&req).await {
+                Ok(_) => {
+                    report.hyperliquid_closed += 1;
+                    report
+                        .closed_orders
+                        .push(format!("Hyperliquid {} {:?} {}", coin, side, qty.normalize()));
+                }
+                Err(e) => {
+                    report
+                        .errors
+                        .push(format!("Hyperliquid 平仓 {} 失败: {}", coin, e));
+                }
+            }
+        }
+    }
+}
+
+/// 一键实盘全平执行汇总报告。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct LiveFlattenReport {
+    pub binance_closed: usize,
+    pub hyperliquid_closed: usize,
+    pub other_closed: usize,
+    pub closed_orders: Vec<String>,
+    pub errors: Vec<String>,
 }
 
 #[async_trait]

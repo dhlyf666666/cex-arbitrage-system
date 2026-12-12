@@ -481,6 +481,10 @@ impl ClusterFleetCoordinator {
                 .and_then(|v| v.as_str().map(String::from))
                 .unwrap_or_else(|| "l2_top5".to_string());
 
+            let rem_loss_budget = inst.remaining_loss_budget_usd(Decimal::ZERO);
+            let effective_enabled =
+                inst.enabled && rem_loss_budget.is_none_or(|rem| rem > Decimal::ZERO);
+
             let entry = assign_guard
                 .entry(inst.instance_id.clone())
                 .or_insert_with(|| StrategyAssignmentLease {
@@ -502,7 +506,9 @@ impl ClusterFleetCoordinator {
                     depth_tier_key: depth_str.clone(),
                     min_net_spread_bps: inst.min_net_spread_bps,
                     order_notional_usd: inst.order_notional_usd,
-                    enabled: inst.enabled,
+                    enabled: effective_enabled,
+                    max_loss_usd: inst.max_loss_usd,
+                    remaining_loss_budget_usd: rem_loss_budget,
                 });
 
             // Sync latest strategy parameters
@@ -518,9 +524,11 @@ impl ClusterFleetCoordinator {
             entry.depth_tier_key = depth_str;
             entry.min_net_spread_bps = inst.min_net_spread_bps;
             entry.order_notional_usd = inst.order_notional_usd;
-            entry.enabled = inst.enabled;
+            entry.enabled = effective_enabled;
+            entry.max_loss_usd = inst.max_loss_usd;
+            entry.remaining_loss_budget_usd = rem_loss_budget;
 
-            if !inst.enabled || online_set.is_empty() {
+            if !effective_enabled || online_set.is_empty() {
                 if online_set.is_empty() {
                     entry.assigned_node_id = None;
                 }

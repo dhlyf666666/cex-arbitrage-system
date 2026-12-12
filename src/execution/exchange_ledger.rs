@@ -17,13 +17,15 @@ use crate::execution::live::{
 };
 use crate::persistence::RelationalStore;
 use crate::types::{
-    to_exchange_symbol, ExchangeAccountLedgerStatus, ExchangeId, ExchangeLedgerSnapshot,
-    ExchangeSyncedOrder, ExchangeSyncedPosition, ExchangeSyncedTrade, InstrumentType, Side,
+    to_exchange_symbol, ExchangeAccountLedgerStatus, ExchangeClosedPosition, ExchangeId,
+    ExchangeLedgerSnapshot, ExchangeSyncedOrder, ExchangeSyncedPosition, ExchangeSyncedTrade,
+    InstrumentType, Side,
 };
 
 const LEDGER_RECV_WINDOW_MS: u64 = 10_000;
 const PER_ACCOUNT_ORDERS_CAP: usize = 120;
 const PER_ACCOUNT_TRADES_CAP: usize = 150;
+const PER_ACCOUNT_CLOSED_POSITIONS_CAP: usize = 80;
 const MAX_BINANCE_ACTIVE_PERP_SYMBOLS: usize = 8;
 const MAX_BINANCE_ACTIVE_SPOT_SYMBOLS: usize = 4;
 const HL_HISTORICAL_ORDERS_FETCH_CAP: usize = 80;
@@ -63,6 +65,8 @@ pub struct AccountLedgerPullResult {
 struct PersistedAccountLedger {
     status: ExchangeAccountLedgerStatus,
     positions: Vec<ExchangeSyncedPosition>,
+    #[serde(default)]
+    closed_positions: Vec<ExchangeClosedPosition>,
     orders: Vec<ExchangeSyncedOrder>,
     trades: Vec<ExchangeSyncedTrade>,
 }
@@ -152,6 +156,12 @@ impl ExchangeLedgerStore {
         trades.truncate(PER_ACCOUNT_TRADES_CAP);
 
         let open_orders_count = orders.iter().filter(|o| is_open_order_status(&o.status)).count();
+        let closed_positions = Self::merge_closed_positions_from_diff(
+            prev,
+            &pull.positions,
+            &trades,
+            pull.synced_at_ms,
+        );
         let status = ExchangeAccountLedgerStatus {
             account_id: pull.account_id,
             exchange: pull.exchange,
@@ -166,9 +176,77 @@ impl ExchangeLedgerStore {
         PersistedAccountLedger {
             status,
             positions: pull.positions,
+            closed_positions,
             orders,
             trades,
         }
+    }
+
+    fn merge_closed_positions_from_diff(
+        prev: Option<&PersistedAccountLedger>,
+        current_positions: &[ExchangeSyncedPosition],
+        merged_trades: &[ExchangeSyncedTrade],
+        synced_at_ms: i64,
+    ) -> Vec<ExchangeClosedPosition> {
+        let mut closed_map: HashMap<String, ExchangeClosedPosition> = HashMap::new();
+        if let Some(old) = prev {
+            for cp in &old.closed_positions {
+                closed_map.insert(cp.uid.clone(), cp.clone());
+            }
+            for old_pos in &old.positions {
+                let still_open = current_positions.iter().any(|cur| {
+                    cur.symbol == old_pos.symbol
+                        && cur.direction.eq_ignore_ascii_case(&old_pos.direction)
+                });
+                if still_open {
+                    continue;
+                }
+                let close_side = if old_pos.direction.eq_ignore_ascii_case("LONG") {
+                    Side::Sell
+                } else {
+                    Side::Buy
+                };
+                let matched_fill = merged_trades.iter().find(|t| {
+                    t.symbol == old_pos.symbol
+                        && t.side == close_side
+                        && t.timestamp_ms >= old_pos.updated_at_ms.saturating_sub(120_000)
+                });
+                let exit_px = matched_fill.map_or(old_pos.mark_price, |t| t.price);
+                let realized_pnl = matched_fill
+                    .filter(|t| !t.realized_pnl_usd.is_zero())
+                    .map_or(old_pos.unrealized_pnl_usd, |t| t.realized_pnl_usd);
+                let closed_ms = matched_fill.map_or(synced_at_ms, |t| t.timestamp_ms.max(synced_at_ms));
+                let uid = format!(
+                    "{}:{}:{}:{}:{}",
+                    old_pos.account_id,
+                    old_pos.exchange.as_str(),
+                    old_pos.symbol,
+                    old_pos.direction,
+                    closed_ms / 1000
+                );
+                closed_map.entry(uid.clone()).or_insert(ExchangeClosedPosition {
+                    uid,
+                    account_id: old_pos.account_id.clone(),
+                    exchange: old_pos.exchange,
+                    symbol: old_pos.symbol.clone(),
+                    instrument: old_pos.instrument,
+                    direction: old_pos.direction.clone(),
+                    closed_qty: old_pos.quantity,
+                    notional_usd: old_pos.notional_usd,
+                    entry_price: old_pos.entry_price,
+                    exit_price: exit_px,
+                    realized_pnl_usd: realized_pnl,
+                    cumulative_funding_usd: old_pos.cumulative_funding_usd,
+                    close_reason: "交易所平仓同步归档".to_string(),
+                    opened_at_ms: old_pos.updated_at_ms,
+                    closed_at_ms: closed_ms,
+                });
+            }
+        }
+        let mut out: Vec<ExchangeClosedPosition> = closed_map.into_values().collect();
+        out.sort_by_key(|a| std::cmp::Reverse(a.closed_at_ms));
+        out.truncate(PER_ACCOUNT_CLOSED_POSITIONS_CAP);
+        out
     }
 
     fn record_failed_pull(
@@ -195,9 +273,76 @@ impl ExchangeLedgerStore {
                 error_message: pull.error_message,
             },
             positions: Vec::new(),
+            closed_positions: Vec::new(),
             orders: Vec::new(),
             trades: Vec::new(),
         }
+    }
+
+    /// 在管理台执行手动单笔平仓或一键止损全平时，立即从内存移除对应在途仓位并写入已平仓历史归档。
+    pub fn archive_manual_closed_positions(
+        &self,
+        exchange: ExchangeId,
+        target_symbol: Option<&str>,
+        reason: &str,
+    ) -> Vec<ExchangeClosedPosition> {
+        let now_ms = Utc::now().timestamp_millis();
+        let mut archived = Vec::new();
+        let mut guard = self.accounts.write();
+        for entry in guard.values_mut() {
+            if entry.status.exchange != exchange {
+                continue;
+            }
+            let mut remaining = Vec::with_capacity(entry.positions.len());
+            for pos in entry.positions.drain(..) {
+                let matched = target_symbol
+                    .is_none_or(|sym| pos.symbol.eq_ignore_ascii_case(sym.trim()));
+                if matched {
+                    let rec = ExchangeClosedPosition {
+                        uid: format!(
+                            "{}:{}:{}:{}:{}",
+                            pos.account_id,
+                            pos.exchange.as_str(),
+                            pos.symbol,
+                            pos.direction,
+                            now_ms / 1000
+                        ),
+                        account_id: pos.account_id,
+                        exchange: pos.exchange,
+                        symbol: pos.symbol,
+                        instrument: pos.instrument,
+                        direction: pos.direction,
+                        closed_qty: pos.quantity,
+                        notional_usd: pos.notional_usd,
+                        entry_price: pos.entry_price,
+                        exit_price: pos.mark_price,
+                        realized_pnl_usd: pos.unrealized_pnl_usd,
+                        cumulative_funding_usd: pos.cumulative_funding_usd,
+                        close_reason: reason.to_string(),
+                        opened_at_ms: pos.updated_at_ms,
+                        closed_at_ms: now_ms,
+                    };
+                    archived.push(rec.clone());
+                    entry.closed_positions.insert(0, rec);
+                    entry.closed_positions.truncate(PER_ACCOUNT_CLOSED_POSITIONS_CAP);
+                } else {
+                    remaining.push(pos);
+                }
+            }
+            entry.positions = remaining;
+            entry.status.open_positions_count = entry.positions.len();
+            if let Some(ref rel) = self.db {
+                if let Ok(raw) = serde_json::to_string(entry) {
+                    let _ = rel.upsert_exchange_ledger_json(
+                        &entry.status.account_id,
+                        entry.status.exchange.as_str(),
+                        now_ms,
+                        &raw,
+                    );
+                }
+            }
+        }
+        archived
     }
 
     /// 清理已停用或已删除账户的账本快照，防止残留过期仓位与挂单。
@@ -274,6 +419,7 @@ impl ExchangeLedgerStore {
         let guard = self.accounts.read();
         let mut statuses = Vec::with_capacity(guard.len());
         let mut positions = Vec::new();
+        let mut closed_positions = Vec::new();
         let mut orders = Vec::new();
         let mut trades = Vec::new();
         let mut last_synced_at_ms = 0i64;
@@ -282,12 +428,14 @@ impl ExchangeLedgerStore {
             last_synced_at_ms = last_synced_at_ms.max(entry.status.last_synced_at_ms);
             statuses.push(entry.status.clone());
             positions.extend(entry.positions.iter().cloned());
+            closed_positions.extend(entry.closed_positions.iter().cloned());
             orders.extend(entry.orders.iter().cloned());
             trades.extend(entry.trades.iter().cloned());
         }
 
         statuses.sort_by(|a, b| a.account_id.cmp(&b.account_id));
         positions.sort_by_key(|a| std::cmp::Reverse(a.notional_usd));
+        closed_positions.sort_by_key(|a| std::cmp::Reverse(a.closed_at_ms));
         orders.sort_by(|a, b| {
             is_open_order_status(&b.status)
                 .cmp(&is_open_order_status(&a.status))
@@ -318,6 +466,7 @@ impl ExchangeLedgerStore {
 
         orders.truncate(max_orders);
         trades.truncate(max_trades);
+        closed_positions.truncate(max_orders);
 
         ExchangeLedgerSnapshot {
             last_synced_at_ms,
@@ -331,6 +480,7 @@ impl ExchangeLedgerStore {
             total_fees_usd,
             account_statuses: statuses,
             positions,
+            closed_positions,
             orders,
             trades,
         }

@@ -173,6 +173,30 @@ impl StrategyArchetype {
         )
     }
 
+    /// 判断该策略模型是否涉及现货（Spot）资产买卖或持仓（如跨所现货、期现吃息、三角套利、稳定币桥梁、VIP 调仓、插针现货狙击）。
+    pub fn uses_spot(self) -> bool {
+        matches!(
+            self,
+            Self::SpatialTakerTaker
+                | Self::DerivativesFundingLifecycle
+                | Self::AutoGraphTriangular
+                | Self::StablecoinBridgeFx
+                | Self::VipVolumeRebalanceAssist
+                | Self::DislocationWickSniper
+        )
+    }
+
+    /// 判断该策略模型是否涉及永续合约（Perp）多空仓位或对冲腿。
+    pub fn uses_perp(self) -> bool {
+        !matches!(
+            self,
+            Self::SpatialTakerTaker
+                | Self::AutoGraphTriangular
+                | Self::StablecoinBridgeFx
+                | Self::VipVolumeRebalanceAssist
+        )
+    }
+
     /// 返回与前端及分布式租约协议一致的策略模型蛇形键名。
     pub fn as_key(self) -> &'static str {
         match self {
@@ -216,6 +240,17 @@ pub enum InstanceLifecycleStage {
     ProductionLive,
 }
 
+/// 单策略独立亏损保护触发后的自动处置动作。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LossProtectionAction {
+    /// 立即停止该策略，并自动市价平掉关联在途仓位（现货策略同步卖出现货止损）。
+    #[default]
+    StopAndUnwind,
+    /// 仅立即停止该策略不再开新单，保留当前在途持仓由人工处置。
+    StopOnly,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StrategyInstance {
     pub instance_id: String,
@@ -246,6 +281,58 @@ pub struct StrategyInstance {
     pub trades_count: u64,
     pub shadow_signals_count: u64,
     pub alpha_decay_50ms_survival_pct: Decimal,
+    /// 单策略独立最大允许净亏损阈值（USD，`<= 0` 表示未启用单策略亏损保护）。
+    #[serde(default)]
+    pub max_loss_usd: Decimal,
+    /// 触发单策略亏损保护时的自动执行动作（默认停止并自动平仓/卖出现货止损）。
+    #[serde(default)]
+    pub loss_protection_action: LossProtectionAction,
+    /// 当前保护周期起算的已实现盈亏基线（人工解除保护重启时锚定为当前累计已实现盈亏）。
+    #[serde(default)]
+    pub loss_guard_baseline_pnl_usd: Decimal,
+    /// 是否因达到单策略亏损上限而被自动熔断停跑。
+    #[serde(default)]
+    pub loss_guard_tripped: bool,
+    /// 最近一次触发单策略亏损保护的详细原因。
+    #[serde(default)]
+    pub loss_guard_reason: Option<String>,
+    /// 最近一次触发单策略亏损保护的毫秒时间戳。
+    #[serde(default)]
+    pub loss_guard_tripped_at_ms: Option<i64>,
+}
+
+impl Default for StrategyInstance {
+    fn default() -> Self {
+        Self {
+            instance_id: String::new(),
+            name: String::new(),
+            archetype: StrategyArchetype::SpatialTakerTaker,
+            stage: InstanceLifecycleStage::ShadowPaper,
+            enabled: true,
+            allocated_capital_usd: dec!(15000),
+            symbols: Vec::new(),
+            account_ids: Vec::new(),
+            primary_account_id: None,
+            target_account_ids: Vec::new(),
+            depth_tier: DepthTier::L2Top5,
+            min_net_spread_bps: dec!(4.0),
+            order_notional_usd: dec!(1000),
+            maker_timeout_ms: 0,
+            twap_slice_usd: dec!(1000),
+            max_breakeven_days: dec!(2.0),
+            daily_fee_budget_usd: Decimal::ZERO,
+            realized_pnl_usd: Decimal::ZERO,
+            trades_count: 0,
+            shadow_signals_count: 0,
+            alpha_decay_50ms_survival_pct: dec!(90.0),
+            max_loss_usd: Decimal::ZERO,
+            loss_protection_action: LossProtectionAction::StopAndUnwind,
+            loss_guard_baseline_pnl_usd: Decimal::ZERO,
+            loss_guard_tripped: false,
+            loss_guard_reason: None,
+            loss_guard_tripped_at_ms: None,
+        }
+    }
 }
 
 impl StrategyInstance {
@@ -442,6 +529,28 @@ impl StrategyInstance {
             ));
         }
         Ok(())
+    }
+
+    /// 计算本轮保护周期内该策略的综合净盈亏（本周期已实现净盈亏 + 关联在途持仓浮动净盈亏）。
+    pub fn tracked_net_pnl_since_arm(&self, open_unrealized_pnl_usd: Decimal) -> Decimal {
+        (self.realized_pnl_usd - self.loss_guard_baseline_pnl_usd + open_unrealized_pnl_usd)
+            .round_dp(4)
+    }
+
+    /// 计算本轮保护周期内该策略当前累计净亏损金额（未亏损时返回 `0`）。
+    pub fn current_tracked_loss_usd(&self, open_unrealized_pnl_usd: Decimal) -> Decimal {
+        (-self.tracked_net_pnl_since_arm(open_unrealized_pnl_usd))
+            .max(Decimal::ZERO)
+            .round_dp(4)
+    }
+
+    /// 计算距离触发单策略亏损保护的剩余可承受亏损额度（未开启单策略保护时返回 `None`）。
+    pub fn remaining_loss_budget_usd(&self, open_unrealized_pnl_usd: Decimal) -> Option<Decimal> {
+        if self.max_loss_usd <= Decimal::ZERO {
+            return None;
+        }
+        let loss = self.current_tracked_loss_usd(open_unrealized_pnl_usd);
+        Some((self.max_loss_usd - loss).max(Decimal::ZERO).round_dp(4))
     }
 
     /// Resolves the exact list of `ExchangeId`s permitted for this strategy instance from `self.account_ids`.
@@ -666,7 +775,13 @@ pub struct InstanceLiveMonitorView {
     pub node_online: bool,
     pub bound_exchanges: Vec<ExchangeId>,
     pub venue_rtts_ms: Vec<(ExchangeId, u64)>,
+    #[serde(default)]
+    pub symbols: Vec<String>,
     pub symbols_count: usize,
+    #[serde(default)]
+    pub uses_spot: bool,
+    #[serde(default)]
+    pub uses_perp: bool,
     pub allocated_capital_usd: Decimal,
     pub order_notional_usd: Decimal,
     pub min_net_spread_bps: Decimal,
@@ -682,6 +797,16 @@ pub struct InstanceLiveMonitorView {
     pub rolled_back_trades_count: u64,
     pub realized_pnl_usd: Decimal,
     pub cumulative_fees_usd: Decimal,
+    #[serde(default)]
+    pub max_loss_usd: Decimal,
+    #[serde(default)]
+    pub loss_protection_action: LossProtectionAction,
+    #[serde(default)]
+    pub current_tracked_loss_usd: Decimal,
+    #[serde(default)]
+    pub loss_guard_tripped: bool,
+    #[serde(default)]
+    pub loss_guard_reason: Option<String>,
     pub last_execution_at_ms: Option<i64>,
     pub recent_candidates: Vec<crate::types::ArbitrageOpportunity>,
     pub recent_executions: Vec<crate::types::ExecutionReport>,
@@ -1096,6 +1221,7 @@ impl RuleAndInstanceEngine {
                 trades_count: 0,
                 shadow_signals_count: 0,
                 alpha_decay_50ms_survival_pct: dec!(86.4),
+                ..Default::default()
             },
             StrategyInstance {
                 instance_id: "inst-alt-maker-taker".to_string(),
@@ -1128,6 +1254,7 @@ impl RuleAndInstanceEngine {
                 trades_count: 0,
                 shadow_signals_count: 0,
                 alpha_decay_50ms_survival_pct: dec!(91.2),
+                ..Default::default()
             },
             StrategyInstance {
                 instance_id: "inst-uta-funding-carry".to_string(),
@@ -1156,6 +1283,7 @@ impl RuleAndInstanceEngine {
                 trades_count: 0,
                 shadow_signals_count: 0,
                 alpha_decay_50ms_survival_pct: dec!(95.8),
+                ..Default::default()
             },
             StrategyInstance {
                 instance_id: "inst-bn-graph-tri".to_string(),
@@ -1186,6 +1314,7 @@ impl RuleAndInstanceEngine {
                 trades_count: 0,
                 shadow_signals_count: 0,
                 alpha_decay_50ms_survival_pct: dec!(82.0),
+                ..Default::default()
             },
             StrategyInstance {
                 instance_id: "inst-wick-dislocation-sniper".to_string(),
@@ -1224,6 +1353,7 @@ impl RuleAndInstanceEngine {
                 trades_count: 0,
                 shadow_signals_count: 0,
                 alpha_decay_50ms_survival_pct: dec!(93.5),
+                ..Default::default()
             },
         ];
 
@@ -1440,8 +1570,77 @@ impl RuleAndInstanceEngine {
         out
     }
 
+    pub fn get_instance(&self, instance_id: &str) -> Option<StrategyInstance> {
+        self.instances.read().get(instance_id).cloned()
+    }
+
+    /// 切换指定策略实例的启停状态并立即持久化；若管理员重新启动已触发亏损保护的策略，自动重置熔断标志并锚定新保护周期盈亏基线。
+    pub fn set_instance_enabled(
+        &self,
+        instance_id: &str,
+        enabled: bool,
+    ) -> Option<StrategyInstance> {
+        let updated = {
+            let mut guard = self.instances.write();
+            let inst = guard.get_mut(instance_id)?;
+            if enabled
+                && (inst.loss_guard_tripped
+                    || (inst.max_loss_usd > Decimal::ZERO
+                        && inst.current_tracked_loss_usd(Decimal::ZERO) >= inst.max_loss_usd))
+            {
+                inst.loss_guard_baseline_pnl_usd = inst.realized_pnl_usd;
+                inst.loss_guard_tripped = false;
+                inst.loss_guard_reason = None;
+                inst.loss_guard_tripped_at_ms = None;
+            }
+            inst.enabled = enabled;
+            inst.clone()
+        };
+        self.persist_instance(&updated);
+        Some(updated)
+    }
+
+    /// 原子触发指定策略实例的单策略亏损保护熔断并持久化；仅在首次从 `enabled=true` 翻转为停跑时返回 `Some`。
+    pub fn trip_instance_loss_guard(
+        &self,
+        instance_id: &str,
+        reason: String,
+        now_ms: i64,
+    ) -> Option<StrategyInstance> {
+        let updated = {
+            let mut guard = self.instances.write();
+            let inst = guard.get_mut(instance_id)?;
+            if !inst.enabled {
+                return None;
+            }
+            inst.enabled = false;
+            inst.loss_guard_tripped = true;
+            inst.loss_guard_reason = Some(reason);
+            inst.loss_guard_tripped_at_ms = Some(now_ms);
+            inst.clone()
+        };
+        self.persist_instance(&updated);
+        Some(updated)
+    }
+
     pub fn upsert_instance(&self, mut inst: StrategyInstance) -> StrategyInstance {
         inst.normalize_account_roles(None);
+        {
+            let guard = self.instances.read();
+            if let Some(prev) = guard.get(&inst.instance_id) {
+                if inst.enabled
+                    && (prev.loss_guard_tripped
+                        || (!prev.enabled
+                            && inst.max_loss_usd > Decimal::ZERO
+                            && inst.current_tracked_loss_usd(Decimal::ZERO) >= inst.max_loss_usd))
+                {
+                    inst.loss_guard_baseline_pnl_usd = inst.realized_pnl_usd;
+                    inst.loss_guard_tripped = false;
+                    inst.loss_guard_reason = None;
+                    inst.loss_guard_tripped_at_ms = None;
+                }
+            }
+        }
         self.instances
             .write()
             .insert(inst.instance_id.clone(), inst.clone());
@@ -1461,13 +1660,22 @@ impl RuleAndInstanceEngine {
     }
 
     pub fn record_instance_pnl(&self, instance_id: &str, pnl_usd: Decimal, is_shadow: bool) {
-        if let Some(inst) = self.instances.write().get_mut(instance_id) {
+        let to_persist = {
+            let mut guard = self.instances.write();
+            let Some(inst) = guard.get_mut(instance_id) else {
+                return;
+            };
             if is_shadow {
                 inst.shadow_signals_count += 1;
+                None
             } else {
                 inst.trades_count += 1;
                 inst.realized_pnl_usd = (inst.realized_pnl_usd + pnl_usd).round_dp(4);
+                Some(inst.clone())
             }
+        };
+        if let Some(saved) = to_persist {
+            self.persist_instance(&saved);
         }
     }
 
@@ -1672,6 +1880,7 @@ impl RuleAndInstanceEngine {
         }
         let rt = acc_map.get(&inst.instance_id).cloned().unwrap_or_default();
 
+        let tracked_loss = inst.current_tracked_loss_usd(Decimal::ZERO);
         InstanceLiveMonitorView {
             instance_id: inst.instance_id,
             name: inst.name,
@@ -1684,6 +1893,9 @@ impl RuleAndInstanceEngine {
             bound_exchanges,
             venue_rtts_ms,
             symbols_count: inst.symbols.len(),
+            symbols: inst.symbols,
+            uses_spot: inst.archetype.uses_spot(),
+            uses_perp: inst.archetype.uses_perp(),
             allocated_capital_usd: inst.allocated_capital_usd,
             order_notional_usd: inst.order_notional_usd,
             min_net_spread_bps: inst.min_net_spread_bps,
@@ -1699,6 +1911,11 @@ impl RuleAndInstanceEngine {
             rolled_back_trades_count: rt.rolled_back_trades_count,
             realized_pnl_usd: inst.realized_pnl_usd,
             cumulative_fees_usd: rt.cumulative_fees_usd,
+            max_loss_usd: inst.max_loss_usd,
+            loss_protection_action: inst.loss_protection_action,
+            current_tracked_loss_usd: tracked_loss,
+            loss_guard_tripped: inst.loss_guard_tripped,
+            loss_guard_reason: inst.loss_guard_reason,
             last_execution_at_ms: rt.last_execution_at_ms,
             recent_candidates: rt.recent_candidates.into_iter().collect(),
             recent_executions: rt.recent_executions.into_iter().collect(),
@@ -2348,6 +2565,11 @@ impl RuleAndInstanceEngine {
                 alpha_decay_50ms_survival_pct: prev
                     .as_ref()
                     .map_or(dec!(90.0), |p| p.alpha_decay_50ms_survival_pct),
+                max_loss_usd: prev.as_ref().map_or(Decimal::ZERO, |p| p.max_loss_usd),
+                loss_protection_action: prev
+                    .as_ref()
+                    .map_or(LossProtectionAction::StopAndUnwind, |p| p.loss_protection_action),
+                ..Default::default()
             };
             self.upsert_instance(inst);
             ids.push(sp.id.to_string());

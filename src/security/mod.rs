@@ -18,7 +18,10 @@ use uuid::Uuid;
 
 use crate::persistence::SqliteStore;
 
+pub mod passkey;
 pub mod totp;
+
+pub use passkey::{PasskeyCredential, PasskeyCredentialPublic};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -441,6 +444,8 @@ pub struct RbacUser {
     pub totp_enabled: bool,
     #[serde(default)]
     pub totp_last_used_step: Option<i64>,
+    #[serde(default)]
+    pub passkeys: Vec<PasskeyCredential>,
 }
 
 /// 对外 REST 接口返回的脱敏账号视图（绝不包含密码哈希或 TOTP 密钥密文/明文）。
@@ -458,6 +463,8 @@ pub struct RbacUserPublic {
     pub totp_required: bool,
     #[serde(default)]
     pub totp_enabled: bool,
+    #[serde(default)]
+    pub passkey_count: usize,
 }
 
 impl From<&RbacUser> for RbacUserPublic {
@@ -473,6 +480,7 @@ impl From<&RbacUser> for RbacUserPublic {
             last_login_ms: u.last_login_ms,
             totp_required: u.role.requires_admin_totp(),
             totp_enabled: u.totp_enabled,
+            passkey_count: u.passkeys.len(),
         }
     }
 }
@@ -551,6 +559,7 @@ pub struct RbacManager {
     sessions: Arc<RwLock<HashMap<String, UserSession>>>,
     ws_tickets: Arc<RwLock<HashMap<String, (UserSession, i64)>>>,
     totp_challenges: Arc<RwLock<HashMap<String, PendingTotpChallenge>>>,
+    passkey_challenges: Arc<RwLock<HashMap<String, passkey::PendingPasskeyChallenge>>>,
     failed_attempts: Arc<RwLock<HashMap<String, (u32, i64)>>>,
     session_hmac_key: [u8; 32],
     cipher: SecretCipher,
@@ -609,6 +618,7 @@ impl RbacManager {
                     totp_secret_enc: String::new(),
                     totp_enabled: false,
                     totp_last_used_step: None,
+                    passkeys: Vec::new(),
                 },
                 RbacUser {
                     username: "risk".to_string(),
@@ -621,6 +631,7 @@ impl RbacManager {
                     totp_secret_enc: String::new(),
                     totp_enabled: false,
                     totp_last_used_step: None,
+                    passkeys: Vec::new(),
                 },
                 RbacUser {
                     username: "trader".to_string(),
@@ -633,6 +644,7 @@ impl RbacManager {
                     totp_secret_enc: String::new(),
                     totp_enabled: false,
                     totp_last_used_step: None,
+                    passkeys: Vec::new(),
                 },
                 RbacUser {
                     username: "auditor".to_string(),
@@ -645,6 +657,7 @@ impl RbacManager {
                     totp_secret_enc: String::new(),
                     totp_enabled: false,
                     totp_last_used_step: None,
+                    passkeys: Vec::new(),
                 },
             ];
 
@@ -667,6 +680,7 @@ impl RbacManager {
             sessions: Arc::new(RwLock::new(HashMap::new())),
             ws_tickets: Arc::new(RwLock::new(HashMap::new())),
             totp_challenges: Arc::new(RwLock::new(HashMap::new())),
+            passkey_challenges: Arc::new(RwLock::new(HashMap::new())),
             failed_attempts: Arc::new(RwLock::new(HashMap::new())),
             session_hmac_key,
             cipher: SecretCipher::from_env(),
@@ -923,9 +937,21 @@ impl RbacManager {
     ) -> Result<AdminLoginOutcome> {
         let now_ms = Utc::now().timestamp_millis();
         let scope = Self::normalize_client_scope(client_scope);
-        let (key, attempt_key, mut user) =
+        let (key, attempt_key, user) =
             self.verify_password_and_portal(username, password, "admin", scope, now_ms)?;
+        self.finalize_admin_step1(key, attempt_key, user, totp_code, scope, now_ms)
+    }
 
+    /// 首步身份验真通过后（账号密码或 Passkey），统一衔接 Google Authenticator 二步验证逻辑，确保 GA 校验规则完全一致。
+    fn finalize_admin_step1(
+        &self,
+        key: String,
+        attempt_key: String,
+        mut user: RbacUser,
+        totp_code: Option<&str>,
+        scope: &str,
+        now_ms: i64,
+    ) -> Result<AdminLoginOutcome> {
         if !user.role.requires_admin_totp() {
             self.failed_attempts.write().remove(&attempt_key);
             user.last_login_ms = Some(now_ms);
@@ -965,6 +991,386 @@ impl RbacManager {
             display_name: user.display_name,
             role: user.role,
         })
+    }
+
+    /// 计算 Passkey 挑战 ID 的不可逆 HMAC-SHA-256 缓存键。
+    fn hash_passkey_challenge_key(&self, raw_id: &str) -> String {
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(&self.session_hmac_key)
+            .expect("HMAC accepts 32-byte key");
+        mac.update(b"passkey-challenge:");
+        mac.update(raw_id.as_bytes());
+        hex::encode(mac.finalize().into_bytes())
+    }
+
+    /// 签发一次性 CSPRNG Passkey 挑战（32 字节），并在容量受限的内存表中记录上下文。
+    fn issue_passkey_challenge(
+        &self,
+        username: Option<String>,
+        rp_id: String,
+        kind: passkey::PasskeyChallengeKind,
+        scope: &str,
+        now_ms: i64,
+    ) -> Result<(String, String)> {
+        let mut id_bytes = [0u8; 24];
+        let mut chg_bytes = [0u8; 32];
+        fill_csprng_bytes(&mut id_bytes)?;
+        fill_csprng_bytes(&mut chg_bytes)?;
+        let challenge_id = format!("pkc_{}", hex::encode(id_bytes));
+        let challenge_b64 = passkey::encode_b64url(&chg_bytes);
+        let hmac_key = self.hash_passkey_challenge_key(&challenge_id);
+
+        let mut guard = self.passkey_challenges.write();
+        guard.retain(|_, v| now_ms < v.expires_at_ms);
+        if guard.len() >= passkey::PASSKEY_CHALLENGES_CAP {
+            anyhow::bail!("Too many pending Passkey challenges; please retry shortly");
+        }
+        guard.insert(
+            hmac_key,
+            passkey::PendingPasskeyChallenge {
+                challenge_b64: challenge_b64.clone(),
+                username,
+                rp_id,
+                kind,
+                client_scope: scope.to_string(),
+                expires_at_ms: now_ms + passkey::PASSKEY_CHALLENGE_TTL_MS,
+            },
+        );
+        Ok((challenge_id, challenge_b64))
+    }
+
+    /// 原子消费并校验一次性 Passkey 挑战（校验过期、用途与客户端 IP 作用域）。
+    fn consume_passkey_challenge(
+        &self,
+        challenge_id: &str,
+        expected_kind: passkey::PasskeyChallengeKind,
+        scope: &str,
+        now_ms: i64,
+    ) -> Result<passkey::PendingPasskeyChallenge> {
+        let trimmed = challenge_id.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("Missing Passkey challenge_id");
+        }
+        let hmac_key = self.hash_passkey_challenge_key(trimmed);
+        let pending = self
+            .passkey_challenges
+            .write()
+            .remove(&hmac_key)
+            .ok_or_else(|| anyhow!("Passkey challenge expired or invalid; please retry"))?;
+        if now_ms >= pending.expires_at_ms {
+            anyhow::bail!("Passkey challenge expired; please retry");
+        }
+        if pending.kind != expected_kind {
+            anyhow::bail!("Passkey challenge purpose mismatch");
+        }
+        if pending.client_scope != scope {
+            anyhow::bail!("Passkey client IP changed; please retry");
+        }
+        Ok(pending)
+    }
+
+    /// 为已登录用户生成 Passkey 注册挑战及需排除的既有凭据 ID 列表。
+    pub fn begin_passkey_registration(
+        &self,
+        username: &str,
+        raw_rp_id: &str,
+        client_scope: &str,
+    ) -> Result<(String, String, String, Vec<String>)> {
+        let key = username.trim().to_lowercase();
+        let rp_id = passkey::normalize_rp_id(raw_rp_id)?;
+        let now_ms = Utc::now().timestamp_millis();
+        let scope = Self::normalize_client_scope(client_scope);
+
+        let exclude_ids = {
+            let guard = self.users.read();
+            let user = guard
+                .get(&key)
+                .ok_or_else(|| anyhow!("Account '{}' not found", key))?;
+            if user.passkeys.len() >= passkey::MAX_PASSKEYS_PER_USER {
+                anyhow::bail!(
+                    "Maximum {} Passkeys per account reached; remove an old device first",
+                    passkey::MAX_PASSKEYS_PER_USER
+                );
+            }
+            user.passkeys
+                .iter()
+                .map(|c| c.credential_id_b64.clone())
+                .collect::<Vec<_>>()
+        };
+        let (challenge_id, challenge_b64) = self.issue_passkey_challenge(
+            Some(key),
+            rp_id.clone(),
+            passkey::PasskeyChallengeKind::Register,
+            scope,
+            now_ms,
+        )?;
+        Ok((challenge_id, challenge_b64, rp_id, exclude_ids))
+    }
+
+    /// 校验浏览器创建的 Passkey 注册凭据（Origin / RP ID / UP / ES256 SPKI 公钥）并持久化至账号。
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_passkey_registration(
+        &self,
+        username: &str,
+        challenge_id: &str,
+        label: &str,
+        credential_id_b64: &str,
+        public_key_spki_b64: &str,
+        client_data_b64: &str,
+        auth_data_b64: &str,
+        client_scope: &str,
+    ) -> Result<PasskeyCredentialPublic> {
+        let key = username.trim().to_lowercase();
+        let now_ms = Utc::now().timestamp_millis();
+        let scope = Self::normalize_client_scope(client_scope);
+        let chg = self.consume_passkey_challenge(
+            challenge_id,
+            passkey::PasskeyChallengeKind::Register,
+            scope,
+            now_ms,
+        )?;
+        if chg.username.as_deref() != Some(key.as_str()) {
+            anyhow::bail!("Passkey registration challenge does not belong to current user");
+        }
+        let cred_id = credential_id_b64.trim();
+        if cred_id.is_empty() || cred_id.len() > 512 {
+            anyhow::bail!("Invalid Passkey credential_id");
+        }
+        passkey::verify_client_data(
+            client_data_b64,
+            "webauthn.create",
+            &chg.challenge_b64,
+            &chg.rp_id,
+        )?;
+        let (_, sign_count) = passkey::verify_authenticator_data(auth_data_b64, &chg.rp_id)?;
+        passkey::parse_es256_spki_key(public_key_spki_b64)?;
+
+        let clean_label = {
+            let trimmed = label.trim();
+            if trimmed.is_empty() {
+                "Passkey 设备".to_string()
+            } else {
+                trimmed.chars().take(48).collect()
+            }
+        };
+        let record = PasskeyCredential {
+            credential_id_b64: cred_id.to_string(),
+            public_key_spki_b64: public_key_spki_b64.trim().to_string(),
+            rp_id: chg.rp_id,
+            label: clean_label,
+            sign_count,
+            created_at_ms: now_ms,
+            last_used_ms: None,
+        };
+
+        let updated_user = {
+            let mut guard = self.users.write();
+            let already_bound = guard.values().any(|u| {
+                u.passkeys
+                    .iter()
+                    .any(|p| p.credential_id_b64 == record.credential_id_b64)
+            });
+            if already_bound {
+                anyhow::bail!("This Passkey is already registered");
+            }
+            let user = guard
+                .get_mut(&key)
+                .ok_or_else(|| anyhow!("Account '{}' not found", key))?;
+            if user.passkeys.len() >= passkey::MAX_PASSKEYS_PER_USER {
+                anyhow::bail!("Passkey limit reached");
+            }
+            user.passkeys.push(record.clone());
+            user.clone()
+        };
+        self.persist_user(&updated_user);
+        Ok(PasskeyCredentialPublic::from(&record))
+    }
+
+    /// 查询当前账号已绑定的全部 Passkey 列表（脱敏视图）。
+    pub fn list_user_passkeys(&self, username: &str) -> Vec<PasskeyCredentialPublic> {
+        let key = username.trim().to_lowercase();
+        self.users
+            .read()
+            .get(&key)
+            .map(|u| u.passkeys.iter().map(PasskeyCredentialPublic::from).collect())
+            .unwrap_or_default()
+    }
+
+    /// 解绑当前账号下的指定 Passkey 凭据并持久化。
+    pub fn delete_user_passkey(&self, username: &str, credential_id: &str) -> Result<()> {
+        let key = username.trim().to_lowercase();
+        let target = credential_id.trim();
+        let updated_user = {
+            let mut guard = self.users.write();
+            let user = guard
+                .get_mut(&key)
+                .ok_or_else(|| anyhow!("Account '{}' not found", key))?;
+            let before = user.passkeys.len();
+            user.passkeys.retain(|p| p.credential_id_b64 != target);
+            if user.passkeys.len() == before {
+                anyhow::bail!("Passkey credential not found");
+            }
+            user.clone()
+        };
+        self.persist_user(&updated_user);
+        Ok(())
+    }
+
+    /// 签发管理台 Passkey 登录挑战（支持无用户名免输入一键登录，也支持填入用户名限定凭据）。
+    pub fn begin_passkey_login(
+        &self,
+        username_opt: Option<&str>,
+        raw_rp_id: &str,
+        client_scope: &str,
+    ) -> Result<(String, String, String, Vec<String>)> {
+        let rp_id = passkey::normalize_rp_id(raw_rp_id)?;
+        let now_ms = Utc::now().timestamp_millis();
+        let scope = Self::normalize_client_scope(client_scope);
+        let normalized_user = username_opt
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let allow_ids = {
+            let guard = self.users.read();
+            if let Some(ref uname) = normalized_user {
+                let user = guard
+                    .get(uname)
+                    .ok_or_else(|| anyhow!("Account '{}' not found", uname))?;
+                let ids: Vec<String> = user
+                    .passkeys
+                    .iter()
+                    .filter(|p| p.rp_id == rp_id)
+                    .map(|p| p.credential_id_b64.clone())
+                    .collect();
+                if ids.is_empty() {
+                    anyhow::bail!(
+                        "Account '{}' has no Passkey bound for domain '{}'",
+                        uname,
+                        rp_id
+                    );
+                }
+                ids
+            } else {
+                guard
+                    .values()
+                    .filter(|u| u.enabled && u.role.can_access_admin_portal())
+                    .flat_map(|u| u.passkeys.iter())
+                    .filter(|p| p.rp_id == rp_id)
+                    .map(|p| p.credential_id_b64.clone())
+                    .collect()
+            }
+        };
+
+        let (challenge_id, challenge_b64) = self.issue_passkey_challenge(
+            normalized_user,
+            rp_id.clone(),
+            passkey::PasskeyChallengeKind::Login,
+            scope,
+            now_ms,
+        )?;
+        Ok((challenge_id, challenge_b64, rp_id, allow_ids))
+    }
+
+    /// 校验 Passkey 登录断言签名，验签通过后原样衔接 Google Authenticator 二步认证流程。
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_passkey_login(
+        &self,
+        challenge_id: &str,
+        credential_id_b64: &str,
+        client_data_b64: &str,
+        auth_data_b64: &str,
+        signature_b64: &str,
+        totp_code: Option<&str>,
+        client_scope: &str,
+    ) -> Result<AdminLoginOutcome> {
+        let now_ms = Utc::now().timestamp_millis();
+        let scope = Self::normalize_client_scope(client_scope);
+        let chg = self.consume_passkey_challenge(
+            challenge_id,
+            passkey::PasskeyChallengeKind::Login,
+            scope,
+            now_ms,
+        )?;
+        let cred_id = credential_id_b64.trim();
+
+        let (matched_key, matched_cred, user_snapshot) = {
+            let guard = self.users.read();
+            let mut found = None;
+            for (uname, u) in guard.iter() {
+                if let Some(ref expected_u) = chg.username {
+                    if uname != expected_u {
+                        continue;
+                    }
+                }
+                if let Some(c) = u
+                    .passkeys
+                    .iter()
+                    .find(|p| p.credential_id_b64 == cred_id && p.rp_id == chg.rp_id)
+                {
+                    found = Some((uname.clone(), c.clone(), u.clone()));
+                    break;
+                }
+            }
+            found.ok_or_else(|| anyhow!("Unrecognized Passkey credential for this domain"))?
+        };
+
+        if !user_snapshot.enabled {
+            anyhow::bail!("Account '{}' has been disabled", matched_key);
+        }
+        if !user_snapshot.role.can_access_admin_portal() {
+            anyhow::bail!(
+                "Access Denied: Role '{:?}' is restricted to Read-Only Desk Portal",
+                user_snapshot.role
+            );
+        }
+
+        let attempt_key = format!("{}|{}", scope, matched_key);
+        self.check_lockout(&attempt_key, now_ms)?;
+
+        let client_hash = passkey::verify_client_data(
+            client_data_b64,
+            "webauthn.get",
+            &chg.challenge_b64,
+            &chg.rp_id,
+        )?;
+        let (auth_data, new_sign_count) =
+            passkey::verify_authenticator_data(auth_data_b64, &chg.rp_id)?;
+        if matched_cred.sign_count > 0
+            && new_sign_count > 0
+            && new_sign_count <= matched_cred.sign_count
+        {
+            anyhow::bail!("Passkey signature counter anomaly detected (possible cloned authenticator)");
+        }
+        if let Err(err) = passkey::verify_es256_assertion(
+            &matched_cred.public_key_spki_b64,
+            &auth_data,
+            &client_hash,
+            signature_b64,
+        ) {
+            self.record_failed_attempt(&attempt_key, now_ms);
+            return Err(err);
+        }
+
+        // 更新 Passkey 签名计数与最近使用时间并持久化
+        let updated_user = {
+            let mut guard = self.users.write();
+            let user = guard
+                .get_mut(&matched_key)
+                .ok_or_else(|| anyhow!("Account '{}' not found", matched_key))?;
+            if let Some(slot) = user
+                .passkeys
+                .iter_mut()
+                .find(|p| p.credential_id_b64 == cred_id)
+            {
+                if new_sign_count > slot.sign_count {
+                    slot.sign_count = new_sign_count;
+                }
+                slot.last_used_ms = Some(now_ms);
+            }
+            user.clone()
+        };
+        self.persist_user(&updated_user);
+
+        self.finalize_admin_step1(matched_key, attempt_key, updated_user, totp_code, scope, now_ms)
     }
 
     /// 管理台登录第二步认证：凭首步签发的挑战令牌与 6 位 Google Authenticator 动态码完成首次绑定或二次校验并签发会话。
@@ -1286,6 +1692,10 @@ impl RbacManager {
                 .ok_or_else(|| anyhow!("Password required"))?,
         };
 
+        let passkeys = guard
+            .get(&key)
+            .map(|u| u.passkeys.clone())
+            .unwrap_or_default();
         let user = RbacUser {
             username: key.clone(),
             display_name: if display_name.trim().is_empty() {
@@ -1301,6 +1711,7 @@ impl RbacManager {
             totp_secret_enc,
             totp_enabled,
             totp_last_used_step,
+            passkeys,
         };
         guard.insert(key.clone(), user.clone());
         drop(guard);

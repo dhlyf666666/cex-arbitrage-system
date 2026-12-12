@@ -156,6 +156,27 @@ pub fn build_router(engine: ArbitrageEngine) -> Router {
         .route("/api/auth/me", get(admin::api_auth_status))
         .route("/api/auth/login", post(enterprise::api_login))
         .route(
+            "/api/auth/passkey/login/options",
+            post(enterprise::api_passkey_login_options),
+        )
+        .route(
+            "/api/auth/passkey/login/verify",
+            post(enterprise::api_passkey_login_verify),
+        )
+        .route("/api/auth/passkey/list", get(enterprise::api_passkey_list))
+        .route(
+            "/api/auth/passkey/register/options",
+            post(enterprise::api_passkey_register_options),
+        )
+        .route(
+            "/api/auth/passkey/register/verify",
+            post(enterprise::api_passkey_register_verify),
+        )
+        .route(
+            "/api/auth/passkey/:credential_id",
+            delete(enterprise::api_passkey_delete),
+        )
+        .route(
             "/api/auth/totp/verify",
             post(enterprise::api_verify_totp_challenge),
         )
@@ -299,6 +320,18 @@ pub fn build_router(engine: ArbitrageEngine) -> Router {
             get(enterprise::get_instance_runtime_detail),
         )
         .route(
+            "/api/admin/instances/:id/toggle",
+            post(enterprise::toggle_instance_enabled),
+        )
+        .route(
+            "/api/admin/instances/:id/close-positions",
+            post(enterprise::close_instance_positions),
+        )
+        .route(
+            "/api/admin/instances/:id/sell-spot",
+            post(enterprise::sell_instance_spot),
+        )
+        .route(
             "/api/admin/presets/:template_id/instantiate",
             post(enterprise::instantiate_preset),
         )
@@ -431,6 +464,10 @@ pub fn build_router(engine: ArbitrageEngine) -> Router {
         .route(
             "/api/admin/credentials",
             get(admin::get_credentials_status).put(admin::update_credentials),
+        )
+        .route(
+            "/api/admin/positions/close-all",
+            post(admin::close_all_positions_handler),
         )
         .route(
             "/api/admin/positions/:id/close",

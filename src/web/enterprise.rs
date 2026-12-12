@@ -98,29 +98,24 @@ fn map_auth_error_status(msg: &str) -> StatusCode {
     }
 }
 
-pub async fn api_login(
-    headers: HeaderMap,
-    State(engine): State<ArbitrageEngine>,
-    Json(req): Json<LoginRequest>,
-) -> impl IntoResponse {
-    let client_scope = extract_client_ip_scope(&headers);
-    match engine.rbac.authenticate_admin_login(
-        &req.username,
-        &req.password,
-        req.totp_code.as_deref(),
-        &client_scope,
-    ) {
-        Ok(AdminLoginOutcome::Authenticated(session)) => {
-            finalize_admin_authenticated_response(&engine, session, "admin_login")
+/// 将首步身份认证结果（密码或 Passkey）统一转换为标准登录/GA 挑战 HTTP 响应。
+fn format_admin_login_outcome(
+    engine: &ArbitrageEngine,
+    outcome: AdminLoginOutcome,
+    audit_action: &'static str,
+) -> axum::response::Response {
+    match outcome {
+        AdminLoginOutcome::Authenticated(session) => {
+            finalize_admin_authenticated_response(engine, session, audit_action)
         }
-        Ok(AdminLoginOutcome::TotpSetupRequired {
+        AdminLoginOutcome::TotpSetupRequired {
             challenge_token,
             username,
             display_name,
             role,
             secret_base32,
             otpauth_uri,
-        }) => (
+        } => (
             StatusCode::OK,
             Json(json!({
                 "ok": true,
@@ -135,12 +130,12 @@ pub async fn api_login(
             })),
         )
             .into_response(),
-        Ok(AdminLoginOutcome::TotpVerifyRequired {
+        AdminLoginOutcome::TotpVerifyRequired {
             challenge_token,
             username,
             display_name,
             role,
-        }) => (
+        } => (
             StatusCode::OK,
             Json(json!({
                 "ok": true,
@@ -153,6 +148,22 @@ pub async fn api_login(
             })),
         )
             .into_response(),
+    }
+}
+
+pub async fn api_login(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<LoginRequest>,
+) -> impl IntoResponse {
+    let client_scope = extract_client_ip_scope(&headers);
+    match engine.rbac.authenticate_admin_login(
+        &req.username,
+        &req.password,
+        req.totp_code.as_deref(),
+        &client_scope,
+    ) {
+        Ok(outcome) => format_admin_login_outcome(&engine, outcome, "admin_login"),
         Err(err) => {
             let msg = err.to_string();
             engine.audit_store.record(
@@ -168,6 +179,282 @@ pub async fn api_login(
             )
                 .into_response()
         }
+    }
+}
+
+/// 从请求体或 `Origin` 头解析 WebAuthn `rp_id`。
+fn resolve_request_rp_id(headers: &HeaderMap, req_rp_id: Option<&str>) -> String {
+    if let Some(rp) = req_rp_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return rp.to_string();
+    }
+    headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|o| url::Url::parse(o).ok())
+        .and_then(|u| u.host_str().map(String::from))
+        .unwrap_or_else(|| "localhost".to_string())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PasskeyLoginOptionsRequest {
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub rp_id: Option<String>,
+}
+
+/// 签发管理台 Passkey 登录挑战（无需预先输入密码；未填用户名时允许免输账号一键登录）。
+pub async fn api_passkey_login_options(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<PasskeyLoginOptionsRequest>,
+) -> impl IntoResponse {
+    let client_scope = extract_client_ip_scope(&headers);
+    let rp_id = resolve_request_rp_id(&headers, req.rp_id.as_deref());
+    match engine
+        .rbac
+        .begin_passkey_login(req.username.as_deref(), &rp_id, &client_scope)
+    {
+        Ok((challenge_id, challenge, rp_id, allow_ids)) => {
+            let allow_credentials: Vec<_> = allow_ids
+                .into_iter()
+                .map(|id| json!({ "type": "public-key", "id": id }))
+                .collect();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "challenge_id": challenge_id,
+                    "publicKey": {
+                        "challenge": challenge,
+                        "rpId": rp_id,
+                        "timeout": 120000,
+                        "userVerification": "required",
+                        "allowCredentials": allow_credentials
+                    }
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PasskeyLoginVerifyRequest {
+    pub challenge_id: String,
+    pub credential_id: String,
+    pub client_data_json: String,
+    pub authenticator_data: String,
+    pub signature: String,
+    #[serde(default)]
+    pub totp_code: Option<String>,
+}
+
+/// 校验 Passkey 登录断言签名，验签通过后原样进入 Google Authenticator 二步认证流程。
+pub async fn api_passkey_login_verify(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<PasskeyLoginVerifyRequest>,
+) -> impl IntoResponse {
+    let client_scope = extract_client_ip_scope(&headers);
+    match engine.rbac.complete_passkey_login(
+        &req.challenge_id,
+        &req.credential_id,
+        &req.client_data_json,
+        &req.authenticator_data,
+        &req.signature,
+        req.totp_code.as_deref(),
+        &client_scope,
+    ) {
+        Ok(outcome) => format_admin_login_outcome(&engine, outcome, "admin_passkey_login"),
+        Err(err) => {
+            let msg = err.to_string();
+            engine.audit_store.record(
+                "passkey_login".to_string(),
+                "security",
+                "admin_passkey_login_failed",
+                format!("Rejected Passkey login assertion: {}", msg),
+                engine.config_mgr.version(),
+            );
+            (
+                map_auth_error_status(&msg),
+                Json(json!({ "ok": false, "error": msg })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// 查询当前已登录账号绑定的 Passkey 设备列表。
+pub async fn api_passkey_list(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    let sess = match resolve_request_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    let passkeys = engine.rbac.list_user_passkeys(&sess.username);
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "passkeys": passkeys })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PasskeyRegisterOptionsRequest {
+    #[serde(default)]
+    pub rp_id: Option<String>,
+}
+
+/// 为当前已登录账号生成 Passkey 绑定注册参数（ES256 / 要求平台验证与常驻密钥优先）。
+pub async fn api_passkey_register_options(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<PasskeyRegisterOptionsRequest>,
+) -> impl IntoResponse {
+    let sess = match resolve_request_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    let client_scope = extract_client_ip_scope(&headers);
+    let rp_id = resolve_request_rp_id(&headers, req.rp_id.as_deref());
+    match engine
+        .rbac
+        .begin_passkey_registration(&sess.username, &rp_id, &client_scope)
+    {
+        Ok((challenge_id, challenge, rp_id, exclude_ids)) => {
+            let user_id_b64 = crate::security::passkey::encode_b64url(sess.username.as_bytes());
+            let exclude_credentials: Vec<_> = exclude_ids
+                .into_iter()
+                .map(|id| json!({ "type": "public-key", "id": id }))
+                .collect();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "challenge_id": challenge_id,
+                    "publicKey": {
+                        "challenge": challenge,
+                        "rp": { "name": "ArbitrageOS Admin", "id": rp_id },
+                        "user": {
+                            "id": user_id_b64,
+                            "name": sess.username,
+                            "displayName": sess.display_name
+                        },
+                        "pubKeyCredParams": [
+                            { "type": "public-key", "alg": -7 }
+                        ],
+                        "timeout": 120000,
+                        "attestation": "none",
+                        "authenticatorSelection": {
+                            "residentKey": "preferred",
+                            "requireResidentKey": false,
+                            "userVerification": "required"
+                        },
+                        "excludeCredentials": exclude_credentials
+                    }
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PasskeyRegisterVerifyRequest {
+    pub challenge_id: String,
+    #[serde(default)]
+    pub label: String,
+    pub credential_id: String,
+    pub public_key_spki: String,
+    pub client_data_json: String,
+    pub authenticator_data: String,
+}
+
+/// 完成 Passkey 绑定验签并持久化公钥至当前账号。
+pub async fn api_passkey_register_verify(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<PasskeyRegisterVerifyRequest>,
+) -> impl IntoResponse {
+    let sess = match resolve_request_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    let client_scope = extract_client_ip_scope(&headers);
+    match engine.rbac.complete_passkey_registration(
+        &sess.username,
+        &req.challenge_id,
+        &req.label,
+        &req.credential_id,
+        &req.public_key_spki,
+        &req.client_data_json,
+        &req.authenticator_data,
+        &client_scope,
+    ) {
+        Ok(cred) => {
+            engine.audit_store.record(
+                sess.username,
+                "security",
+                "register_passkey",
+                format!(
+                    "Registered Passkey '{}' (rp_id={})",
+                    cred.label, cred.rp_id
+                ),
+                engine.config_mgr.version(),
+            );
+            (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "passkey": cred })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// 解绑当前账号下的指定 Passkey 凭据。
+pub async fn api_passkey_delete(
+    headers: HeaderMap,
+    Path(credential_id): Path<String>,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    let sess = match resolve_request_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    match engine.rbac.delete_user_passkey(&sess.username, &credential_id) {
+        Ok(()) => {
+            engine.audit_store.record(
+                sess.username,
+                "security",
+                "delete_passkey",
+                "Removed a Passkey credential from account".to_string(),
+                engine.config_mgr.version(),
+            );
+            (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
     }
 }
 
@@ -1425,7 +1712,37 @@ pub async fn delete_instance(
     .into_response()
 }
 
-/// 查询指定策略实例（实盘或影子观测）的实时运行实况详情：执行节点、目标所 RTT、近阈值候选差价流水与专属成交回报。
+/// 组装单套策略实例的完整运行实况与账本详情响应（供详情查询、启停切换、平仓、卖出现货接口统一返回）。
+fn assemble_instance_detail_response(
+    engine: &ArbitrageEngine,
+    instance_id: &str,
+) -> Option<serde_json::Value> {
+    let inst = engine.rule_engine.get_instance(instance_id)?;
+    let fleet_snap = engine.fleet.snapshot(engine);
+        let mut detail = engine.rule_engine.get_instance_monitor_view(
+            instance_id,
+            &engine.account_registry,
+            &fleet_snap,
+        )?;
+        let open_upnl = engine.compute_instance_open_unrealized_pnl(&inst);
+        detail.current_tracked_loss_usd = inst.current_tracked_loss_usd(open_upnl);
+        let strategy_ledger = engine.build_strategy_detail_ledger(&inst);
+    Some(json!({
+        "ok": true,
+        "instance": inst,
+        "instances": engine.rule_engine.list_instances(),
+        "detail": detail,
+        "strategy_ledger": strategy_ledger,
+        "wallets": engine.portfolio.snapshot_wallets(&engine.store),
+        "positions": engine.position_mgr.all_positions(),
+        "exchange_ledger": engine.exchange_ledger.snapshot(
+            crate::execution::exchange_ledger::WS_LEDGER_ORDERS_CAP,
+            crate::execution::exchange_ledger::WS_LEDGER_TRADES_CAP,
+        ),
+    }))
+}
+
+/// 查询指定策略实例（实盘或影子观测）的实时运行实况详情：执行节点、目标所 RTT、当前仓位、仓位历史、历史订单、历史成交与关联现货余额。
 pub async fn get_instance_runtime_detail(
     headers: HeaderMap,
     Path(instance_id): Path<String>,
@@ -1434,29 +1751,193 @@ pub async fn get_instance_runtime_detail(
     if let Err(err) = resolve_request_session(&headers, &engine) {
         return err.into_response();
     }
-    let fleet_snap = engine.fleet.snapshot(&engine);
-    let Some(detail) = engine.rule_engine.get_instance_monitor_view(
-        &instance_id,
-        &engine.account_registry,
-        &fleet_snap,
-    ) else {
+    match assemble_instance_detail_response(&engine, &instance_id) {
+        Some(payload) => Json(payload).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Strategy instance not found" })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ToggleInstancePayload {
+    pub enabled: bool,
+    #[serde(default)]
+    pub auto_close_positions: bool,
+    #[serde(default)]
+    pub auto_sell_spot: bool,
+}
+
+/// 一键停止或恢复启动指定策略实例（支持停止时联动一键平仓或一键卖出现货执行快速止损）。
+pub async fn toggle_instance_enabled(
+    headers: HeaderMap,
+    Path(instance_id): Path<String>,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<ToggleInstancePayload>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    let Some(updated) = engine
+        .rule_engine
+        .set_instance_enabled(&instance_id, req.enabled)
+    else {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({ "ok": false, "error": "Strategy instance not found" })),
         )
             .into_response();
     };
-    Json(json!({
-        "ok": true,
-        "detail": detail,
-        "wallets": engine.portfolio.snapshot_wallets(&engine.store),
-        "positions": engine.position_mgr.all_positions(),
-        "exchange_ledger": engine.exchange_ledger.snapshot(
-            crate::execution::exchange_ledger::WS_LEDGER_ORDERS_CAP,
-            crate::execution::exchange_ledger::WS_LEDGER_TRADES_CAP,
+    let _ = engine.reconcile_subscriptions();
+    let mut close_report = None;
+    let mut sell_report = None;
+    if !req.enabled && req.auto_close_positions {
+        close_report = Some(
+            engine
+                .close_strategy_positions(&updated, None, None, None, "停止策略并一键平仓止损")
+                .await,
+        );
+    }
+    if !req.enabled && req.auto_sell_spot && updated.archetype.uses_spot() {
+        sell_report = Some(engine.sell_strategy_spot_inventory(&updated, None, None).await);
+    }
+    engine.publish_rcu_snapshot();
+    let action_desc = if req.enabled { "已启动策略" } else { "已停止策略" };
+    engine.audit_store.record(
+        sess.username,
+        "instances",
+        if req.enabled { "start_instance" } else { "stop_instance" },
+        format!(
+            "{} '{}' (auto_close={}, auto_sell_spot={})",
+            action_desc, instance_id, req.auto_close_positions, req.auto_sell_spot
         ),
-    }))
-    .into_response()
+        engine.config_mgr.version(),
+    );
+    let mut resp = assemble_instance_detail_response(&engine, &instance_id)
+        .unwrap_or_else(|| json!({ "ok": true }));
+    resp["close_report"] = json!(close_report);
+    resp["sell_report"] = json!(sell_report);
+    resp["message"] = json!(format!("{}: {}", action_desc, updated.name));
+    Json(resp).into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct CloseInstancePositionsPayload {
+    pub exchange: Option<ExchangeId>,
+    pub symbol: Option<String>,
+    pub hedged_position_id: Option<Uuid>,
+    #[serde(default)]
+    pub also_stop_strategy: bool,
+}
+
+/// 平掉指定策略实例关联的单笔合约/期现仓位或一键全平（可选联动停止策略）。
+pub async fn close_instance_positions(
+    headers: HeaderMap,
+    Path(instance_id): Path<String>,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<CloseInstancePositionsPayload>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    let Some(mut inst) = engine.rule_engine.get_instance(&instance_id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Strategy instance not found" })),
+        )
+            .into_response();
+    };
+    if req.also_stop_strategy && inst.enabled {
+        if let Some(stopped) = engine.rule_engine.set_instance_enabled(&instance_id, false) {
+            inst = stopped;
+            let _ = engine.reconcile_subscriptions();
+        }
+    }
+    let reason = if req.also_stop_strategy {
+        "策略止损停跑并平仓"
+    } else if req.symbol.is_some() || req.hedged_position_id.is_some() {
+        "策略详情手动单笔平仓"
+    } else {
+        "策略一键平仓"
+    };
+    let report = engine
+        .close_strategy_positions(
+            &inst,
+            req.exchange,
+            req.symbol.as_deref(),
+            req.hedged_position_id,
+            reason,
+        )
+        .await;
+    engine.audit_store.record(
+        sess.username,
+        "positions",
+        "close_instance_positions",
+        format!(
+            "Instance '{}' close positions (stop={}, ex={:?}, sym={:?}): {}",
+            instance_id, req.also_stop_strategy, req.exchange, req.symbol, report
+        ),
+        engine.config_mgr.version(),
+    );
+    let mut resp = assemble_instance_detail_response(&engine, &instance_id)
+        .unwrap_or_else(|| json!({ "ok": true }));
+    resp["close_report"] = report;
+    Json(resp).into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct SellInstanceSpotPayload {
+    pub exchange: Option<ExchangeId>,
+    pub asset: Option<String>,
+    #[serde(default)]
+    pub also_stop_strategy: bool,
+}
+
+/// 市价卖出指定策略实例关联的单币种或全部非稳定币现货持仓（可选联动停止策略）。
+pub async fn sell_instance_spot(
+    headers: HeaderMap,
+    Path(instance_id): Path<String>,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<SellInstanceSpotPayload>,
+) -> impl IntoResponse {
+    let sess = match require_mutation_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    let Some(mut inst) = engine.rule_engine.get_instance(&instance_id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Strategy instance not found" })),
+        )
+            .into_response();
+    };
+    if req.also_stop_strategy && inst.enabled {
+        if let Some(stopped) = engine.rule_engine.set_instance_enabled(&instance_id, false) {
+            inst = stopped;
+            let _ = engine.reconcile_subscriptions();
+        }
+    }
+    let report = engine
+        .sell_strategy_spot_inventory(&inst, req.exchange, req.asset.as_deref())
+        .await;
+    engine.audit_store.record(
+        sess.username,
+        "portfolio",
+        "sell_instance_spot",
+        format!(
+            "Instance '{}' sell spot (stop={}, ex={:?}, asset={:?}): {}",
+            instance_id, req.also_stop_strategy, req.exchange, req.asset, report
+        ),
+        engine.config_mgr.version(),
+    );
+    let mut resp = assemble_instance_detail_response(&engine, &instance_id)
+        .unwrap_or_else(|| json!({ "ok": true }));
+    resp["sell_report"] = report;
+    Json(resp).into_response()
 }
 
 /// 查询已同步的各交易所真实委托订单、成交明细与实时合约仓位完整快照。
@@ -1590,6 +2071,7 @@ pub async fn instantiate_preset(
         trades_count: 0,
         shadow_signals_count: 0,
         alpha_decay_50ms_survival_pct: dec!(90.0),
+        ..Default::default()
     };
 
     let saved = engine.rule_engine.upsert_instance(inst);
@@ -2957,10 +3439,14 @@ pub async fn internal_worker_telemetry(
         )
             .into_response();
     }
+    let has_new_execs = !envelope.base.executions.is_empty();
     let ack = engine.fleet.ingest_worker_telemetry(envelope.base, &engine);
     if ack.stale_lease_fenced {
         (StatusCode::CONFLICT, Json(ack)).into_response()
     } else {
+        if has_new_execs {
+            let _ = engine.evaluate_all_strategies_loss_protection().await;
+        }
         for book in envelope.venue_books {
             engine.store.update_book(book);
         }
@@ -2991,7 +3477,13 @@ pub fn build_sanitized_desk_snapshot_json(engine: &ArbitrageEngine) -> serde_jso
             .get_mut("exchange_ledger")
             .and_then(|v| v.as_object_mut())
         {
-            for list_key in ["account_statuses", "positions", "orders", "trades"] {
+            for list_key in [
+                "account_statuses",
+                "positions",
+                "closed_positions",
+                "orders",
+                "trades",
+            ] {
                 if let Some(arr) = ledger_obj.get_mut(list_key).and_then(|v| v.as_array_mut()) {
                     for row in arr {
                         if let Some(row_obj) = row.as_object_mut() {

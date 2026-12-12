@@ -417,6 +417,27 @@ impl PositionManager {
         Ok(pos)
     }
 
+    /// 将当前内存与数据库中所有 `Open` 状态的本地对冲持仓记录批量标记为已平仓（配合实盘一键全平使用）。
+    pub fn mark_all_open_positions_closed(&self, reason: &str) -> usize {
+        let now_ms = Utc::now().timestamp_millis();
+        let mut closed_batch = Vec::new();
+        {
+            let mut guard = self.positions.write();
+            for pos in guard.iter_mut() {
+                if pos.status == PositionStatus::Open {
+                    pos.status = PositionStatus::Closed;
+                    pos.closed_at_ms = Some(now_ms);
+                    pos.close_reason = Some(reason.to_string());
+                    closed_batch.push(pos.clone());
+                }
+            }
+        }
+        for pos in &closed_batch {
+            let _ = self.db.upsert_position(pos);
+        }
+        closed_batch.len()
+    }
+
     pub fn all_positions(&self) -> Vec<HedgedPosition> {
         self.positions.read().clone()
     }

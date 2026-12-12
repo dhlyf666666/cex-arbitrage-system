@@ -184,6 +184,28 @@ pub struct ExchangeSyncedPosition {
     pub updated_at_ms: i64,
 }
 
+/// 已归档的历史合约仓位记录（当交易所实盘在途仓位平仓归零或通过管理台手动平仓时自动生成持久化记录）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExchangeClosedPosition {
+    pub uid: String,
+    #[serde(default)]
+    pub account_id: String,
+    pub exchange: ExchangeId,
+    pub symbol: String,
+    pub instrument: InstrumentType,
+    pub direction: String,
+    pub closed_qty: Decimal,
+    pub notional_usd: Decimal,
+    pub entry_price: Decimal,
+    pub exit_price: Decimal,
+    pub realized_pnl_usd: Decimal,
+    #[serde(default)]
+    pub cumulative_funding_usd: Decimal,
+    pub close_reason: String,
+    pub opened_at_ms: i64,
+    pub closed_at_ms: i64,
+}
+
 /// 单个已配置密钥的交易所账户最近一次订单、成交与仓位账本同步状态。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExchangeAccountLedgerStatus {
@@ -215,6 +237,8 @@ pub struct ExchangeLedgerSnapshot {
     pub account_statuses: Vec<ExchangeAccountLedgerStatus>,
     #[serde(default)]
     pub positions: Vec<ExchangeSyncedPosition>,
+    #[serde(default)]
+    pub closed_positions: Vec<ExchangeClosedPosition>,
     #[serde(default)]
     pub orders: Vec<ExchangeSyncedOrder>,
     #[serde(default)]

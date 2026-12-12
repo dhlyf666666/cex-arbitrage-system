@@ -94,6 +94,10 @@ pub struct StrategyAssignmentLease {
     pub min_net_spread_bps: Decimal,
     pub order_notional_usd: Decimal,
     pub enabled: bool,
+    #[serde(default)]
+    pub max_loss_usd: Decimal,
+    #[serde(default)]
+    pub remaining_loss_budget_usd: Option<Decimal>,
 }
 
 /// 校验跨所策略的双腿执行路径是否严格符合「主交易所（基准/对冲） + 套利交易所（目标从盘）」角色分工。
