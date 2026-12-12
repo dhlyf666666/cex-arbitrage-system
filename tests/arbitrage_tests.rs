@@ -53,6 +53,40 @@ fn make_book(
     }
 }
 
+/// 模拟不同节点重复上报同一盘口，过期快照不得覆盖较新的实时价格或触发更新事件。
+#[test]
+fn astralx_mirrors_keep_the_newest_exchange_timestamp() {
+    let store = MarketStore::new();
+    let now = Utc::now().timestamp_millis();
+    let mut current = make_book(
+        ExchangeId::Astralx,
+        "BTC/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(100), dec!(1))],
+        vec![(dec!(101), dec!(1))],
+        now,
+    );
+    current.source = FeedSource::LiveWs;
+    store.update_book(current.clone());
+    let mut late = current.clone();
+    late.timestamp_ms -= 60_000;
+    late.sequence = 900;
+    late.bids[0].price = dec!(90);
+    store.update_book(late);
+    store.update_book(current.clone());
+
+    let latest = store
+        .get_book(current.exchange, &current.symbol, current.instrument)
+        .unwrap();
+    assert_eq!(latest.timestamp_ms, now);
+    assert_eq!(latest.bids[0].price, dec!(100));
+    assert_eq!(store.total_updates(), 1);
+
+    current.timestamp_ms += 1;
+    store.update_book(current);
+    assert_eq!(store.total_updates(), 2);
+}
+
 async fn login_bearer(
     app: &axum::Router,
     login_uri: &str,

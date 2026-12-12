@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use chrono::Utc;
+use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -108,6 +109,7 @@ impl MarketStore {
         self.event_tx.subscribe()
     }
 
+    /// 写入有效盘口并发布更新事件。AstralX 的多节点镜像按行情时间去重，避免迟到的旧快照覆盖新盘口。
     pub fn update_book(&self, snapshot: OrderBookSnapshot) {
         if let (Some(best_bid), Some(best_ask)) = (snapshot.bids.first(), snapshot.asks.first()) {
             if best_bid.price >= best_ask.price {
@@ -117,7 +119,25 @@ impl MarketStore {
         let ex = snapshot.exchange;
         let is_live = snapshot.source == FeedSource::LiveWs;
         let key = snapshot.key();
-        self.books.insert(key.clone(), Arc::new(snapshot));
+        if ex == ExchangeId::Astralx && is_live {
+            // 两地各自维护序号，跨节点仅比较交易所时间。比较与替换须持有同一个分片写锁。
+            match self.books.entry(key.clone()) {
+                Entry::Occupied(mut entry) => {
+                    let current = entry.get();
+                    if current.source == FeedSource::LiveWs
+                        && current.timestamp_ms >= snapshot.timestamp_ms
+                    {
+                        return;
+                    }
+                    entry.insert(Arc::new(snapshot));
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert(Arc::new(snapshot));
+                }
+            }
+        } else {
+            self.books.insert(key.clone(), Arc::new(snapshot));
+        }
         *self.venue_counters.entry(ex).or_insert(0) += 1;
         if is_live {
             self.clear_feed_error(ex);
