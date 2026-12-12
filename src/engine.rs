@@ -2514,7 +2514,8 @@ impl ArbitrageEngine {
                     .min()
                     .unwrap_or(8);
 
-                let report = self.coordinator.execute_opportunity(&opp).await;
+                let mut report = self.coordinator.execute_opportunity(&opp).await;
+                report.execution_instance_id = matched_live_instance_id.clone();
                 if report.status == ExecutionStatus::Filled {
                     if let Some((d_ex, d_asset, d_qty)) = pending_dust {
                         self.oms.record_dust(d_ex, &d_asset, d_qty);

@@ -82,6 +82,7 @@ impl ExecutionCoordinator {
         };
         let total_fees = res0.fee_usd.round_dp(4);
         ExecutionReport {
+            execution_instance_id: None,
             execution_id: exec_id,
             opportunity_id: opp.id,
             strategy: opp.strategy,
@@ -149,6 +150,7 @@ impl ExecutionCoordinator {
             );
 
             return ExecutionReport {
+                execution_instance_id: None,
                 execution_id: exec_id,
                 opportunity_id: opp.id,
                 strategy: opp.strategy,
@@ -212,6 +214,7 @@ impl ExecutionCoordinator {
                 self.risk
                     .record_execution_failure("Single-leg failure rolled back");
                 return ExecutionReport {
+                    execution_instance_id: None,
                     execution_id: exec_id,
                     opportunity_id: opp.id,
                     strategy: opp.strategy,
@@ -237,6 +240,7 @@ impl ExecutionCoordinator {
                 self.risk
                     .trip_circuit_breaker("Emergency rollback unwind failed");
                 return ExecutionReport {
+                    execution_instance_id: None,
                     execution_id: exec_id,
                     opportunity_id: opp.id,
                     strategy: opp.strategy,
@@ -258,6 +262,7 @@ impl ExecutionCoordinator {
 
         self.risk.record_execution_failure("Both legs rejected");
         ExecutionReport {
+            execution_instance_id: None,
             execution_id: exec_id,
             opportunity_id: opp.id,
             strategy: opp.strategy,
@@ -302,6 +307,7 @@ impl ExecutionCoordinator {
             self.risk
                 .record_execution_failure("Triangular leg 0 failed");
             return ExecutionReport {
+                execution_instance_id: None,
                 execution_id: exec_id,
                 opportunity_id: opp.id,
                 strategy: opp.strategy,
@@ -357,6 +363,7 @@ impl ExecutionCoordinator {
                 self.risk
                     .record_execution_failure("Triangular leg 1 rolled back");
                 return ExecutionReport {
+                    execution_instance_id: None,
                     execution_id: exec_id,
                     opportunity_id: opp.id,
                     strategy: opp.strategy,
@@ -376,6 +383,7 @@ impl ExecutionCoordinator {
                 self.risk
                     .trip_circuit_breaker("Triangular rollback unwind failed");
                 return ExecutionReport {
+                    execution_instance_id: None,
                     execution_id: exec_id,
                     opportunity_id: opp.id,
                     strategy: opp.strategy,
@@ -428,6 +436,7 @@ impl ExecutionCoordinator {
                 self.risk
                     .record_execution_failure("Triangular leg 2 rolled back");
                 return ExecutionReport {
+                    execution_instance_id: None,
                     execution_id: exec_id,
                     opportunity_id: opp.id,
                     strategy: opp.strategy,
@@ -448,6 +457,7 @@ impl ExecutionCoordinator {
                 self.risk
                     .trip_circuit_breaker("Triangular multi-hop rollback failed");
                 return ExecutionReport {
+                    execution_instance_id: None,
                     execution_id: exec_id,
                     opportunity_id: opp.id,
                     strategy: opp.strategy,
@@ -479,6 +489,7 @@ impl ExecutionCoordinator {
         );
 
         ExecutionReport {
+            execution_instance_id: None,
             execution_id: exec_id,
             opportunity_id: opp.id,
             strategy: opp.strategy,

@@ -3522,6 +3522,9 @@ pub async fn internal_worker_heartbeat(
 /// 工作节点遥测上报扩展信封：兼容旧版 `WorkerTelemetryPushRequest`，并附带工作节点直连交易所的精简盘口、资金费率镜像、原位信号衰减样本与列式特征库快照。
 #[derive(Debug, Deserialize)]
 pub struct WorkerTelemetryEnvelope {
+    /// 按执行编号传输实例，旧节点缺少映射时保持未归属。
+    #[serde(default)]
+    pub execution_owners: std::collections::HashMap<uuid::Uuid, String>,
     #[serde(flatten)]
     pub base: crate::types::WorkerTelemetryPushRequest,
     #[serde(default)]
@@ -3537,7 +3540,7 @@ pub struct WorkerTelemetryEnvelope {
 pub async fn internal_worker_telemetry(
     headers: HeaderMap,
     State(engine): State<ArbitrageEngine>,
-    Json(envelope): Json<WorkerTelemetryEnvelope>,
+    Json(mut envelope): Json<WorkerTelemetryEnvelope>,
 ) -> impl IntoResponse {
     if !verify_internal_cluster_rpc(
         &headers,
@@ -3550,6 +3553,10 @@ pub async fn internal_worker_telemetry(
             Json(json!({ "ok": false, "error": "Invalid or missing X-Cluster-Node-Token" })),
         )
             .into_response();
+    }
+    // 仅接收本批次执行编号对应的归属，防止不同批次串联。
+    for report in &mut envelope.base.executions {
+        report.execution_instance_id = envelope.execution_owners.remove(&report.execution_id);
     }
     let has_new_execs = !envelope.base.executions.is_empty();
     let ack = engine.fleet.ingest_worker_telemetry(envelope.base, &engine);

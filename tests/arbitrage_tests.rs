@@ -2743,6 +2743,7 @@ fn test_live_cloud_postgres_and_mysql_hot_switch_when_env_present() {
             .unwrap();
 
         let sample_exec = ExecutionReport {
+            execution_instance_id: None,
             execution_id: uuid::Uuid::new_v4(),
             opportunity_id: uuid::Uuid::new_v4(),
             strategy: StrategyKind::Spatial,
@@ -6324,6 +6325,7 @@ async fn test_view_scoped_ws_slicing_and_live_strategy_runtime_monitor() {
 
     // 2. Attribution of a real dual-leg execution report to the ProductionLive strategy
     let fill_exec = ExecutionReport {
+        execution_instance_id: None,
         execution_id: uuid::Uuid::new_v4(),
         opportunity_id: sub_opp.id,
         strategy: StrategyKind::Spatial,
@@ -7362,7 +7364,8 @@ fn test_cross_perp_funding_signed_apr_legacy_healing_static_dedup_and_quant_serd
         source: FeedSource::Simulated,
     });
 
-    let exec = ExecutionReport {
+    let mut exec = ExecutionReport {
+        execution_instance_id: Some("carry-a".into()),
         execution_id: uuid::Uuid::new_v4(),
         opportunity_id: uuid::Uuid::new_v4(),
         strategy: StrategyKind::FundingRate,
@@ -7450,6 +7453,18 @@ fn test_cross_perp_funding_signed_apr_legacy_healing_static_dedup_and_quant_serd
         vec![pos.id],
         "Inverted negative funding carry must automatically trigger exit"
     );
+
+    // 同一实例重复加仓只记一次，第二个实际参与的实例加入开仓名单。
+    assert_eq!(pos.opening_strategy_ids, ["carry-a"]);
+    for id in ["carry-a", "carry-b"] {
+        exec.execution_id = uuid::Uuid::new_v4();
+        exec.execution_instance_id = Some(id.into());
+        engine.position_mgr.record_funding_entry_with_interval(&exec, dec!(75.0), 1);
+    }
+    let records = engine.strategy_records();
+    let hedge = records["hedges"].as_array().unwrap().iter()
+        .find(|row| row["symbol"] == "ATOM/USDT").unwrap();
+    assert_eq!(hedge["strategy_ids"], serde_json::json!(["carry-a", "carry-b"]));
 
     // 3. Static 1-tick spread spam is suppressed until spread jumps >= 0.5 bps
     let mk_atom_opp = |edge_bps: Decimal| ArbitrageOpportunity {

@@ -67,6 +67,9 @@ struct SystemHedgedEntryParams<'a> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HedgedPosition {
+    /// 已确认参与建仓和加仓的实例，随仓位一起持久化。
+    #[serde(default)]
+    pub opening_strategy_ids: Vec<String>,
     pub id: Uuid,
     pub exchange: ExchangeId,
     #[serde(default)]
@@ -227,6 +230,11 @@ impl PositionManager {
                 && p.long_instrument == long_leg.instrument
                 && p.symbol == long_leg.symbol
         }) {
+            if let Some(id) = &report.execution_instance_id {
+                if !existing.opening_strategy_ids.contains(id) {
+                    existing.opening_strategy_ids.push(id.clone());
+                }
+            }
             let total_qty = existing.base_qty + qty;
             existing.entry_spot_price = ((existing.entry_spot_price * existing.base_qty)
                 + (long_leg.avg_fill_price * qty))
@@ -242,6 +250,7 @@ impl PositionManager {
         }
 
         let pos = HedgedPosition {
+            opening_strategy_ids: report.execution_instance_id.iter().cloned().collect(),
             id: Uuid::new_v4(),
             exchange: long_leg.exchange,
             short_exchange: short_ex_opt,

@@ -1164,6 +1164,8 @@ impl ClusterFleetCoordinator {
             }
         }
         for mut exec in req.executions {
+            // 仅认可本节点获配的实例，失效租约的回报仍保留成交事实。
+            exec.execution_instance_id = exec.execution_instance_id.filter(|id| leased_inst_ids.contains(id));
             if !exec.notes.contains(&req.node_id) {
                 exec.notes = format!("[node:{}] {}", req.node_id, exec.notes);
             }

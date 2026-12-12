@@ -96,6 +96,9 @@ pub enum ExecutionStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecutionReport {
+    /// 发单时选定的实例，历史回报缺少该字段时保持未归属。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_instance_id: Option<String>,
     pub execution_id: Uuid,
     pub opportunity_id: Uuid,
     pub strategy: StrategyKind,
